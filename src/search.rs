@@ -1,0 +1,1513 @@
+//! Conflict-driven critical-instance search (instantiation-based, in the
+//! style of Inst-Gen, but over epsilon terms).
+//!
+//! The SAT problem holds the translated refutation set and the critical
+//! instances found so far. Given a propositional model M, a closed epsilon
+//! term `e = eps x. A` is *active* when `A(e)` is false in M: then every
+//! critical instance `A(t) => A(e)` demands `~A(t)`, so M relies on
+//! `forall x. ~A(x)`.
+//!
+//! Each such term is the root of a *schema*: the atoms of `A`, where `x`
+//! becomes the variable `V0` and every nested epsilon term that depends on
+//! the variables and may itself need instances becomes a further variable.
+//!
+//! An *instance* of a schema is a substitution of its variables by terms
+//! that may still contain variables. Every instance is represented in the
+//! SAT problem by its grounding with the designated closed term `bot`, as a
+//! chain of critical formulas. Whether a nested epsilon term currently acts
+//! as a universal quantifier (it is active, so its variable is kept) or as a
+//! witness (it is not, so the variable is put back to the nested term)
+//! depends on M: this gives the *variants* of an instance.
+//!
+//! For the current variant of an instance of an active schema we *select*
+//! literals that justify its matrix in M; so we do for the input formulas
+//! and for the bodies of the terms that are not active (those are
+//! witnesses). A *conflict* is a pair of selected literals of opposite sign
+//! that unify, and asks for a more specific instance. Which literals unify
+//! is computed once, when a literal is first met. Each round looks only at
+//! literals that are newly selected (or selected by a new instance), and
+//! each (instance, literal, partner) triple is recorded once, as a pending
+//! conflict in a pool. The pool is consumed in batches, alternately the
+//! cheapest and the oldest pending conflict, and a pending conflict is only
+//! turned into an instance when it is taken.
+//!
+//! Without conflicts the search would give up. Before it does, it gives a
+//! schema to the active terms that no instance looks after, and tracks the
+//! activity of every term (normally only roots of blocks, nested terms of
+//! instances and targets of critical instances are tracked); only when that
+//! changes nothing is the search saturated.
+
+use crate::cnf::Encoder;
+use crate::store::{AtomId, FId, FNode, Store, SymKind, TermId, TermNode};
+use crate::translate::Input;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::time::Instant;
+
+pub struct Options {
+    pub batch: usize,
+    pub deadline: Option<Instant>,
+    pub certify: bool,
+    pub max_weight: u32,
+    pub trace: bool,
+    /// Cheapest candidates taken per oldest candidate.
+    pub age_ratio: usize,
+    /// Expand queued literals cheapest first (alternating with the oldest
+    /// as for candidates), instead of in the order they were selected.
+    pub cost_queue: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Proved,
+    Saturated,
+    Timeout,
+}
+
+/// The result of one round of the search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Continue,
+    Done(Outcome),
+}
+
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub rounds: usize,
+    pub instances: usize,
+    pub schemas: usize,
+    pub insts: usize,
+    pub conflicts: usize,
+    pub scanned: usize,
+    pub specialized: usize,
+    pub unifications: usize,
+    pub sat_ms: u128,
+    pub select_ms: u128,
+    pub variant_ms: u128,
+    /// Nanoseconds spent in the parts of adding instances.
+    pub t_crit: u128,
+    pub t_schema: u128,
+    pub t_enc: u128,
+    pub t_flush: u128,
+    pub t_build: u128,
+    pub add_ms: u128,
+    pub lit_ms: u128,
+    pub unify_ms: u128,
+    pub certify_ms: u128,
+}
+
+pub struct Proof {
+    /// (epsilon term, witness, critical formula) of the instances used.
+    pub core: Vec<(TermId, TermId, FId)>,
+    pub total_instances: usize,
+    /// `Some(n)`: refutation verified by the RUP checker with n lemmas.
+    pub checked: Option<usize>,
+    pub clauses: usize,
+}
+
+pub struct Callbacks {
+    deadline: Option<Instant>,
+}
+
+impl cadical::Callbacks for Callbacks {
+    fn terminate(&mut self) -> bool {
+        self.deadline.map_or(false, |d| Instant::now() >= d)
+    }
+}
+
+type Sat = cadical::Solver<Callbacks>;
+
+/// Propositional skeleton of an epsilon body, with numbered atom occurrences.
+enum Shape {
+    Const(bool),
+    Atom(u32),
+    Not(Box<Shape>),
+    And(Vec<Shape>),
+    Or(Vec<Shape>),
+    Imp(Box<Shape>, Box<Shape>),
+    Iff(Box<Shape>, Box<Shape>),
+}
+
+struct TypeInfo {
+    shape: Shape,
+    /// Canonical (open) atom of each occurrence.
+    occ: Vec<AtomId>,
+    /// Nested epsilon terms of the canonical body that occur only inside
+    /// their own instantiated body `B(n)`: when such a term is active, the
+    /// matrix holds for every value in its place.
+    liftable: FxHashSet<TermId>,
+    /// All nested epsilon terms of the body that depend on `X0` and may
+    /// need instances.
+    nested: Vec<TermId>,
+}
+
+/// A closed epsilon term that may need critical instances: it is active
+/// when its body, at itself, is false.
+struct Act {
+    ty: u32,
+    /// Closed atoms of `A(e)`, per occurrence.
+    ground: Vec<AtomId>,
+    /// Those that mention `e`. While `e` is active it is the generic
+    /// element of a universal quantifier, and these atoms say nothing that
+    /// the instances of its schema do not say.
+    own: Vec<AtomId>,
+}
+
+fn build_shape(st: &Store, f: FId, occ: &mut Vec<AtomId>) -> Shape {
+    match &st.forms[f as usize] {
+        FNode::True => Shape::Const(true),
+        FNode::False => Shape::Const(false),
+        FNode::Atom(a) => {
+            occ.push(*a);
+            Shape::Atom(occ.len() as u32 - 1)
+        }
+        FNode::Not(a) => Shape::Not(Box::new(build_shape(st, *a, occ))),
+        FNode::And(xs) => Shape::And(xs.iter().map(|&x| build_shape(st, x, occ)).collect()),
+        FNode::Or(xs) => Shape::Or(xs.iter().map(|&x| build_shape(st, x, occ)).collect()),
+        FNode::Imp(a, b) => {
+            let a = build_shape(st, *a, occ);
+            Shape::Imp(Box::new(a), Box::new(build_shape(st, *b, occ)))
+        }
+        FNode::Iff(a, b) => {
+            let a = build_shape(st, *a, occ);
+            Shape::Iff(Box::new(a), Box::new(build_shape(st, *b, occ)))
+        }
+    }
+}
+
+fn eval(s: &Shape, vals: &[bool]) -> bool {
+    match s {
+        Shape::Const(b) => *b,
+        Shape::Atom(i) => vals[*i as usize],
+        Shape::Not(a) => !eval(a, vals),
+        Shape::And(xs) => xs.iter().all(|x| eval(x, vals)),
+        Shape::Or(xs) => xs.iter().any(|x| eval(x, vals)),
+        Shape::Imp(a, b) => !eval(a, vals) || eval(b, vals),
+        Shape::Iff(a, b) => eval(a, vals) == eval(b, vals),
+    }
+}
+
+/// Atom occurrences (with their values) that justify `s` having its value.
+/// Where there is a choice, prefer the justification with the fewest
+/// non-ground pattern literals.
+fn justify(s: &Shape, vals: &[bool], open: &[bool], out: &mut Vec<(u32, bool)>) {
+    fn pick<'a>(cands: impl Iterator<Item = &'a Shape>, vals: &[bool], open: &[bool], out: &mut Vec<(u32, bool)>) {
+        let mut best: Option<Vec<(u32, bool)>> = None;
+        for c in cands {
+            let mut v = Vec::new();
+            justify(c, vals, open, &mut v);
+            let cost = v.iter().filter(|(i, _)| open[*i as usize]).count();
+            let better = match &best {
+                None => true,
+                Some(b) => cost < b.iter().filter(|(i, _)| open[*i as usize]).count(),
+            };
+            if better {
+                best = Some(v);
+                if cost == 0 {
+                    break;
+                }
+            }
+        }
+        out.extend(best.unwrap_or_default());
+    }
+    match s {
+        Shape::Const(_) => {}
+        Shape::Atom(i) => out.push((*i, vals[*i as usize])),
+        Shape::Not(a) => justify(a, vals, open, out),
+        Shape::And(xs) => {
+            if eval(s, vals) {
+                xs.iter().for_each(|x| justify(x, vals, open, out));
+            } else {
+                pick(xs.iter().filter(|x| !eval(x, vals)), vals, open, out);
+            }
+        }
+        Shape::Or(xs) => {
+            if eval(s, vals) {
+                pick(xs.iter().filter(|x| eval(x, vals)), vals, open, out);
+            } else {
+                xs.iter().for_each(|x| justify(x, vals, open, out));
+            }
+        }
+        Shape::Imp(a, b) => {
+            if eval(s, vals) {
+                let mut c: Vec<&Shape> = Vec::new();
+                if !eval(a, vals) {
+                    c.push(a);
+                }
+                if eval(b, vals) {
+                    c.push(b);
+                }
+                pick(c.into_iter(), vals, open, out);
+            } else {
+                justify(a, vals, open, out);
+                justify(b, vals, open, out);
+            }
+        }
+        Shape::Iff(a, b) => {
+            justify(a, vals, open, out);
+            justify(b, vals, open, out);
+        }
+    }
+}
+
+/// A closed epsilon term that may need critical instances, with the block
+/// of quantifiers it heads.
+struct Schema {
+    ty: u32,
+    act: u32,
+    /// Atoms over the variables `V0..Vn`, per occurrence.
+    pat: Vec<AtomId>,
+    /// `templates[i]` is the epsilon term that `Vi` is a witness for, over
+    /// the variables `V0..V(i-1)`; `templates[0]` is the root term.
+    templates: Vec<TermId>,
+}
+
+/// An instance of a schema: `theta[i]` is the value of `Vi`, over the
+/// variables `Z0..`, numbered in order of first occurrence. No `Vi` is bound
+/// to the nested epsilon term it generalizes (see `relift`).
+struct Inst {
+    schema: u32,
+    theta: Vec<TermId>,
+    variants: Vec<Variant>,
+    /// The variant used last.
+    last: usize,
+}
+
+/// An instance in which the variables of `mask` are put back to their
+/// nested epsilon terms.
+struct Variant {
+    mask: u64,
+    /// The closed epsilon term that each variable is a witness for.
+    nested: Vec<TermId>,
+    theta: Vec<TermId>,
+    /// Atoms under `theta`, per occurrence.
+    pats: Vec<AtomId>,
+    /// The same atoms grounded with `bot`.
+    gnd: Vec<AtomId>,
+    open: Vec<bool>,
+}
+
+#[derive(Default)]
+struct Unifier {
+    bind: [Vec<Option<(TermId, u8)>>; 2],
+    /// Pairs of large terms already unified, and large terms already
+    /// searched by the occurs check: terms are shared DAGs, and walking
+    /// them as trees can take exponential time.
+    unified: FxHashSet<(TermId, u8, TermId, u8)>,
+    searched: FxHashSet<(TermId, u8)>,
+}
+
+/// Terms at least this large are memoized by the unifier.
+const MEMO_WEIGHT: u32 = 16;
+
+impl Unifier {
+    fn new(n0: usize, n1: usize) -> Self {
+        Unifier { bind: [vec![None; n0], vec![None; n1]], ..Default::default() }
+    }
+
+    /// Forget all bindings, for variables `0..n0` and `0..n1`.
+    fn reset(&mut self, n0: usize, n1: usize) {
+        for (b, n) in self.bind.iter_mut().zip([n0, n1]) {
+            b.clear();
+            b.resize(n, None);
+        }
+        self.unified.clear();
+    }
+
+    fn deref(&self, st: &Store, mut t: TermId, mut b: u8) -> (TermId, u8) {
+        while let Some(v) = st.is_var(t) {
+            match self.bind[b as usize].get(v as usize).copied().flatten() {
+                Some((t2, b2)) => {
+                    t = t2;
+                    b = b2;
+                }
+                None => break,
+            }
+        }
+        (t, b)
+    }
+
+    fn occurs(&mut self, st: &Store, v: u32, bv: u8, t: TermId, bt: u8) -> bool {
+        self.searched.clear();
+        self.occurs_in(st, v, bv, t, bt)
+    }
+
+    fn occurs_in(&mut self, st: &Store, v: u32, bv: u8, t: TermId, bt: u8) -> bool {
+        let (t, bt) = self.deref(st, t, bt);
+        if st.is_ground(t) {
+            return false;
+        }
+        match &st.terms[t as usize].node {
+            TermNode::Var(w) => *w == v && bt == bv,
+            TermNode::App(_, args) => {
+                if st.terms[t as usize].weight >= MEMO_WEIGHT && !self.searched.insert((t, bt)) {
+                    return false; // searched before, without success
+                }
+                let n = args.len();
+                (0..n).any(|i| {
+                    let a = match &st.terms[t as usize].node {
+                        TermNode::App(_, args) => args[i],
+                        TermNode::Var(_) => unreachable!(),
+                    };
+                    self.occurs_in(st, v, bv, a, bt)
+                })
+            }
+        }
+    }
+
+    fn unify(&mut self, st: &Store, a: TermId, ba: u8, b: TermId, bb: u8) -> bool {
+        let (a, ba) = self.deref(st, a, ba);
+        let (b, bb) = self.deref(st, b, bb);
+        if a == b && (ba == bb || st.is_ground(a)) {
+            return true;
+        }
+        if let Some(v) = st.is_var(a) {
+            if self.occurs(st, v, ba, b, bb) {
+                return false;
+            }
+            self.bind[ba as usize][v as usize] = Some((b, bb));
+            return true;
+        }
+        if st.is_var(b).is_some() {
+            return self.unify(st, b, bb, a, ba);
+        }
+        match (&st.terms[a as usize].node, &st.terms[b as usize].node) {
+            (TermNode::App(f, xs), TermNode::App(g, ys)) => {
+                if f != g || (st.is_ground(a) && st.is_ground(b)) {
+                    return false; // distinct ground terms, or symbol clash
+                }
+                let big = st.terms[a as usize].weight >= MEMO_WEIGHT || st.terms[b as usize].weight >= MEMO_WEIGHT;
+                if big && !self.unified.insert((a, ba, b, bb)) {
+                    return true; // done before, and its bindings are still there
+                }
+                xs.iter().zip(ys.iter()).all(|(&x, &y)| self.unify(st, x, ba, y, bb))
+            }
+            _ => false,
+        }
+    }
+
+    /// `t` (of bank `b`) under the unifier, with the remaining variables
+    /// renumbered in order of first occurrence.
+    fn resolve(&self, st: &mut Store, t: TermId, b: u8, names: &mut FxHashMap<(u32, u8), u32>) -> TermId {
+        if st.is_ground(t) {
+            return t;
+        }
+        let (t, b) = self.deref(st, t, b);
+        match st.terms[t as usize].node.clone() {
+            TermNode::Var(v) => {
+                let n = names.len() as u32;
+                let id = *names.entry((v, b)).or_insert(n);
+                st.var(id)
+            }
+            TermNode::App(f, args) => {
+                let new: Vec<TermId> = args.iter().map(|&a| self.resolve(st, a, b, names)).collect();
+                st.app(f, new)
+            }
+        }
+    }
+}
+
+/// A literal that has been selected at some point.
+struct Lit {
+    atom: AtomId,
+    val: bool,
+    ground: bool,
+    nvars: u32,
+    /// Literals of opposite sign that unify with this one (closed pairs
+    /// are left out).
+    partners: Vec<u32>,
+    /// The round in which it was last selected, and by which instances.
+    stamp: usize,
+    owners: Vec<(u32, u32)>,
+    prev_owners: Vec<(u32, u32)>,
+    /// Newly selected this round, or by a new owner: its pairs must be
+    /// looked at again.
+    fresh: bool,
+    /// Waiting in the queue of literals to expand.
+    queued: bool,
+}
+
+type Key = (u32, Vec<TermId>);
+
+/// Values of closed formulas in the current model, valid for one round.
+#[derive(Default)]
+struct FormMemo {
+    stamp: Vec<u32>,
+    val: Vec<bool>,
+    round: u32,
+}
+
+impl FormMemo {
+    fn begin(&mut self, nforms: usize) {
+        self.round += 1;
+        if self.stamp.len() < nforms {
+            self.stamp.resize(nforms, 0);
+            self.val.resize(nforms, false);
+        }
+    }
+
+    fn get(&self, f: FId) -> Option<bool> {
+        (self.stamp.get(f as usize) == Some(&self.round)).then(|| self.val[f as usize])
+    }
+
+    fn set(&mut self, f: FId, v: bool) {
+        let i = f as usize;
+        if i >= self.stamp.len() {
+            self.stamp.resize(i + 1, 0);
+            self.val.resize(i + 1, false);
+        }
+        self.stamp[i] = self.round;
+        self.val[i] = v;
+    }
+}
+
+/// A conflict found and not yet turned into an instance: literal `lit` of
+/// (a variant of) instance `inst` against `partner`.
+#[derive(Clone, Copy)]
+struct Pending {
+    inst: u32,
+    variant: u32,
+    lit: u32,
+    partner: u32,
+}
+
+
+pub struct Search<'a> {
+    pub st: &'a mut Store,
+    opts: &'a Options,
+    inputs: &'a [Input],
+    enc: Encoder,
+    sat: Sat,
+    model: Vec<bool>,
+    type_info: FxHashMap<u32, TypeInfo>,
+    schemas: Vec<Schema>,
+    insts: Vec<Inst>,
+    inst_keys: FxHashSet<Key>,
+    acts: Vec<Act>,
+    act_term: Vec<TermId>,
+    act_schema: Vec<bool>,
+    /// Set when the fallback has tracked the activity of all terms; new
+    /// terms are tracked as they come from then on.
+    all_tracked: bool,
+    /// Active terms without a schema, last round.
+    uncovered: Vec<usize>,
+    act_of: FxHashMap<TermId, u32>,
+    /// Nested terms of a schema at its root: generic elements.
+    default_chain: FxHashSet<TermId>,
+    /// Types whose closed terms head a block of their own (the others only
+    /// occur as generalizable nested terms of another type).
+    root_type: Vec<bool>,
+    initial: bool,
+    lits: Vec<Lit>,
+    unifier: Unifier,
+    /// Fresh literals not yet expanded into pending conflicts, by age and
+    /// by cost (a literal is in both; `Lit::queued` says it still waits).
+    queue: std::collections::VecDeque<u32>,
+    qheap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>>,
+    qpicks: usize,
+    form_memo: FormMemo,
+    /// Pending conflicts in the pool that are not taken yet.
+    pool_live: usize,
+    pool: Vec<Option<Pending>>,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, usize)>>,
+    fifo: usize,
+    picks: usize,
+    lit_of: FxHashMap<(AtomId, bool), u32>,
+    /// Literals by predicate and sign, indexed by their fingerprints.
+    lit_index: FxHashMap<(u32, bool), crate::index::Index>,
+    /// Per round: atoms about the generic element of an active term.
+    generic: Vec<bool>,
+    bot: TermId,
+    seen_terms: FxHashSet<TermId>,
+    atoms_by_pred: FxHashMap<u32, Vec<AtomId>>,
+    done: FxHashSet<(TermId, TermId)>,
+    instances: Vec<(TermId, TermId, FId)>,
+    pub stats: Stats,
+}
+
+impl<'a> Search<'a> {
+    pub fn new(st: &'a mut Store, inputs: &'a [Input], opts: &'a Options) -> Self {
+        let mut sat: Sat = cadical::Solver::new();
+        sat.set_callbacks(Some(Callbacks { deadline: opts.deadline }));
+        // the grounding term: the first constant of the problem, if any
+        let bot = (0..st.terms.len() as TermId).find(|&t| match &st.terms[t as usize].node {
+            TermNode::App(f, args) => args.is_empty() && st.syms[*f as usize].kind == SymKind::Func,
+            _ => false,
+        });
+        let bot = match bot {
+            Some(t) => t,
+            None => {
+                let c = st.sym("bot", 0, false);
+                st.app(c, Vec::new())
+            }
+        };
+        Search {
+            st,
+            opts,
+            inputs,
+            enc: Encoder::new(),
+            sat,
+            model: Vec::new(),
+            type_info: FxHashMap::default(),
+            schemas: Vec::new(),
+            insts: Vec::new(),
+            inst_keys: FxHashSet::default(),
+            acts: Vec::new(),
+            act_term: Vec::new(),
+            act_schema: Vec::new(),
+            uncovered: Vec::new(),
+            all_tracked: false,
+            act_of: FxHashMap::default(),
+            default_chain: FxHashSet::default(),
+            root_type: Vec::new(),
+            initial: true,
+            lits: Vec::new(),
+            unifier: Unifier::default(),
+            queue: std::collections::VecDeque::new(),
+            qheap: std::collections::BinaryHeap::new(),
+            qpicks: 0,
+            form_memo: FormMemo::default(),
+            pool_live: 0,
+            pool: Vec::new(),
+            heap: std::collections::BinaryHeap::new(),
+            fifo: 0,
+            picks: 0,
+            lit_of: FxHashMap::default(),
+            lit_index: FxHashMap::default(),
+            generic: Vec::new(),
+            bot,
+            seen_terms: FxHashSet::default(),
+            atoms_by_pred: FxHashMap::default(),
+            done: FxHashSet::default(),
+            instances: Vec::new(),
+            stats: Stats::default(),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.opts.deadline.map_or(false, |d| Instant::now() >= d)
+    }
+
+    /// Send new clauses to the solver and register new atoms and terms.
+    fn flush(&mut self) {
+        for c in self.enc.out.drain(..) {
+            self.sat.add_clause(c);
+        }
+        let atoms: Vec<AtomId> = self.enc.new_atoms.drain(..).collect();
+        for a in atoms {
+            let pred = self.st.atoms[a as usize].pred;
+            self.atoms_by_pred.entry(pred).or_default().push(a);
+            let args = self.st.atoms[a as usize].args.clone();
+            for &t in args.iter() {
+                self.register_term(t);
+            }
+        }
+    }
+
+    fn register_term(&mut self, t: TermId) {
+        if !self.seen_terms.insert(t) {
+            return;
+        }
+        let args: Vec<TermId> = self.st.args(t).to_vec();
+        for a in args {
+            self.register_term(a);
+        }
+        if let Some(k) = self.st.eps_type(t) {
+            if self.st.types[k as usize].gamma {
+                // the terms of the input and the roots of blocks get their
+                // activity tracked here; other terms when an instance or a
+                // variant needs it
+                if self.initial || self.all_tracked {
+                    self.ensure_act(t);
+                }
+                if !self.default_chain.contains(&t) && (self.initial || self.root_type[k as usize]) {
+                    let act = self.ensure_act(t);
+                    let t0 = Instant::now();
+                    self.add_schema(t, k, act);
+                    self.stats.t_schema += t0.elapsed().as_nanos();
+                }
+            }
+        }
+    }
+
+    fn type_info(&mut self, k: u32) {
+        if self.type_info.contains_key(&k) {
+            return;
+        }
+        let body = self.st.types[k as usize].body;
+        let mut occ = Vec::new();
+        let shape = build_shape(self.st, body, &mut occ);
+        // nested epsilon terms that depend on X0
+        let mut nested: Vec<TermId> = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut todo: Vec<TermId> = occ.iter().flat_map(|&a| self.st.atoms[a as usize].args.to_vec()).collect();
+        while let Some(t) = todo.pop() {
+            if self.st.is_ground(t) || !seen.insert(t) {
+                continue;
+            }
+            todo.extend(self.st.args(t).iter().copied());
+            if self.st.eps_type(t).map_or(false, |j| self.st.types[j as usize].gamma) && self.st.has_var(t, 0) {
+                nested.push(t);
+            }
+        }
+        let mut liftable = FxHashSet::default();
+        let nested_all = nested.clone();
+        for n in nested {
+            let mut own = self.st.instantiate_body(n, n);
+            while let FNode::Not(a) = self.st.forms[own as usize] {
+                own = a;
+            }
+            if !occurs_outside(self.st, body, n, own) {
+                liftable.insert(n);
+            }
+        }
+        self.type_info.insert(k, TypeInfo { shape, occ, liftable, nested: nested_all });
+    }
+
+    /// The activity record of a closed epsilon term.
+    fn ensure_act(&mut self, e: TermId) -> u32 {
+        if let Some(&i) = self.act_of.get(&e) {
+            return i;
+        }
+        let k = self.st.eps_type(e).expect("not an epsilon term");
+        self.add_act(e, k)
+    }
+
+    fn add_act(&mut self, e: TermId, k: u32) -> u32 {
+        self.type_info(k);
+        let occ = self.type_info[&k].occ.clone();
+        let params: Vec<TermId> = self.st.args(e).to_vec();
+        let genv = |v: u32| if v == 0 { Some(e) } else { params.get(v as usize - 1).copied() };
+        let mut memo = FxHashMap::default();
+        let ground: Vec<AtomId> = occ.iter().map(|&a| self.st.subst_atom(a, &genv, &mut memo)).collect();
+        let mut own: Vec<AtomId> =
+            ground.iter().copied().filter(|&a| self.st.atoms[a as usize].args.iter().any(|&t| self.st.has_subterm(t, e))).collect();
+        own.sort_unstable();
+        own.dedup();
+        self.act_term.push(e);
+        self.act_schema.push(false);
+        self.act_of.insert(e, self.acts.len() as u32);
+        self.acts.push(Act { ty: k, ground, own });
+        self.acts.len() as u32 - 1
+    }
+
+    fn add_schema(&mut self, e: TermId, k: u32, act: u32) {
+        let occ = self.type_info[&k].occ.clone();
+        let liftable = self.type_info[&k].liftable.clone();
+        let params: Vec<TermId> = self.st.args(e).to_vec();
+        // pattern atoms
+        let mut templates = vec![e];
+        let mut pmemo = FxHashMap::default();
+        let mut pat = Vec::with_capacity(occ.len());
+        for &a in &occ {
+            let pred = self.st.atoms[a as usize].pred;
+            let args = self.st.atoms[a as usize].args.clone();
+            let new: Vec<TermId> =
+                args.iter().map(|&t| pattern_term(self.st, t, &params, &liftable, &mut templates, &mut pmemo)).collect();
+            pat.push(self.st.atom(pred, new));
+        }
+        let n = templates.len() as u32;
+        // the nested terms at the root are generic elements, not roots
+        let mut defaults: Vec<TermId> = vec![e];
+        let mut dmemo = FxHashMap::default();
+        for v in 1..templates.len() {
+            let d = {
+                let denv = |x: u32| defaults.get(x as usize).copied();
+                self.st.subst_term(templates[v], &denv, &mut dmemo)
+            };
+            defaults.push(d);
+            self.default_chain.insert(d);
+        }
+        self.act_schema[act as usize] = true;
+        self.schemas.push(Schema { ty: k, act, pat, templates });
+        self.stats.schemas += 1;
+        // the most general instance
+        let theta: Vec<TermId> = (0..n).map(|i| self.st.var(i)).collect();
+        self.add_inst((self.schemas.len() as u32 - 1, theta));
+    }
+
+    /// The variant of `theta` in which the variables of `mask` stand for
+    /// their nested epsilon terms, and the critical instances of its
+    /// grounding.
+    fn build_variant(&mut self, si: u32, theta: &[TermId], mask: u64, active: Option<&[bool]>) -> (Variant, Vec<(TermId, TermId)>) {
+        let mut mask = mask;
+        let templates = self.schemas[si as usize].templates.clone();
+        let pat = self.schemas[si as usize].pat.clone();
+        let bot = self.bot;
+        let n = templates.len();
+        let mut te: Vec<TermId> = Vec::with_capacity(n);
+        let mut vals: Vec<TermId> = Vec::with_capacity(n);
+        let mut nested: Vec<TermId> = Vec::with_capacity(n);
+        let mut chain = Vec::new();
+        let (mut tm, mut vm, mut bm) = (FxHashMap::default(), FxHashMap::default(), FxHashMap::default());
+        for v in 0..n {
+            let nv = {
+                let venv = |x: u32| vals.get(x as usize).copied();
+                self.st.subst_term(templates[v], &venv, &mut vm)
+            };
+            if let (Some(act), true) = (active, v > 0) {
+                // a nested term that is not active is a witness: put it back
+                if !self.is_active(nv, act) {
+                    mask |= 1 << v;
+                }
+            }
+            if mask >> v & 1 == 1 {
+                let d = {
+                    let tenv = |x: u32| te.get(x as usize).copied();
+                    self.st.subst_term(templates[v], &tenv, &mut tm)
+                };
+                te.push(d);
+                vals.push(nv);
+            } else {
+                let benv = |_: u32| Some(bot);
+                let val = self.st.subst_term(theta[v], &benv, &mut bm);
+                te.push(theta[v]);
+                vals.push(val);
+                if nv != val {
+                    chain.push((nv, val));
+                }
+            }
+            nested.push(nv);
+        }
+        for &nv in &nested[1..] {
+            if self.st.eps_type(nv).map_or(false, |k| self.st.types[k as usize].gamma) {
+                self.ensure_act(nv);
+            }
+        }
+        let tenv = |x: u32| te.get(x as usize).copied();
+        let venv = |x: u32| vals.get(x as usize).copied();
+        let pats: Vec<AtomId> = pat.iter().map(|&a| self.st.subst_atom(a, &tenv, &mut tm)).collect();
+        let gnd: Vec<AtomId> = pat.iter().map(|&a| self.st.subst_atom(a, &venv, &mut vm)).collect();
+        let open: Vec<bool> = pats.iter().map(|&a| !self.st.atoms[a as usize].ground).collect();
+        (Variant { mask, nested, theta: te, pats, gnd, open }, chain)
+    }
+
+    /// Add an instance of a schema, and its grounding to the SAT problem.
+    fn add_inst(&mut self, key: Key) {
+        if self.inst_keys.contains(&key) {
+            return;
+        }
+        self.inst_keys.insert(key.clone());
+        let (si, theta) = key;
+        let t0 = Instant::now();
+        let (variant, chain) = self.build_variant(si, &theta, 0, None);
+        self.stats.t_build += t0.elapsed().as_nanos();
+        if chain.iter().any(|&(_, t)| self.st.terms[t as usize].weight > self.opts.max_weight) {
+            return;
+        }
+        self.insts.push(Inst { schema: si, theta, variants: vec![variant], last: 0 });
+        self.stats.insts += 1;
+        for (e, t) in chain {
+            self.add_instance(e, t);
+        }
+    }
+
+    fn is_active(&self, t: TermId, active: &[bool]) -> bool {
+        self.act_of.get(&t).map_or(false, |&s| active.get(s as usize).copied().unwrap_or(false))
+    }
+
+    /// Does the treatment of every variable in `v` agree with the model?
+    fn fits(&self, v: &Variant, active: &[bool]) -> bool {
+        (1..v.nested.len()).all(|i| self.is_active(v.nested[i], active) != (v.mask >> i & 1 == 1))
+    }
+
+    /// The variant of instance `i` that fits the model.
+    fn variant(&mut self, i: usize, active: &[bool]) -> usize {
+        let last = self.insts[i].last;
+        if self.fits(&self.insts[i].variants[last], active) {
+            return last;
+        }
+        let (si, theta) = (self.insts[i].schema, self.insts[i].theta.clone());
+        let (v, chain) = self.build_variant(si, &theta, 0, Some(active));
+        let k = match self.insts[i].variants.iter().position(|x| x.mask == v.mask) {
+            Some(k) => k,
+            None => {
+                self.insts[i].variants.push(v);
+                for (e, t) in chain {
+                    self.add_instance(e, t);
+                }
+                self.insts[i].variants.len() - 1
+            }
+        };
+        self.insts[i].last = k;
+        k
+    }
+
+    /// Generalize again every variable that is bound to exactly the nested
+    /// epsilon term it stands for, and renumber the variables.
+    fn relift(&mut self, si: u32, theta: Vec<TermId>) -> Vec<TermId> {
+        let templates = self.schemas[si as usize].templates.clone();
+        let mut next = 0;
+        for &t in &theta {
+            self.st.max_var(t, &mut next);
+        }
+        let mut memo = FxHashMap::default();
+        let mut out = theta.clone();
+        let mut changed = false;
+        for v in 1..theta.len() {
+            let tenv = |x: u32| theta.get(x as usize).copied();
+            if self.st.subst_term(templates[v], &tenv, &mut memo) == theta[v] {
+                out[v] = self.st.var(next);
+                next += 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            return out;
+        }
+        let u = Unifier::new(0, 0);
+        let mut names = FxHashMap::default();
+        out.iter().map(|&t| u.resolve(self.st, t, 0, &mut names)).collect()
+    }
+
+    fn atom_value(&self, a: AtomId) -> bool {
+        // atoms outside the SAT problem are unconstrained: read them as false
+        self.enc.atom_var(a).map_or(false, |v| self.model[v as usize])
+    }
+
+    /// The instance `theta . u` of variant `k` of instance `i` (in bank
+    /// `b`), if it is new and more specific.
+    fn specialize(&mut self, i: usize, k: usize, u: &Unifier, b: u8) -> Option<Key> {
+        let theta = self.insts[i].variants[k].theta.clone();
+        let mut names = FxHashMap::default();
+        let new: Vec<TermId> = theta.iter().map(|&t| u.resolve(self.st, t, b, &mut names)).collect();
+        let si = self.insts[i].schema;
+        let new = self.relift(si, new);
+        if new == self.insts[i].theta {
+            return None; // a renaming
+        }
+        let key = (si, new);
+        if self.inst_keys.contains(&key) {
+            return None;
+        }
+        Some(key)
+    }
+
+    fn atom_cost(&self, a: AtomId) -> u32 {
+        let mut c = 0u32;
+        for &t in self.st.atoms[a as usize].args.iter() {
+            let ti = &self.st.terms[t as usize];
+            c = c.saturating_add(ti.weight + 8 * ti.eps_depth);
+        }
+        c
+    }
+
+    fn push_pending(&mut self, p: Pending, cost: u32) {
+        let id = self.pool.len();
+        self.pool.push(Some(p));
+        self.pool_live += 1;
+        self.heap.push(std::cmp::Reverse((cost, id)));
+    }
+
+    /// The instance that a pending conflict asks for, if it is new.
+    fn resolve_pending(&mut self, p: Pending) -> Option<Key> {
+        let (a, b) = (p.lit as usize, p.partner as usize);
+        let mut u = Unifier::new(self.lits[a].nvars as usize, self.lits[b].nvars as usize);
+        let aargs = self.st.atoms[self.lits[a].atom as usize].args.clone();
+        let bargs = self.st.atoms[self.lits[b].atom as usize].args.clone();
+        if !aargs.iter().zip(bargs.iter()).all(|(&x, &y)| u.unify(self.st, x, 0, y, 1)) {
+            return None;
+        }
+        self.stats.specialized += 1;
+        self.specialize(p.inst as usize, p.variant as usize, &u, 0)
+    }
+
+    /// Expand queued literals into pending conflicts until the pool holds
+    /// `want` of them. A literal that is no longer selected is dropped: it
+    /// is queued again when it is selected again. A pair of two queued
+    /// literals is left to the one expanded last, so that it is looked at
+    /// only when both are selected.
+    fn process_queue(&mut self, want: usize) {
+        let round = self.stats.rounds;
+        while self.pool_live < want && !self.expired() {
+            let Some(a) = self.next_queued() else { break };
+            let a = a as usize;
+            self.lits[a].queued = false;
+            if self.lits[a].stamp != round {
+                continue;
+            }
+            let wa = self.atom_cost(self.lits[a].atom);
+            for x in 0..self.lits[a].partners.len() {
+                let b = self.lits[a].partners[x] as usize;
+                self.stats.scanned += 1;
+                let lb = &self.lits[b];
+                if lb.stamp != round || lb.queued {
+                    continue;
+                }
+                // the partner relation already says that the literals unify
+                let cost = wa + self.atom_cost(lb.atom);
+                for k in 0..self.lits[a].owners.len() {
+                    let (i, v) = self.lits[a].owners[k];
+                    self.push_pending(Pending { inst: i, variant: v, lit: a as u32, partner: b as u32 }, cost);
+                }
+                for k in 0..self.lits[b].owners.len() {
+                    let (i, v) = self.lits[b].owners[k];
+                    self.push_pending(Pending { inst: i, variant: v, lit: b as u32, partner: a as u32 }, cost);
+                }
+            }
+        }
+    }
+
+    /// The next literal to expand: alternately the cheapest and the oldest.
+    fn next_queued(&mut self) -> Option<u32> {
+        self.qpicks += 1;
+        if !self.opts.cost_queue || self.qpicks % (self.opts.age_ratio + 1) == 0 {
+            while let Some(a) = self.queue.pop_front() {
+                if self.lits[a as usize].queued {
+                    return Some(a);
+                }
+            }
+        }
+        while let Some(std::cmp::Reverse((_, a))) = self.qheap.pop() {
+            if self.lits[a as usize].queued {
+                return Some(a);
+            }
+        }
+        while let Some(a) = self.queue.pop_front() {
+            if self.lits[a as usize].queued {
+                return Some(a);
+            }
+        }
+        None
+    }
+
+    /// The next pending conflict: alternately the cheapest and the oldest.
+    fn pop_pending(&mut self) -> Option<Pending> {
+        self.picks += 1;
+        if self.picks % (self.opts.age_ratio + 1) == 0 {
+            while self.fifo < self.pool.len() {
+                self.fifo += 1;
+                if let Some(k) = self.pool[self.fifo - 1].take() {
+                    self.pool_live -= 1;
+                    return Some(k);
+                }
+            }
+        }
+        while let Some(std::cmp::Reverse((_, id))) = self.heap.pop() {
+            if let Some(k) = self.pool[id].take() {
+                self.pool_live -= 1;
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    /// The record of a selected literal; a new literal is unified with all
+    /// literals of opposite sign.
+    fn lit(&mut self, atom: AtomId, val: bool) -> u32 {
+        if let Some(&id) = self.lit_of.get(&(atom, val)) {
+            return id;
+        }
+        let st: &Store = self.st;
+        let (pred, ground) = (st.atoms[atom as usize].pred, st.atoms[atom as usize].ground);
+        let args = &st.atoms[atom as usize].args;
+        let mut nvars = 0;
+        for &t in args.iter() {
+            st.max_var(t, &mut nvars);
+        }
+        let fp = crate::index::fingerprint(st, args);
+        let id = self.lits.len() as u32;
+        let mut partners = Vec::new();
+        let mut u = std::mem::take(&mut self.unifier);
+        let mut cands = Vec::new();
+        if let Some(index) = self.lit_index.get(&(pred, !val)) {
+            index.unifiable(&fp, &mut cands);
+            for (n, &b) in cands.iter().enumerate() {
+                if n % 64 == 63 && self.opts.deadline.map_or(false, |d| Instant::now() >= d) {
+                    break; // the search is over anyway
+                }
+                let lb = &self.lits[b as usize];
+                if ground && lb.ground {
+                    continue;
+                }
+                self.stats.unifications += 1;
+                u.reset(nvars as usize, lb.nvars as usize);
+                let bargs = &st.atoms[lb.atom as usize].args;
+                if args.iter().zip(bargs.iter()).all(|(&p, &q)| u.unify(st, p, 0, q, 1)) {
+                    partners.push(b);
+                }
+            }
+        }
+        self.unifier = u;
+        for &b in &partners {
+            self.lits[b as usize].partners.push(id);
+        }
+        self.lits.push(Lit {
+            atom,
+            val,
+            ground,
+            nvars,
+            partners,
+            stamp: 0,
+            owners: Vec::new(),
+            prev_owners: Vec::new(),
+            fresh: true,
+            queued: false,
+        });
+        self.lit_of.insert((atom, val), id);
+        self.lit_index.entry((pred, val)).or_insert_with(crate::index::Index::new).insert(&fp, id);
+        id
+    }
+
+    fn select(&mut self, atom: AtomId, val: bool, owner: Option<(u32, u32)>, sel: &mut Vec<u32>) {
+        if self.st.atoms[atom as usize].ground && (self.generic[atom as usize] || self.enc.atom_var(atom).is_none()) {
+            return;
+        }
+        let id = self.lit(atom, val) as usize;
+        let round = self.stats.rounds;
+        let l = &mut self.lits[id];
+        if l.stamp != round {
+            l.fresh = l.stamp + 1 != round;
+            l.stamp = round;
+            l.prev_owners = std::mem::take(&mut l.owners);
+            sel.push(id as u32);
+        }
+        if let (Some(o), false) = (owner, l.ground) {
+            if !l.fresh && !l.prev_owners.contains(&o) {
+                l.fresh = true;
+            }
+            l.owners.push(o);
+        }
+    }
+
+    fn form_value(&self, f: FId, memo: &mut FormMemo) -> bool {
+        if let Some(v) = memo.get(f) {
+            return v;
+        }
+        let v = match &self.st.forms[f as usize] {
+            FNode::True => true,
+            FNode::False => false,
+            FNode::Atom(a) => self.atom_value(*a),
+            FNode::Not(a) => !self.form_value(*a, memo),
+            FNode::And(xs) => xs.iter().all(|&x| self.form_value(x, memo)),
+            FNode::Or(xs) => xs.iter().any(|&x| self.form_value(x, memo)),
+            FNode::Imp(a, b) => !self.form_value(*a, memo) || self.form_value(*b, memo),
+            FNode::Iff(a, b) => self.form_value(*a, memo) == self.form_value(*b, memo),
+        };
+        memo.set(f, v);
+        v
+    }
+
+    /// Literals that justify the value of a closed formula.
+    fn justify_form(&self, f: FId, memo: &mut FormMemo, out: &mut Vec<(AtomId, bool)>) {
+        let v = self.form_value(f, memo);
+        match &self.st.forms[f as usize] {
+            FNode::True | FNode::False => {}
+            FNode::Atom(a) => out.push((*a, v)),
+            FNode::Not(a) => self.justify_form(*a, memo, out),
+            FNode::And(xs) | FNode::Or(xs) => {
+                let all = matches!(&self.st.forms[f as usize], FNode::And(_)) == v;
+                if all {
+                    xs.iter().for_each(|&x| self.justify_form(x, memo, out));
+                } else if let Some(&x) = xs.iter().find(|&&x| self.form_value(x, memo) == v) {
+                    self.justify_form(x, memo, out);
+                }
+            }
+            FNode::Imp(a, b) => {
+                if !v {
+                    self.justify_form(*a, memo, out);
+                    self.justify_form(*b, memo, out);
+                } else if self.form_value(*b, memo) {
+                    self.justify_form(*b, memo, out);
+                } else {
+                    self.justify_form(*a, memo, out);
+                }
+            }
+            FNode::Iff(a, b) => {
+                self.justify_form(*a, memo, out);
+                self.justify_form(*b, memo, out);
+            }
+        }
+    }
+
+    /// Find conflicts of the current model. The flag says that critical
+    /// instances were added on the way, so that the model is out of date.
+    fn gather(&mut self) -> (bool, bool) {
+        let active: Vec<bool> = self
+            .acts
+            .iter()
+            .map(|s| {
+                let vals: Vec<bool> = s.ground.iter().map(|&a| self.atom_value(a)).collect();
+                !eval(&self.type_info[&s.ty].shape, &vals)
+            })
+            .collect();
+        self.generic.clear();
+        self.generic.resize(self.st.atoms.len(), false);
+        for (act, _) in self.acts.iter().zip(active.iter()).filter(|&(_, &a)| a) {
+            for &a in &act.own {
+                self.generic[a as usize] = true;
+            }
+        }
+        // the variant of each instance that fits the model
+        let n = self.insts.len();
+        let before = self.stats.instances;
+        let mut variant: Vec<usize> = vec![usize::MAX; n];
+        let mut covered: FxHashSet<TermId> = FxHashSet::default();
+        let t0 = Instant::now();
+        for i in 0..n {
+            if i % 256 == 0 && self.expired() {
+                return (false, false);
+            }
+            if active.get(self.schemas[self.insts[i].schema as usize].act as usize).copied().unwrap_or(false) {
+                variant[i] = self.variant(i, &active);
+                covered.extend(self.insts[i].variants[variant[i]].nested[1..].iter().copied());
+            }
+        }
+        // an active term that no instance of an active block looks after
+        // (it is nested in a block whose root is not active) gets a schema
+        // when there is nothing else to do
+        let mut uncovered = Vec::new();
+        for i in 0..active.len() {
+            if active[i] && !self.act_schema[i] && !covered.contains(&self.act_term[i]) {
+                uncovered.push(i);
+            }
+        }
+        self.uncovered = uncovered;
+        self.stats.variant_ms += t0.elapsed().as_millis();
+        let t0 = Instant::now();
+        if self.stats.instances != before {
+            return (false, true);
+        }
+        // selected literals: of the input formulas,
+        let mut sel: Vec<u32> = Vec::new();
+        let mut memo = std::mem::take(&mut self.form_memo);
+        memo.begin(self.st.forms.len());
+        let mut just = Vec::new();
+        for i in 0..self.inputs.len() {
+            self.justify_form(self.inputs[i].form, &mut memo, &mut just);
+        }
+        self.form_memo = memo;
+        for (a, v) in just.drain(..) {
+            self.select(a, v, None, &mut sel);
+        }
+        // of the bodies of the witnesses,
+        for i in 0..active.len() {
+            if active[i] {
+                continue;
+            }
+            let act = &self.acts[i];
+            let vals: Vec<bool> = act.ground.iter().map(|&a| self.atom_value(a)).collect();
+            let none = vec![false; vals.len()];
+            let mut js = Vec::new();
+            justify(&self.type_info[&act.ty].shape, &vals, &none, &mut js);
+            let lits: Vec<(AtomId, bool)> = js.into_iter().map(|(occ, v)| (act.ground[occ as usize], v)).collect();
+            for (a, v) in lits {
+                self.select(a, v, None, &mut sel);
+            }
+        }
+        // and of the instances
+        for i in 0..n {
+            if i % 256 == 0 && self.expired() {
+                break;
+            }
+            if variant[i] == usize::MAX {
+                continue;
+            }
+            let inst = &self.insts[i];
+            let var = &inst.variants[variant[i]];
+            let vals: Vec<bool> = var.gnd.iter().map(|&a| self.atom_value(a)).collect();
+            let info = &self.type_info[&self.schemas[inst.schema as usize].ty];
+            if eval(&info.shape, &vals) {
+                continue; // not (yet) constrained by the SAT problem
+            }
+            let mut js = Vec::new();
+            justify(&info.shape, &vals, &var.open, &mut js);
+            js.sort_unstable();
+            js.dedup();
+            let lits: Vec<(AtomId, bool)> = js.into_iter().map(|(occ, v)| (var.pats[occ as usize], v)).collect();
+            for (a, v) in lits {
+                self.select(a, v, Some((i as u32, variant[i] as u32)), &mut sel);
+            }
+        }
+        let round = self.stats.rounds;
+        if self.opts.trace {
+            eprintln!(
+                "% round {}: {} of {} epsilon terms active, {} instances, {} selected literals",
+                round,
+                active.iter().filter(|&&a| a).count(),
+                active.len(),
+                n,
+                sel.len()
+            );
+            for &l in &sel {
+                let l = &self.lits[l as usize];
+                eprintln!("%   {}{}", if l.val { "" } else { "~" }, self.st.show_atom(l.atom));
+            }
+        }
+
+        self.stats.lit_ms += t0.elapsed().as_millis();
+        let t0 = Instant::now();
+        // fresh literals wait in a queue; they are expanded into pending
+        // conflicts when the pool runs low
+        for &a in &sel {
+            let l = &self.lits[a as usize];
+            if l.fresh && !l.queued && !(l.ground && l.partners.is_empty()) {
+                let cost = if self.opts.cost_queue { self.atom_cost(l.atom) } else { 0 };
+                self.lits[a as usize].queued = true;
+                self.queue.push_back(a);
+                if self.opts.cost_queue {
+                    self.qheap.push(std::cmp::Reverse((cost, a)));
+                }
+            }
+        }
+        self.stats.unify_ms += t0.elapsed().as_millis();
+        (true, false)
+    }
+
+    fn add_instance(&mut self, e: TermId, t: TermId) {
+        if !self.done.insert((e, t)) {
+            return;
+        }
+        self.ensure_act(e);
+        let t0 = Instant::now();
+        let f = self.st.critical(e, t);
+        self.stats.t_crit += t0.elapsed().as_nanos();
+        if self.opts.trace {
+            eprintln!("% [{}] {} := {}   {}", self.stats.rounds, self.st.show_term(e), self.st.show_term(t), self.st.show_form(f));
+        }
+        self.instances.push((e, t, f));
+        let t0 = Instant::now();
+        self.enc.assert(self.st, f, true, None);
+        self.stats.t_enc += t0.elapsed().as_nanos();
+        let t0 = Instant::now();
+        self.flush();
+        self.stats.t_flush += t0.elapsed().as_nanos();
+        self.stats.instances += 1;
+    }
+
+    /// Encode the input formulas. Called once, before `step`.
+    pub fn start(&mut self) {
+        // which types head a block of their own
+        let nt = self.st.types.len();
+        let (mut lifted, mut opaque) = (vec![false; nt], vec![false; nt]);
+        for k in 0..nt as u32 {
+            if !self.st.types[k as usize].gamma {
+                continue;
+            }
+            self.type_info(k);
+            let info = &self.type_info[&k];
+            for &t in &info.nested {
+                let j = self.st.eps_type(t).unwrap() as usize;
+                if info.liftable.contains(&t) {
+                    lifted[j] = true;
+                } else {
+                    opaque[j] = true;
+                }
+            }
+        }
+        self.root_type = (0..nt).map(|k| !lifted[k] || opaque[k]).collect();
+        for i in 0..self.inputs.len() {
+            self.enc.assert(self.st, self.inputs[i].form, true, None);
+        }
+        self.flush();
+        self.initial = false;
+    }
+
+    /// One round: a SAT call, then the instances its model asks for.
+    pub fn step(&mut self) -> Step {
+        if self.expired() {
+            return Step::Done(Outcome::Timeout);
+        }
+        self.stats.rounds += 1;
+        let t0 = Instant::now();
+        let r = self.sat.solve();
+        self.stats.sat_ms += t0.elapsed().as_millis();
+        match r {
+            None => return Step::Done(Outcome::Timeout),
+            Some(false) => return Step::Done(Outcome::Proved),
+            Some(true) => {}
+        }
+        let nv = self.enc.nvars as usize;
+        self.model.clear();
+        self.model.push(false);
+        for v in 1..=nv {
+            self.model.push(self.sat.value(v as i32).unwrap_or(false));
+        }
+        let t0 = Instant::now();
+        let (_, changed) = self.gather();
+        self.stats.select_ms += t0.elapsed().as_millis();
+        if changed {
+            return Step::Continue;
+        }
+        let t0 = Instant::now();
+        // the batch starts small and doubles every round up to its limit
+        let batch = self.opts.batch.min(16usize << self.stats.rounds.min(20));
+        let mut added = 0;
+        let want = 2 * batch + 256;
+        self.process_queue(want);
+        while added < batch && !self.expired() {
+            let p = match self.pop_pending() {
+                Some(p) => p,
+                None => {
+                    self.process_queue(want);
+                    match self.pop_pending() {
+                        Some(p) => p,
+                        None => break,
+                    }
+                }
+            };
+            let Some(key) = self.resolve_pending(p) else { continue };
+            let n = self.stats.instances + self.stats.insts;
+            self.add_inst(key);
+            if self.stats.instances + self.stats.insts != n {
+                added += 1;
+            }
+        }
+        if added == 0 && !self.expired() {
+            if !self.uncovered.is_empty() {
+                for i in std::mem::take(&mut self.uncovered) {
+                    let (e, k) = (self.act_term[i], self.acts[i].ty);
+                    self.add_schema(e, k, i as u32);
+                }
+                return Step::Continue;
+            }
+            // before giving up, look at the activity of every term
+            if !self.all_tracked {
+                self.all_tracked = true;
+                let n = self.acts.len();
+                let terms: Vec<TermId> = self.seen_terms.iter().copied().collect();
+                for t in terms {
+                    if self.st.eps_type(t).map_or(false, |k| self.st.types[k as usize].gamma) {
+                        self.ensure_act(t);
+                    }
+                }
+                if self.acts.len() != n {
+                    return Step::Continue;
+                }
+            }
+            return Step::Done(Outcome::Saturated);
+        }
+        self.stats.add_ms += t0.elapsed().as_millis();
+        Step::Continue
+    }
+
+    /// The certified proof, once `step` has returned `Proved`.
+    pub fn proof(&mut self) -> Proof {
+        let t0 = Instant::now();
+        let proof = self.certify();
+        self.stats.certify_ms = t0.elapsed().as_millis();
+        proof
+    }
+
+    /// Extract the instances actually used and independently check the
+    /// propositional refutation.
+    fn certify(&mut self) -> Proof {
+        let total = self.instances.len();
+        // 1. a core of the instances, with a fresh solver under assumptions
+        let mut core: Vec<usize> = (0..total).collect();
+        {
+            let mut enc = Encoder::new();
+            let mut sat: Sat = cadical::Solver::new();
+            sat.set_callbacks(Some(Callbacks { deadline: self.opts.deadline }));
+            for inp in self.inputs {
+                enc.assert(self.st, inp.form, true, None);
+            }
+            let mut sels = Vec::with_capacity(total);
+            for &(_, _, f) in &self.instances {
+                let g = enc.new_var();
+                enc.assert(self.st, f, true, Some(g));
+                sels.push(g);
+            }
+            for c in enc.out.drain(..) {
+                sat.add_clause(c);
+            }
+            if sat.solve_with(sels.iter().copied()) == Some(false) {
+                core = (0..total).filter(|&i| sat.failed(sels[i])).collect();
+            }
+        }
+        let core_inst: Vec<(TermId, TermId, FId)> = core.iter().map(|&i| self.instances[i]).collect();
+        let mut proof = Proof { core: core_inst, total_instances: total, checked: None, clauses: 0 };
+        if !self.opts.certify {
+            return proof;
+        }
+        // 2. rebuild the core with the trusted constructor, re-encode from scratch
+        let mut enc = Encoder::new();
+        for inp in self.inputs {
+            enc.assert(self.st, inp.form, true, None);
+        }
+        for &(e, t, f) in &proof.core {
+            let again = self.st.critical(e, t);
+            assert_eq!(again, f, "critical instance is not reproduced by the constructor");
+            enc.assert(self.st, again, true, None);
+        }
+        let clauses: Vec<Vec<i32>> = enc.out.drain(..).collect();
+        proof.clauses = clauses.len();
+        // 3. refute them again, trusting only the unit-propagation checker
+        let deadline = self.opts.deadline;
+        let stop = || deadline.map_or(false, |d| Instant::now() >= d);
+        proof.checked = crate::check::refute(&clauses, 2_000_000, &stop);
+        proof
+    }
+
+    pub fn pool_size(&self) -> usize {
+        self.pool.len()
+    }
+
+    pub fn natoms(&self) -> usize {
+        self.enc.natoms()
+    }
+    pub fn nclauses(&self) -> usize {
+        self.enc.nclauses
+    }
+}
+
+/// Does `n` occur in `f` outside the subformula `own`?
+fn occurs_outside(st: &Store, f: FId, n: TermId, own: FId) -> bool {
+    if f == own {
+        return false;
+    }
+    match &st.forms[f as usize] {
+        FNode::True | FNode::False => false,
+        FNode::Atom(a) => st.atoms[*a as usize].args.iter().any(|&t| st.has_subterm(t, n)),
+        FNode::Not(a) => occurs_outside(st, *a, n, own),
+        FNode::And(xs) | FNode::Or(xs) => xs.iter().any(|&x| occurs_outside(st, x, n, own)),
+        FNode::Imp(a, b) | FNode::Iff(a, b) => occurs_outside(st, *a, n, own) || occurs_outside(st, *b, n, own),
+    }
+}
+
+/// Pattern of a canonical body term for a schema with parameters `params`:
+/// `X0` becomes `V0`, parameters are filled in, and a nested epsilon term
+/// (of a type that may need instances) that still depends on pattern
+/// variables becomes a pattern variable of its own.
+fn pattern_term(
+    st: &mut Store,
+    t: TermId,
+    params: &[TermId],
+    liftable: &FxHashSet<TermId>,
+    templates: &mut Vec<TermId>,
+    memo: &mut FxHashMap<TermId, TermId>,
+) -> TermId {
+    if st.is_ground(t) {
+        return t;
+    }
+    if let Some(&r) = memo.get(&t) {
+        return r;
+    }
+    let r = match st.terms[t as usize].node.clone() {
+        TermNode::Var(0) => st.var(0),
+        TermNode::Var(v) => params[v as usize - 1],
+        TermNode::App(f, args) => {
+            let new: Vec<TermId> = args.iter().map(|&a| pattern_term(st, a, params, liftable, templates, memo)).collect();
+            let app = st.app(f, new);
+            let nested_gamma = !st.is_ground(app) && liftable.contains(&t);
+            if nested_gamma {
+                let i = match templates.iter().position(|&x| x == app) {
+                    Some(i) => i,
+                    None if templates.len() < 64 => {
+                        templates.push(app);
+                        templates.len() - 1
+                    }
+                    None => usize::MAX,
+                };
+                if i == usize::MAX {
+                    app
+                } else {
+                    st.var(i as u32)
+                }
+            } else {
+                app
+            }
+        }
+    };
+    memo.insert(t, r);
+    r
+}

@@ -1,0 +1,481 @@
+//! An independent reverse-unit-propagation (RUP) checker.
+//!
+//! This is the trusted propositional core of a certificate: it only ever
+//! adds a lemma after checking, by unit propagation alone, that the lemma
+//! follows from the clauses it already holds. A refutation is accepted when
+//! unit propagation over the original clauses and the verified lemmas
+//! derives a conflict. Lemmas that fail the check are simply not used.
+//!
+//! The lemmas are proposed by a small conflict-driven solver in this file,
+//! which is not part of the trusted core.
+
+pub struct Rup {
+    clauses: Vec<Vec<i32>>,
+    watches: Vec<Vec<u32>>,
+    assign: Vec<i8>,
+    trail: Vec<i32>,
+    qhead: usize,
+    pub inconsistent: bool,
+}
+
+fn idx(l: i32) -> usize {
+    ((l.unsigned_abs() as usize) << 1) | (l < 0) as usize
+}
+
+impl Rup {
+    pub fn new() -> Self {
+        Rup { clauses: Vec::new(), watches: Vec::new(), assign: Vec::new(), trail: Vec::new(), qhead: 0, inconsistent: false }
+    }
+
+    fn grow(&mut self, l: i32) {
+        let v = l.unsigned_abs() as usize;
+        if v >= self.assign.len() {
+            self.assign.resize(v + 1, 0);
+            self.watches.resize((v + 1) << 1, Vec::new());
+        }
+    }
+
+    fn value(&self, l: i32) -> i8 {
+        let a = self.assign[l.unsigned_abs() as usize];
+        if l < 0 {
+            -a
+        } else {
+            a
+        }
+    }
+
+    fn enqueue(&mut self, l: i32) {
+        self.assign[l.unsigned_abs() as usize] = if l < 0 { -1 } else { 1 };
+        self.trail.push(l);
+    }
+
+    /// Unit propagation; returns true on conflict.
+    fn propagate(&mut self) -> bool {
+        while self.qhead < self.trail.len() {
+            let p = self.trail[self.qhead];
+            self.qhead += 1;
+            let fl = -p; // this literal just became false
+            let mut ws = std::mem::take(&mut self.watches[idx(fl)]);
+            let mut i = 0;
+            let mut conflict = false;
+            while i < ws.len() {
+                let ci = ws[i] as usize;
+                // make the false literal the second watch
+                if self.clauses[ci][0] == fl {
+                    self.clauses[ci].swap(0, 1);
+                }
+                let first = self.clauses[ci][0];
+                if self.value(first) == 1 {
+                    i += 1;
+                    continue;
+                }
+                let mut moved = false;
+                for k in 2..self.clauses[ci].len() {
+                    let l = self.clauses[ci][k];
+                    if self.value(l) != -1 {
+                        self.clauses[ci].swap(1, k);
+                        self.watches[idx(l)].push(ci as u32);
+                        ws.swap_remove(i);
+                        moved = true;
+                        break;
+                    }
+                }
+                if moved {
+                    continue;
+                }
+                if self.value(first) == -1 {
+                    conflict = true;
+                    break;
+                }
+                self.enqueue(first);
+                i += 1;
+            }
+            self.watches[idx(fl)].append(&mut ws);
+            if conflict {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn backtrack(&mut self, to: usize) {
+        while self.trail.len() > to {
+            let l = self.trail.pop().unwrap();
+            self.assign[l.unsigned_abs() as usize] = 0;
+        }
+        self.qhead = to;
+    }
+
+    /// Add a clause without checking it (an original clause, or a lemma
+    /// that has just passed `is_rup`).
+    pub fn add(&mut self, clause: &[i32]) {
+        if self.inconsistent {
+            return;
+        }
+        let mut c: Vec<i32> = clause.to_vec();
+        c.sort_unstable();
+        c.dedup();
+        for &l in &c {
+            self.grow(l);
+        }
+        if c.iter().any(|&l| self.value(l) == 1) {
+            return; // satisfied at the root
+        }
+        c.retain(|&l| self.value(l) == 0); // drop literals false at the root
+        match c.len() {
+            0 => self.inconsistent = true,
+            1 => {
+                self.enqueue(c[0]);
+                if self.propagate() {
+                    self.inconsistent = true;
+                }
+            }
+            _ => {
+                let ci = self.clauses.len() as u32;
+                self.watches[idx(c[0])].push(ci);
+                self.watches[idx(c[1])].push(ci);
+                self.clauses.push(c);
+            }
+        }
+    }
+
+    /// Does `clause` follow from the held clauses by unit propagation?
+    pub fn is_rup(&mut self, clause: &[i32]) -> bool {
+        if self.inconsistent {
+            return true;
+        }
+        let mark = self.trail.len();
+        let mut conflict = false;
+        for &l in clause {
+            self.grow(l);
+            match self.value(l) {
+                1 => {
+                    conflict = true;
+                    break;
+                }
+                0 => self.enqueue(-l),
+                _ => {}
+            }
+        }
+        if !conflict {
+            conflict = self.propagate();
+        }
+        self.backtrack(mark);
+        conflict
+    }
+}
+
+/// A small conflict-driven solver that is used only to *propose* lemmas.
+/// It is not trusted: every lemma it produces is re-checked by `Rup`.
+struct Cdcl {
+    cls: Vec<Vec<i32>>,
+    watches: Vec<Vec<u32>>,
+    val: Vec<i8>,
+    level: Vec<u32>,
+    reason: Vec<u32>,
+    trail: Vec<i32>,
+    lim: Vec<usize>,
+    qhead: usize,
+    act: Vec<f64>,
+    inc: f64,
+    seen: Vec<bool>,
+}
+
+const NO_REASON: u32 = u32::MAX;
+
+impl Cdcl {
+    fn value(&self, l: i32) -> i8 {
+        let a = self.val[l.unsigned_abs() as usize];
+        if l < 0 {
+            -a
+        } else {
+            a
+        }
+    }
+
+    fn enqueue(&mut self, l: i32, reason: u32) {
+        let v = l.unsigned_abs() as usize;
+        self.val[v] = if l < 0 { -1 } else { 1 };
+        self.level[v] = self.lim.len() as u32;
+        self.reason[v] = reason;
+        self.trail.push(l);
+    }
+
+    fn attach(&mut self, c: Vec<i32>) -> u32 {
+        let ci = self.cls.len() as u32;
+        self.watches[idx(c[0])].push(ci);
+        self.watches[idx(c[1])].push(ci);
+        self.cls.push(c);
+        ci
+    }
+
+    fn propagate(&mut self) -> Option<u32> {
+        while self.qhead < self.trail.len() {
+            let fl = -self.trail[self.qhead];
+            self.qhead += 1;
+            let mut ws = std::mem::take(&mut self.watches[idx(fl)]);
+            let mut i = 0;
+            let mut conflict = None;
+            while i < ws.len() {
+                let ci = ws[i] as usize;
+                if self.cls[ci][0] == fl {
+                    self.cls[ci].swap(0, 1);
+                }
+                let first = self.cls[ci][0];
+                if self.value(first) == 1 {
+                    i += 1;
+                    continue;
+                }
+                let mut moved = false;
+                for k in 2..self.cls[ci].len() {
+                    let l = self.cls[ci][k];
+                    if self.value(l) != -1 {
+                        self.cls[ci].swap(1, k);
+                        self.watches[idx(l)].push(ci as u32);
+                        ws.swap_remove(i);
+                        moved = true;
+                        break;
+                    }
+                }
+                if moved {
+                    continue;
+                }
+                if self.value(first) == -1 {
+                    conflict = Some(ci as u32);
+                    break;
+                }
+                self.enqueue(first, ci as u32);
+                i += 1;
+            }
+            self.watches[idx(fl)].append(&mut ws);
+            if conflict.is_some() {
+                return conflict;
+            }
+        }
+        None
+    }
+
+    fn backtrack(&mut self, level: usize) {
+        if self.lim.len() <= level {
+            return;
+        }
+        let to = self.lim[level];
+        while self.trail.len() > to {
+            let l = self.trail.pop().unwrap();
+            self.val[l.unsigned_abs() as usize] = 0;
+        }
+        self.qhead = to;
+        self.lim.truncate(level);
+    }
+
+    /// First-UIP clause of a conflict, and the level to return to.
+    fn analyze(&mut self, mut c: u32) -> (Vec<i32>, usize) {
+        let cur = self.lim.len() as u32;
+        let mut learnt = vec![0];
+        let mut counter = 0;
+        let mut p = 0;
+        let mut i = self.trail.len();
+        loop {
+            for k in 0..self.cls[c as usize].len() {
+                let q = self.cls[c as usize][k];
+                let v = q.unsigned_abs() as usize;
+                if q == p || self.seen[v] || self.level[v] == 0 {
+                    continue;
+                }
+                self.seen[v] = true;
+                self.act[v] += self.inc;
+                if self.level[v] >= cur {
+                    counter += 1;
+                } else {
+                    learnt.push(q);
+                }
+            }
+            loop {
+                i -= 1;
+                if self.seen[self.trail[i].unsigned_abs() as usize] {
+                    break;
+                }
+            }
+            p = self.trail[i];
+            self.seen[p.unsigned_abs() as usize] = false;
+            counter -= 1;
+            if counter == 0 {
+                break;
+            }
+            c = self.reason[p.unsigned_abs() as usize];
+        }
+        learnt[0] = -p;
+        let mut back = 0;
+        for k in 1..learnt.len() {
+            let v = learnt[k].unsigned_abs() as usize;
+            self.seen[v] = false;
+            if self.level[v] as usize > back {
+                back = self.level[v] as usize;
+                learnt.swap(1, k);
+            }
+        }
+        self.inc *= 1.05;
+        if self.inc > 1e100 {
+            self.act.iter_mut().for_each(|a| *a *= 1e-100);
+            self.inc *= 1e-100;
+        }
+        (learnt, back)
+    }
+}
+
+/// Search for a refutation of `clauses`; on success return the learned
+/// clauses in the order they were derived. `None` if the clauses were not
+/// refuted within `max_conflicts` conflicts (or are satisfiable).
+pub fn propose_lemmas(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn() -> bool) -> Option<Vec<Vec<i32>>> {
+    let nvars = clauses.iter().flatten().map(|l| l.unsigned_abs() as usize).max().unwrap_or(0);
+    let mut s = Cdcl {
+        cls: Vec::new(),
+        watches: vec![Vec::new(); (nvars + 1) << 1],
+        val: vec![0; nvars + 1],
+        level: vec![0; nvars + 1],
+        reason: vec![NO_REASON; nvars + 1],
+        trail: Vec::new(),
+        lim: Vec::new(),
+        qhead: 0,
+        act: vec![0.0; nvars + 1],
+        inc: 1.0,
+        seen: vec![false; nvars + 1],
+    };
+    let mut lemmas = Vec::new();
+    for c in clauses {
+        let mut c = c.clone();
+        c.sort_unstable_by_key(|l| (l.abs(), *l));
+        c.dedup();
+        if c.windows(2).any(|w| w[0] == -w[1]) {
+            continue;
+        }
+        match c.len() {
+            0 => return Some(lemmas),
+            1 => match s.value(c[0]) {
+                -1 => return Some(lemmas),
+                0 => s.enqueue(c[0], NO_REASON),
+                _ => {}
+            },
+            _ => {
+                s.attach(c);
+            }
+        }
+    }
+    let mut conflicts = 0;
+    loop {
+        if let Some(c) = s.propagate() {
+            if s.lim.is_empty() {
+                return Some(lemmas);
+            }
+            conflicts += 1;
+            if conflicts > max_conflicts || (conflicts % 256 == 0 && stop()) {
+                return None;
+            }
+            let (learnt, back) = s.analyze(c);
+            s.backtrack(back);
+            lemmas.push(learnt.clone());
+            if learnt.len() == 1 {
+                s.enqueue(learnt[0], NO_REASON);
+            } else {
+                let l = learnt[0];
+                let ci = s.attach(learnt);
+                s.enqueue(l, ci);
+            }
+        } else {
+            // decide: the most active unassigned variable, negatively
+            let mut best = 0;
+            for v in 1..=nvars {
+                if s.val[v] == 0 && (best == 0 || s.act[v] > s.act[best]) {
+                    best = v;
+                }
+            }
+            if best == 0 {
+                return None; // satisfiable
+            }
+            s.lim.push(s.trail.len());
+            s.enqueue(-(best as i32), NO_REASON);
+        }
+    }
+}
+
+/// Refute `clauses`, trusting only `Rup`. Returns the number of lemmas of
+/// the checked refutation.
+pub fn refute(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn() -> bool) -> Option<usize> {
+    let lemmas = propose_lemmas(clauses, max_conflicts, stop)?;
+    let mut rup = Rup::new();
+    for c in clauses {
+        rup.add(c);
+    }
+    let mut used = 0;
+    for l in &lemmas {
+        if rup.inconsistent {
+            break;
+        }
+        if rup.is_rup(l) {
+            rup.add(l);
+            used += 1;
+        }
+    }
+    if rup.inconsistent {
+        Some(used)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_and_rejects_invalid() {
+        let mut r = Rup::new();
+        r.add(&[1, 2]);
+        r.add(&[-1, 2]);
+        assert!(r.is_rup(&[2]));
+        assert!(!r.is_rup(&[1]));
+        assert!(!r.is_rup(&[-2]));
+        assert!(!r.inconsistent);
+        r.add(&[2]);
+        r.add(&[-2, 3]);
+        assert!(r.is_rup(&[3]));
+        r.add(&[-3]);
+        assert!(r.inconsistent);
+    }
+
+    #[test]
+    fn satisfiable_set_is_not_refuted() {
+        let mut r = Rup::new();
+        r.add(&[1, 2, 3]);
+        r.add(&[-1, -2]);
+        r.add(&[-3, 1]);
+        assert!(!r.inconsistent);
+        assert!(!r.is_rup(&[]));
+        assert!(!r.is_rup(&[1]));
+    }
+
+    #[test]
+    fn refutes_pigeonhole() {
+        // 4 pigeons, 3 holes: variable p*3+h+1
+        let v = |p: i32, h: i32| p * 3 + h + 1;
+        let mut cs: Vec<Vec<i32>> = (0..4).map(|p| (0..3).map(|h| v(p, h)).collect()).collect();
+        for h in 0..3 {
+            for p in 0..4 {
+                for q in p + 1..4 {
+                    cs.push(vec![-v(p, h), -v(q, h)]);
+                }
+            }
+        }
+        assert!(refute(&cs, 100_000, &|| false).is_some());
+        cs.remove(0); // now satisfiable
+        assert!(refute(&cs, 100_000, &|| false).is_none());
+    }
+
+    #[test]
+    fn refutes_trivial_cases() {
+        assert!(refute(&[vec![]], 10, &|| false).is_some());
+        assert!(refute(&[vec![1], vec![-1]], 10, &|| false).is_some());
+        assert!(refute(&[vec![1, -1]], 10, &|| false).is_none());
+        assert!(refute(&[], 10, &|| false).is_none());
+    }
+}

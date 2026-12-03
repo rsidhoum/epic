@@ -1,0 +1,47 @@
+# file                       expected SZS status
+# Every Theorem/Unsatisfiable answer must also carry an RUP-checked refutation.
+# GaveUp is the right answer for a non-theorem: epic never claims a countermodel.
+alpha.p                      Theorem
+chain.p                      Theorem
+clauses.p                    Unsatisfiable
+drinker.p                    Theorem
+eps-critical.p               Theorem
+eps-nested.p                 Theorem
+eps-witness.p                Theorem
+equality.p                   Inappropriate
+invalid-alternation.p        GaveUp
+nested.p                     Theorem
+new-atom.p                   Theorem
+propositional.p              Theorem
+typed.p                      Inappropriate
+unconstrained.p              GaveUp
+valid-alternation.p          Theorem
+worked.p                     Theorem
+pelletier/p18.p              Theorem
+pelletier/p19.p              Theorem
+pelletier/p20.p              Theorem
+pelletier/p21.p              Theorem
+pelletier/p22.p              Theorem
+pelletier/p23.p              Theorem
+pelletier/p24.p              Theorem
+pelletier/p25.p              Theorem
+pelletier/p26.p              Theorem
+pelletier/p27.p              Theorem
+pelletier/p28.p              Theorem
+pelletier/p29.p              Theorem
+pelletier/p30.p              Theorem
+pelletier/p31.p              Theorem
+pelletier/p32.p              Theorem
+pelletier/p33.p              Theorem
+pelletier/p34.p              Theorem
+pelletier/p35.p              Theorem
+pelletier/p36.p              Theorem
+pelletier/p37.p              Theorem
+pelletier/p39.p              Theorem
+pelletier/p40.p              Theorem
+pelletier/p41.p              Theorem
+pelletier/p42.p              Theorem
+pelletier/p43-nonthm.p       GaveUp
+pelletier/p44.p              Theorem
+pelletier/p45.p              Theorem
+pelletier/p46.p              Theorem
