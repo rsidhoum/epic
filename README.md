@@ -267,6 +267,13 @@ epic [options] FILE
   --tptp-root DIR       where include() files are looked up (also $TPTP)
   --no-certify          do not re-check the propositional refutation
   --no-proof            do not print the proof
+  --proof-form F        the form of a proof that comes from resolution
+                        (res, sos, mix): flat (default), one propositional
+                        step from the input formulas and the critical
+                        instances; lemmas, one step per derived clause,
+                        at epsilon terms of its own; compact, steps only
+                        for the derived clauses where a step costs less
+                        than expanding the clause at each of its uses
   -v, --verbose         print statistics
   --trace               print every critical instance as it is added (stderr)
 ```
@@ -291,10 +298,17 @@ A proof is a TSTP derivation from the problem's formulas to `$false`
   `! [X1..Xn] : ((? [X0] : A) => A[X0 := epsK(X1..Xn)])`, the
   Skolemization (`esa`, `new_symbols(skolem,[epsK])`) of the tautology
   `! [X1..Xn] : ? [Y] : ((? [X0] : A) => A[X0 := Y])`;
-- definitions `tN = term` of large terms: nested epsilon terms share
+- definitions `tN(X..) = term` of large terms: nested epsilon terms share
   subterms, and their trees can be exponentially larger than their graphs.
-  A term is named when it occurs more than once and would print larger
-  than 64 symbols, or when it would print larger than 1024;
+  A term is named when the copies that its name saves outweigh its
+  definition: when `(n-1)(s-a) > a+v+16`, where `n` is the number of
+  times it would be printed (once for each time a formula or an unnamed
+  term containing it is), `s` its printed size in symbols (a named
+  subterm counting as its name applied to its variables), `v` its number
+  of variables and `a = v+1` the size of its name applied to them; 16
+  symbols stand for the rest of a definition record. As `n` and `s` depend
+  on what else is named, the terms are decided from the root terms down,
+  three times, each time with the sizes of the last;
 - for each formula used, its translation (`epsilon_translation`, `thm`)
   from the formula and the choice axioms of its quantifiers of existential
   force (a quantifier of universal force only instantiates);
@@ -322,6 +336,66 @@ fof(f8,plain,$false,inference(propositional_refutation,[status(thm)],[f6,f7])).
 % SZS output end Proof for drinker
 ```
 
+### Proofs with lemmas
+
+A resolution refutation (`res`, `sos`, or `mix` when its resolution finds
+the empty clause) uses a derived clause at the instances that its
+inferences need, and the flat proof expands it into all of them, down to
+the input formulas: its critical instances are those of the refutation's
+ground expansion, which can be exponentially larger than the refutation.
+With `--proof-form lemmas` the proof has instead a step per derived clause
+(`epsilon_resolution`, `thm`):
+
+- a derived clause `C(X1..Xn)` is the lemma `! [X1..Xn] : C`, and gets
+  epsilon terms of its own, those of the translation of that closed
+  formula (a block of universal quantifiers, outer variables first); its
+  step is the ground formula `C(e1..en)`;
+- each parent of the inference gives the instance that the inference uses
+  (the images of its variables, at the values of the clause's; variables
+  that the refutation leaves open take a constant). That instance follows
+  from the parent at its own epsilon terms by a chain of critical
+  instances, exactly as an input formula is instantiated;
+- so a step cites its parents (earlier steps, or the translations of input
+  formulas) and those critical instances, and follows from them
+  propositionally. The empty clause is the last step, `$false`.
+
+The certificate is still critical instances and propositional reasoning,
+but it grows with the refutation instead of its expansion, and it comes in
+small steps. Each step is checked on its own by the RUP checker, also with
+`--no-certify` (the SAT solver never saw these steps), after its premises
+are made a smaller core as for the flat form. The atoms that the clausal
+form introduces to name large subformulas are replaced by what they stand
+for, so that every step is about the problem's symbols. A comment before
+each step shows its clause. In `examples/lemma.p`, resolution derives
+`r(X) | q(X)` and then `r(X)`, which the negated conjecture needs at `a` and
+`b`:
+
+```
+% the clause ! [X0] : (r(X0) | q(X0)), at its epsilon terms
+fof(f18,plain,(r(eps4) | q(eps4)),inference(epsilon_resolution,[status(thm)],[f12,f15,f16,f17])).
+fof(f19,plain,(~ (q(eps3) => r(eps3)) => ~ (q(eps2) => r(eps2))),inference(critical_instance,[status(thm)],[f6])).
+fof(f20,plain,(~ (r(eps3) | q(eps3)) => ~ (r(eps4) | q(eps4))),inference(critical_instance,[status(thm)],[f9])).
+% the clause ! [X0] : r(X0), at its epsilon terms
+fof(f21,plain,r(eps3),inference(epsilon_resolution,[status(thm)],[f7,f18,f19,f20])).
+fof(f22,plain,(~ r(b) => ~ r(eps3)),inference(critical_instance,[status(thm)],[f4])).
+fof(f23,plain,(~ r(a) => ~ r(eps3)),inference(critical_instance,[status(thm)],[f4])).
+fof(f24,plain,$false,inference(epsilon_resolution,[status(thm)],[f2,f21,f22,f23])).
+% The resolution refutation derives 2 clauses before the empty one: each is a step, at epsilon terms of its own.
+```
+
+Here `eps3` is `eps X. ~ r(X)`, and `f22`, `f23` are its critical
+instances at `b` and `a`. A lemma has a price: a choice axiom (two
+records) for each of its variables, and a chain for each use. When a
+refutation is cheap to expand, the flat proof is shorter. So
+`--proof-form compact` makes a derived clause a step only when that costs
+fewer records than expanding it at each instance that uses it (its
+choice axioms and chains, and its own expansion at its epsilon terms,
+against the critical instances that its expansions add), and expands the
+others within the steps that use them. On `lemma.p` it expands both
+clauses and gives the flat proof, in one step. The flat form stays the
+default: a checker of flat proofs needs only critical instances and one
+propositional refutation.
+
 `tools/check-proof.py PROBLEM [PROOF]` checks a proof step by step with
 another prover (Vampire by default, run with `-fde none` so that it does
 not inline the term definitions; `--prover` to change it): the structure
@@ -341,25 +415,77 @@ Vampire 5.0.1 proves every step but five, which iProver 3.9.3 proves: the
 translations of the large conjectures of LCL656+1.015, LCL688+1.001 and
 SYO604+1, and the leaf and the negation of the conjecture of SYO604+1.
 Most proofs are small: half of them are under 41 KB, 83 under 100 KB. The
-largest are those of the single-axiom systems (`LCL3xx+2`), from 14 to
-39 MB, almost all of it term definitions: the 12,050 critical instances of
-LCL403+2 need 44,155 of them. The proofs of a sample of 300 equality-free
-TPTP problems (234 proved in 5 s on one core) all pass `--structure`.
+largest were those of the single-axiom systems (`LCL3xx+2`), from 14 to
+39 MB with the former rule for naming terms (named when shared and larger
+than 64 symbols), almost all of it term definitions: the 12,050 critical
+instances of LCL403+2 needed 44,155 of them. The proofs of a sample of 300
+equality-free TPTP problems (234 proved in 5 s on one core) all pass
+`--structure`.
+
+**Sizes of the three forms** (`res` alone, 120 s, one core):
+
+| problem  | flat                   | compact                  | lemmas                   | Vampire 5.0.1  |
+|----------|------------------------|--------------------------|--------------------------|----------------|
+| LCL370+2 | 5.9 MB, 4,815 c.i.     | 213 KB, 231 c.i., 10 st. | 257 KB, 279 c.i., 26 st. | timeout (60 s) |
+| LCL373+2 | 8.4 MB, 6,810 c.i.     | 222 KB, 254 c.i., 11 st. | 278 KB, 312 c.i., 30 st. | 19 KB, 110 rec. |
+| LCL382+2 | 6.3 MB, 5,202 c.i.     | 219 KB, 245 c.i., 11 st. | 263 KB, 294 c.i., 29 st. | 17 KB, 93 rec. |
+| LCL390+2 | 11.5 MB, 9,231 c.i.    | 257 KB, 314 c.i., 14 st. | 322 KB, 381 c.i., 38 st. | timeout (60 s) |
+| LCL392+2 | 11.7 MB, 9,378 c.i.    | 258 KB, 319 c.i., 14 st. | 327 KB, 389 c.i., 39 st. | timeout (60 s) |
+| LCL403+2 | 15.0 MB, 12,050 c.i.   | 244 KB, 298 c.i., 15 st. | 295 KB, 353 c.i., 37 st. | 14 KB, 77 rec. |
+| LCL017-1 | 8.4 MB, 16,794 c.i.    | 131 KB, 285 c.i., 14 st. | 286 KB, 408 c.i., 50 st. | 6 KB, 35 rec.  |
+| PUZ037-2 | 9.8 MB, 162 c.i.       | 9.9 MB, 1 st.            | 9.9 MB, 3 st.            | 3 KB, 9 rec.   |
+
+(c.i.: critical instances; st.: steps; rec.: records of Vampire's proof,
+with `--mode casc`, its preprocessing included. LCL371+2 gives the proofs
+of LCL370+2.) The single-axiom systems are where the flat form fails: a
+few dozen hyperresolution steps expand into thousands of critical
+instances. The compact proofs are 28 to 64 times smaller than the flat
+ones, and the proofs with a step per derived clause 23 to 51 times. Their
+steps (26 to 50) are about as many as the records of Vampire's proofs (35
+to 110, its preprocessing included), but each costs more bytes, so they
+stay 11 to 45 times larger: choice axioms for the lemma's variables, and
+nested epsilon terms in the critical instances. PUZ037-2 is large for
+another reason: its 54-variable clauses (see the limitations).
+
+On a random sample of 300 TPTP problems (5 s, eight runs at a time),
+`res` proves 76 in the flat form and 74 in the compact one: the other two
+(MGT055-1, SWV558-1.004) take 2.7 s alone in either form and timed out
+under the load. `sos` proves the same 80 in both. No proof fell back to the
+flat form. Seven proofs, all from `res`, have lemma steps: LCL017-1 (64
+times smaller), LCL389-1 (565 KB to 95 KB, 8 steps), GEO648+1 (207 KB to
+143 KB), and LCL497+1, GRP528-1, LCL297-3 and RNG001-3 (8 to 18% smaller).
+No clause derived by `sos` was cheaper as a step than expanded at its
+uses, so its compact proofs are one step. The proofs without lemma steps
+are a median 1.2% larger than the flat ones, at most 10% (HWV093-1, 510
+bytes): only the summary comments differ.
+
+The compact proofs of LCL403+2 and LCL017-1 and the lemmas proof of
+LCL403+2 pass `tools/check-proof.py`; so does the lemmas proof of
+LCL017-1 with 120 s a step and iProver 3.9.3 as `--fallback` (with 20 s,
+Vampire leaves one of its 408 critical formulas unknown).
 
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 58
-problems, including Pelletier 18–46 (all 27 theorems proved and checked),
+terms) and every problem in `examples/` against `tests/expected.txt`: 69
+runs of 60 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
 inputs that must be
 rejected, function-free problems that `epr` must refute or find
 satisfiable, one of them with equality, a distinct-object theorem, and a
-problem with numbers on which `epr` must not answer (a third column of `expected.txt` holds options). Every proof must be a well-formed derivation with a re-checked
-refutation. The 36 proofs of the examples without raw epsilon terms also
-pass `tools/check-proof.py` with Vampire 5.0.1 (the other eight use `@+`,
-which FOF provers do not read; they pass `--structure`).
+problem with numbers on which `epr` must not answer (a third column of `expected.txt` holds options), and
+nine runs in the other proof forms, among them `lemma.p` (a derived
+clause used at two instances) and `empty-clause.p` (whose empty clause is
+an input clause). Every proof must be a well-formed derivation with a re-checked
+refutation. The proofs of the examples without raw epsilon terms also
+pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
+portfolio in each of the three forms (the model-guided search proves these
+small problems first, so none is in lemma form), and the 162 of `res` and
+`sos` alone in the compact and lemmas forms, 56 of them with two steps or
+more (up to 210, for p34 with `res` in the lemmas form). The seven proofs
+of the examples with raw epsilon terms use `@+`, which FOF provers do not
+read; they pass `--structure`.
 
 ## Results
 
@@ -509,15 +635,18 @@ strategy found the instances. In practice resolution does much of the
 first-order search on these problems, and the epsilon calculus gives the
 form of the proof and its certificate.
 
-**Are the proofs short?** Not in the sense of the epsilon calculus. Its
-proofs can be much shorter than cut-free ones because critical formulas
-with complex epsilon terms act like lemmas. epic's proof is a set of ground
-critical instances and a propositional refutation: in size, a Herbrand
-disjunction, like the certificate of an instance-based prover. The epsilon
-terms only name witnesses, compactly when shared. Most CASC proofs are
-small (half under 41 KB), but nested epsilon terms are large, and the
-single-axiom LCL proofs take tens of megabytes; resolution provers print
-their refutations, which are usually far shorter.
+**Are the proofs short?** The flat ones are not, in the sense of the
+epsilon calculus. Its proofs can be much shorter than cut-free ones
+because critical formulas with complex epsilon terms act like lemmas.
+epic's flat proof is a set of ground critical instances and a
+propositional refutation: in size, a Herbrand disjunction, like the
+certificate of an instance-based prover, whose epsilon terms only name
+witnesses. A proof with lemmas (`--proof-form lemmas` or `compact`) uses
+that power of the calculus: each derived clause that is a step has
+epsilon terms of its own, for the formula of a lemma, not of the input,
+and its critical instances carry it to its uses. The single-axiom LCL
+proofs then take 130 to 330 KB instead of 6 to 15 MB. They remain an
+order of magnitude larger than Vampire's, for about as many steps.
 
 **Can epic check proofs?** Its own, cheaply and without a first-order
 prover: each critical instance is syntactically an instance of its type,
@@ -584,7 +713,14 @@ as all the terms of a quantifier occurrence have the same type.
   `--minimal` finds two of them unnecessary). A CNF problem gets a FOF
   proof, as choice axioms need quantifiers. Several conjectures are negated
   together, in one step with several parents. The core is made smaller for
-  a second at most, so in large proofs it may not be minimal.
+  a second at most (in a proof with lemmas, a second for all the steps), so
+  in large proofs it may not be minimal.
+- Proofs with lemmas only come from resolution refutations. The proofs
+  that the model-guided search finds (`fifo`, `cost`, and `mix` when the
+  model refutes first) and those of `epr` stay flat: they have no
+  derivation to cut, though a lemma of `mix` used at several instances
+  could be one. `compact` chooses its steps by an estimate in records,
+  from the empty clause up, not by the bytes of the proof.
 - The translation of a formula is one step, however many quantifiers it
   has, and checking it can be hard for a saturation prover: Vampire fails
   in 30 s on the translations of the conjectures of LCL656+1.015,
@@ -615,7 +751,11 @@ as all the terms of a quantifier occurrence have the same type.
   quantifiers is a chain of n critical formulas whose bodies hold the nested
   epsilon terms of the rest of the block. They make large proofs too: the
   54-variable clauses of PUZ037-2 nest 54 epsilon types, and its proof
-  (162 critical instances) takes 11.5 MB, 8067 term definitions among them.
+  (162 critical instances) takes 9.8 MB, 8586 term definitions among them
+  (11.5 MB with the former naming): the bodies of these types hold terms
+  with up to 53 variables, which a name saves little on, as it must be
+  applied to all of them. Lemmas do not help there: the refutation has
+  three steps.
 - Only `mix` couples resolution and the SAT model, through lemmas. Non-unit
   lemmas showed no gain. `res` and `sos` hand the solver just their final
   refutation. Letting the model choose resolution's given clause

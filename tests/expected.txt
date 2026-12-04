@@ -60,3 +60,15 @@ pelletier/p43-nonthm.p       CounterSatisfiable
 pelletier/p44.p              Theorem
 pelletier/p45.p              Theorem
 pelletier/p46.p              Theorem
+# The proof forms of resolution refutations (each step checked by RUP).
+empty-clause.p               Unsatisfiable
+empty-clause.p               Unsatisfiable        --strategies res --proof-form lemmas
+chain.p                      Theorem              --strategies sos --proof-form lemmas
+epr.p                        Unsatisfiable        --strategies res --proof-form lemmas
+pelletier/p29.p              Theorem              --strategies res --proof-form lemmas
+pelletier/p34.p              Theorem              --strategies res --proof-form compact
+pelletier/p46.p              Theorem              --strategies sos --proof-form compact
+eps-equality-nested.p        Theorem              --strategies mix --proof-form compact
+lemma.p                      Theorem
+lemma.p                      Theorem              --strategies res --proof-form lemmas
+lemma.p                      Theorem              --strategies res --proof-form compact

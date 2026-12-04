@@ -41,7 +41,7 @@ use crate::cnf::Encoder;
 use crate::ground::{GStatus, Ground};
 use crate::store::{AtomId, FId, FNode, Store, SymKind, TermId, TermNode};
 use crate::translate::Input;
-use crate::resolution::{Prover, ResStats, Status};
+use crate::resolution::{DagParent, Prover, ResStats, Status};
 use crate::translate::Lifted;
 use crate::unify::Unifier;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -75,11 +75,29 @@ pub struct Options {
     pub mix_hints: u64,
     /// Inst-Gen on the clauses of a function-free problem (`epr`, see `ground`).
     pub ground: bool,
+    /// The form of the proof of a resolution refutation (`res`, `sos`,
+    /// `mix`); see `ProofForm`.
+    pub proof_form: ProofForm,
     /// `epr` may answer Satisfiable when it saturates: not on epsilon input,
     /// whose own epsilon terms ask of a model more than the clauses say, nor
     /// with numbers and equality, whose implicit axioms (`1 != 2`) epic
     /// does not add.
     pub sat_answer: bool,
+}
+
+/// The form of the proof of a resolution refutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofForm {
+    /// One propositional step from the input formulas and the critical
+    /// instances that the whole refutation needs (its ground expansion).
+    Flat,
+    /// One step per derived clause, at epsilon terms of its own (see
+    /// `lemma_proof`).
+    Lemmas,
+    /// Steps only for the derived clauses whose step costs less than their
+    /// expansion at each instance that uses them (see `lemma_pays`); the
+    /// others are expanded, as in the flat form.
+    Compact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +167,31 @@ pub struct Proof {
     /// `Some(n)`: refutation verified by the RUP checker with n lemmas.
     pub checked: Option<usize>,
     pub clauses: usize,
+    /// A proof with lemmas (`ProofForm::Lemmas` or `Compact`): its steps,
+    /// each after those it cites, the last one `$false`. Empty: the
+    /// refutation is one propositional step from the inputs and `core`.
+    pub lemmas: Vec<LemmaStep>,
+    /// The number of clauses that the resolution refutation derives (0
+    /// for a flat proof).
+    pub derived: usize,
+}
+
+/// A derived clause `C` of a resolution refutation, as a step of a proof:
+/// `C` at its own epsilon terms, the ground formula `form`. It follows
+/// propositionally from the formulas it cites: those of its parents, and
+/// for each parent the critical instances that take it from its own
+/// epsilon terms (or, for an input formula, from those of its quantifiers)
+/// to the instance that the inference uses.
+pub struct LemmaStep {
+    pub form: FId,
+    /// `C` itself, over its variables `vars`.
+    pub clause: FId,
+    pub vars: Vec<u32>,
+    /// What it cites: input formulas, earlier steps, and critical
+    /// instances (indices into `Proof::core`).
+    pub inputs: Vec<usize>,
+    pub steps: Vec<usize>,
+    pub insts: Vec<usize>,
 }
 
 pub struct Callbacks {
@@ -469,6 +512,8 @@ pub struct Search<'a> {
     hint_cursor: usize,
     lemma_cursor: usize,
     last_round_work: u64,
+    /// The proof with lemmas, once resolution has refuted the clauses.
+    lemma_result: Option<Proof>,
 }
 
 impl<'a> Search<'a> {
@@ -538,6 +583,7 @@ impl<'a> Search<'a> {
             hint_cursor: 0,
             lemma_cursor: 0,
             last_round_work: 0,
+            lemma_result: None,
         }
     }
 
@@ -1362,27 +1408,369 @@ impl<'a> Search<'a> {
     /// The critical formulas that instantiate input formula `input` with
     /// these values of its lifted variables, outer variables first.
     fn add_chain(&mut self, input: u32, vals: &[(u32, TermId)]) {
-        let gv = self.gvars[input as usize].clone();
         let val: FxHashMap<u32, TermId> = vals.iter().copied().collect();
-        let mut cur: FxHashMap<u32, TermId> = FxHashMap::default();
-        for (b, g) in gv {
-            let gi = {
-                let env = |v: u32| cur.get(&v).copied();
-                self.st.subst_term(g, &env, &mut FxHashMap::default())
-            };
-            if !self.st.is_ground(gi) {
-                return; // cannot happen: outer variables come first
-            }
-            match val.get(&b) {
-                Some(&t) if t != gi => {
-                    self.add_instance(gi, t);
-                    cur.insert(b, t);
+        for (e, t) in chain(self.st, &self.gvars[input as usize], &val) {
+            self.add_instance(e, t);
+        }
+    }
+
+    /// The proof with lemmas of the resolution refutation. A derived clause
+    /// `C(x1..xn)` that is a step has epsilon terms of its own, those of the
+    /// closed formula `! [x1..xn] : C` (a block of universal quantifiers,
+    /// outer variables first), and the step is the ground formula
+    /// `C(e1..en)`. A parent `P` of an inference gives the instance
+    /// `P(s1..sm)` that the inference uses (the images of its variables, at
+    /// the values of the clause's; a variable that the refutation leaves
+    /// open at `bot`), which follows from `P` at its own epsilon terms by a
+    /// chain of critical instances, as for an input formula. A derived
+    /// clause that is not a step is expanded into its parents, as in the
+    /// flat form, within each step that uses it. `ProofForm::Lemmas` makes
+    /// every derived clause a step; `Compact` only those for which it costs
+    /// less (`lemma_pays`). The premises of each step are made a smaller
+    /// core, as for the flat form, and each step is checked by the RUP
+    /// checker (whatever `certify` says: the SAT solver never saw these
+    /// steps); `None` if one fails (a bug) or time runs out.
+    fn lemma_proof(&mut self) -> Option<Proof> {
+        let all = self.opts.proof_form == ProofForm::Lemmas;
+        let deadline = self.opts.deadline;
+        let stop = || deadline.map_or(false, |d| Instant::now() >= d);
+        let prover = self.res.as_ref()?;
+        let dag = prover.refutation(self.st)?;
+        let n = dag.len();
+        let root = n - 1;
+        let clauses: Vec<FId> = dag.iter().map(|node| prover.clause_formula(self.st, &node.lits)).collect();
+        let bot = self.bot;
+        // the variables that occur in each clause
+        let occurs: Vec<Vec<bool>> = dag
+            .iter()
+            .map(|node| {
+                let mut o = vec![false; node.nvars as usize];
+                let mut vs = Vec::new();
+                for &(a, _) in &node.lits {
+                    for &t in self.st.atoms[a as usize].args.iter() {
+                        vars_in(self.st, t, &mut vs);
+                    }
                 }
-                _ => {
-                    cur.insert(b, gi);
+                for v in vs {
+                    if let Some(x) = o.get_mut(v as usize) {
+                        *x = true;
+                    }
+                }
+                o
+            })
+            .collect();
+        // the instances at which each clause is needed, and by which step
+        let mut need: Vec<Vec<(Vec<TermId>, usize)>> = vec![Vec::new(); n];
+        let mut need_set: Vec<FxHashSet<(Vec<TermId>, usize)>> = vec![FxHashSet::default(); n];
+        need[root].push((vec![bot; dag[root].nvars as usize], root));
+        let mut is_step = vec![false; n];
+        let mut forms: Vec<(FId, FId, Vec<u32>)> = vec![(Store::FALSE, Store::FALSE, Vec::new()); n];
+        let mut cites: Vec<(Vec<usize>, Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new(), Vec::new()); n];
+        let mut core: Vec<(TermId, TermId, FId)> = Vec::new();
+        let mut core_of: FxHashMap<(TermId, TermId), usize> = FxHashMap::default();
+        for j in (0..n).rev() {
+            if stop() {
+                return None;
+            }
+            let node = &dag[j];
+            let entries = std::mem::take(&mut need[j]);
+            let distinct: FxHashSet<&Vec<TermId>> = entries.iter().map(|e| &e.0).collect();
+            is_step[j] = j == root || all || (distinct.len() >= 2 && {
+                // a step if it costs less than the expansion at each use
+                let at: Vec<Vec<TermId>> = distinct.iter().map(|&s| s.clone()).collect();
+                self.lemma_pays(&dag, &occurs, clauses[j], j, &at, &core_of)
+            });
+            let uses: Vec<(Vec<TermId>, usize)> = if is_step[j] {
+                let clause = if j == root { Store::FALSE } else { clauses[j] };
+                let vars: Vec<u32> = (0..node.nvars).filter(|&v| occurs[j][v as usize]).collect();
+                // its epsilon terms, inner ones first
+                let mut form = clause;
+                let mut gv = Vec::with_capacity(vars.len());
+                for &v in vars.iter().rev() {
+                    let neg = self.st.f_not(form);
+                    let e = self.st.epsilon(v, neg, true);
+                    form = self.st.subst1(form, v, e);
+                    gv.push((v, e));
+                }
+                gv.reverse();
+                if !self.st.form_is_ground(form) {
+                    return None;
+                }
+                // the values of its variables
+                let mut val: FxHashMap<u32, TermId> = FxHashMap::default();
+                for &(v, e) in &gv {
+                    let x = {
+                        let env = |w: u32| val.get(&w).copied();
+                        self.st.subst_term(e, &env, &mut FxHashMap::default())
+                    };
+                    val.insert(v, x);
+                }
+                // the steps that use it get its instances
+                for (sigma, owner) in &entries {
+                    if *owner != j {
+                        let vals: FxHashMap<u32, TermId> = (0..sigma.len() as u32).zip(sigma.iter().copied()).collect();
+                        let pairs = chain(self.st, &gv, &vals);
+                        add_crit(self.st, &mut core, &mut core_of, pairs, &mut cites[*owner].2);
+                        cites[*owner].1.push(j);
+                    }
+                }
+                forms[j] = (form, clause, vars);
+                vec![((0..node.nvars).map(|v| val.get(&v).copied().unwrap_or(bot)).collect(), j)]
+            } else {
+                entries
+            };
+            // the parents, at the instances these use
+            for (sigma, owner) in uses {
+                for (src, img) in &node.parents {
+                    let theta: Vec<TermId> = {
+                        let env = |w: u32| Some(sigma.get(w as usize).copied().unwrap_or(bot));
+                        let mut memo = FxHashMap::default();
+                        img.iter().map(|&t| self.st.subst_term(t, &env, &mut memo)).collect()
+                    };
+                    match src {
+                        DagParent::Input { input, vmap } => {
+                            cites[owner].0.push(*input as usize);
+                            let vals: FxHashMap<u32, TermId> = vmap.iter().copied().zip(theta.iter().copied()).collect();
+                            let pairs = chain(self.st, &self.gvars[*input as usize], &vals);
+                            add_crit(self.st, &mut core, &mut core_of, pairs, &mut cites[owner].2);
+                        }
+                        DagParent::Derived(p) => {
+                            // the variables that do not occur do not matter
+                            let theta: Vec<TermId> =
+                                theta.iter().enumerate().map(|(v, &t)| if occurs[*p][v] { t } else { bot }).collect();
+                            if need_set[*p].insert((theta.clone(), owner)) {
+                                need[*p].push((theta, owner));
+                            }
+                        }
+                    }
                 }
             }
         }
+        // the steps, each after those it cites
+        let mut step_of = vec![usize::MAX; n];
+        let mut steps: Vec<LemmaStep> = Vec::new();
+        for j in 0..n {
+            if !is_step[j] {
+                continue;
+            }
+            let (mut inputs, cited, mut insts) = std::mem::take(&mut cites[j]);
+            let mut cited: Vec<usize> = cited.iter().map(|&c| step_of[c]).collect();
+            for v in [&mut inputs, &mut cited, &mut insts] {
+                v.sort_unstable();
+                v.dedup();
+            }
+            let (form, clause, vars) = std::mem::take(&mut forms[j]);
+            step_of[j] = steps.len();
+            steps.push(LemmaStep { form, clause, vars, inputs, steps: cited, insts });
+        }
+        // from the last step back, the premises of each step that is still
+        // cited: a core under assumptions, made smaller while time allows
+        // (as for the flat form), then checked by RUP
+        let m = steps.len();
+        let mut live = vec![false; m];
+        live[m - 1] = true;
+        let budget = Instant::now() + std::time::Duration::from_millis(1000);
+        let until = deadline.map_or(budget, |d| d.min(budget));
+        let (mut lemmas, mut nclauses) = (0, 0);
+        for k in (0..m).rev() {
+            if !live[k] {
+                continue;
+            }
+            let prem: Vec<FId> = steps[k]
+                .inputs
+                .iter()
+                .map(|&i| self.inputs[i].form)
+                .chain(steps[k].steps.iter().map(|&c| steps[c].form))
+                .chain(steps[k].insts.iter().map(|&x| core[x].2))
+                .collect();
+            let keep: Vec<bool> = {
+                let mut enc = Encoder::new();
+                let mut sat: Sat = cadical::Solver::new();
+                sat.set_callbacks(Some(Callbacks { deadline }));
+                let sels: Vec<i32> = prem
+                    .iter()
+                    .map(|&f| {
+                        let g = enc.new_var();
+                        enc.assert(self.st, f, true, Some(g));
+                        g
+                    })
+                    .collect();
+                enc.assert(self.st, steps[k].form, false, None);
+                for c in enc.out.drain(..) {
+                    sat.add_clause(c);
+                }
+                match failed(&mut sat, &sels) {
+                    Some(on) => {
+                        let on: FxHashSet<i32> = shrink(&mut sat, on, until).into_iter().collect();
+                        sels.iter().map(|g| on.contains(g)).collect()
+                    }
+                    None => vec![true; sels.len()],
+                }
+            };
+            let (ni, nc) = (steps[k].inputs.len(), steps[k].steps.len());
+            let st = &mut steps[k];
+            st.inputs = st.inputs.iter().enumerate().filter(|&(x, _)| keep[x]).map(|(_, &i)| i).collect();
+            st.steps = st.steps.iter().enumerate().filter(|&(x, _)| keep[ni + x]).map(|(_, &c)| c).collect();
+            st.insts = st.insts.iter().enumerate().filter(|&(x, _)| keep[ni + nc + x]).map(|(_, &c)| c).collect();
+            let mut enc = Encoder::new();
+            for &i in &steps[k].inputs {
+                enc.assert(self.st, self.inputs[i].form, true, None);
+            }
+            for &c in &steps[k].steps {
+                enc.assert(self.st, steps[c].form, true, None);
+            }
+            for &x in &steps[k].insts {
+                enc.assert(self.st, core[x].2, true, None);
+            }
+            enc.assert(self.st, steps[k].form, false, None);
+            let clauses: Vec<Vec<i32>> = enc.out.drain(..).collect();
+            nclauses += clauses.len();
+            match crate::check::refute(&clauses, 2_000_000, &stop) {
+                Some(l) => lemmas += l,
+                None => {
+                    if self.opts.trace {
+                        eprintln!("% lemma step {} does not check: {}", k, self.st.show_form(steps[k].form));
+                    }
+                    return None;
+                }
+            }
+            for c in steps[k].steps.clone() {
+                live[c] = true;
+            }
+        }
+        // the steps still cited, and their critical instances, renumbered
+        let mut new_step = vec![usize::MAX; m];
+        let mut new_inst = vec![usize::MAX; core.len()];
+        let mut kept_core = Vec::new();
+        let mut kept = Vec::new();
+        for (k, mut st) in steps.into_iter().enumerate() {
+            if !live[k] {
+                continue;
+            }
+            st.steps = st.steps.iter().map(|&c| new_step[c]).collect();
+            for x in st.insts.iter_mut() {
+                if new_inst[*x] == usize::MAX {
+                    new_inst[*x] = kept_core.len();
+                    kept_core.push(core[*x]);
+                }
+                *x = new_inst[*x];
+            }
+            new_step[k] = kept.len();
+            kept.push(st);
+        }
+        let mut inputs: Vec<usize> = kept.iter().flat_map(|s| s.inputs.iter().copied()).collect();
+        inputs.sort_unstable();
+        inputs.dedup();
+        let total = core.len();
+        Some(Proof {
+            inputs,
+            core: kept_core,
+            total_instances: total,
+            checked: Some(lemmas),
+            clauses: nclauses,
+            lemmas: kept,
+            derived: n,
+        })
+    }
+
+    /// `Compact`: does a step for derived clause `j`, used at the instances
+    /// `at`, cost less than expanding it at each? In records, roughly: the
+    /// critical instances that the expansion adds to `known`, against those
+    /// of its own expansion at its epsilon terms and of the chains to `at`,
+    /// with three records for the choice axiom of each of its variables.
+    fn lemma_pays(
+        &mut self,
+        dag: &[crate::resolution::DagNode],
+        occurs: &[Vec<bool>],
+        clause: FId,
+        j: usize,
+        at: &[Vec<TermId>],
+        known: &FxHashMap<(TermId, TermId), usize>,
+    ) -> bool {
+        const LIMIT: usize = 50_000;
+        let inline = self.expansion_cost(dag, occurs, j, at, known, LIMIT);
+        if inline >= LIMIT {
+            return true;
+        }
+        let vars = occurs[j].iter().filter(|&&o| o).count();
+        // its epsilon terms (the same as `lemma_proof` makes), and their values
+        let mut form = clause;
+        let mut gv = Vec::with_capacity(vars);
+        for v in (0..dag[j].nvars).rev().filter(|&v| occurs[j][v as usize]) {
+            let neg = self.st.f_not(form);
+            let e = self.st.epsilon(v, neg, true);
+            form = self.st.subst1(form, v, e);
+            gv.push((v, e));
+        }
+        gv.reverse();
+        let mut val: FxHashMap<u32, TermId> = FxHashMap::default();
+        for &(v, e) in &gv {
+            let x = {
+                let env = |w: u32| val.get(&w).copied();
+                self.st.subst_term(e, &env, &mut FxHashMap::default())
+            };
+            val.insert(v, x);
+        }
+        let mut cost = 3 * vars + 1;
+        for sigma in at {
+            let vals: FxHashMap<u32, TermId> = (0..sigma.len() as u32).zip(sigma.iter().copied()).collect();
+            cost += chain(self.st, &gv, &vals).len();
+        }
+        if cost >= inline {
+            return false;
+        }
+        let own: Vec<TermId> = (0..dag[j].nvars).map(|v| val.get(&v).copied().unwrap_or(self.bot)).collect();
+        cost += self.expansion_cost(dag, occurs, j, &[own], known, inline - cost);
+        cost < inline
+    }
+
+    /// The critical instances, not in `known`, that expanding derived clause
+    /// `j` at the instances `at` into the input formulas needs (at most
+    /// `limit`).
+    fn expansion_cost(
+        &mut self,
+        dag: &[crate::resolution::DagNode],
+        occurs: &[Vec<bool>],
+        j: usize,
+        at: &[Vec<TermId>],
+        known: &FxHashMap<(TermId, TermId), usize>,
+        limit: usize,
+    ) -> usize {
+        let bot = self.bot;
+        let mut seen: FxHashSet<(usize, Vec<TermId>)> = FxHashSet::default();
+        let mut new: FxHashSet<(TermId, TermId)> = FxHashSet::default();
+        let mut todo: Vec<(usize, Vec<TermId>)> = at.iter().map(|s| (j, s.clone())).collect();
+        while let Some((c, sigma)) = todo.pop() {
+            if !seen.insert((c, sigma.clone())) {
+                continue;
+            }
+            for (src, img) in &dag[c].parents {
+                let theta: Vec<TermId> = {
+                    let env = |w: u32| Some(sigma.get(w as usize).copied().unwrap_or(bot));
+                    let mut memo = FxHashMap::default();
+                    img.iter().map(|&t| self.st.subst_term(t, &env, &mut memo)).collect()
+                };
+                match src {
+                    DagParent::Input { input, vmap } => {
+                        let vals: FxHashMap<u32, TermId> = vmap.iter().copied().zip(theta.iter().copied()).collect();
+                        for p in chain(self.st, &self.gvars[*input as usize], &vals) {
+                            if !known.contains_key(&p) && new.insert(p) && new.len() >= limit {
+                                return limit;
+                            }
+                        }
+                    }
+                    DagParent::Derived(p) => {
+                        let theta: Vec<TermId> =
+                            theta.iter().enumerate().map(|(v, &t)| if occurs[*p][v] { t } else { bot }).collect();
+                        todo.push((*p, theta));
+                    }
+                }
+            }
+            if seen.len() > 4 * limit {
+                return limit;
+            }
+        }
+        new.len()
     }
 
     /// A slice of the resolution strategy.
@@ -1400,6 +1788,16 @@ impl<'a> Search<'a> {
             Status::Running => Step::Continue,
             Status::Saturated => Step::Stopped,
             Status::Refuted => {
+                if self.opts.proof_form != ProofForm::Flat {
+                    if let Some(p) = self.lemma_proof() {
+                        self.lemma_result = Some(p);
+                        return Step::Done(Outcome::Proved);
+                    }
+                    if self.opts.trace {
+                        eprintln!("% no proof with lemmas: the flat form instead");
+                    }
+                }
+                let prover = self.res.as_mut().unwrap();
                 let Some(inst) = prover.instances(self.st, self.bot, 200_000) else { return Step::Stopped };
                 for (input, vals) in inst {
                     self.add_chain(input, &vals);
@@ -1478,6 +1876,15 @@ impl<'a> Search<'a> {
             }
             Status::Refuted => {
                 self.res_stopped = true;
+                if self.opts.proof_form != ProofForm::Flat {
+                    if let Some(p) = self.lemma_proof() {
+                        self.lemma_result = Some(p);
+                        return Some(Step::Done(Outcome::Proved));
+                    }
+                    if self.opts.trace {
+                        eprintln!("% no proof with lemmas: the flat form instead");
+                    }
+                }
                 let inst = self.res.as_ref().unwrap().instances(self.st, self.bot, 200_000)?;
                 for (input, vals) in inst {
                     self.add_chain(input, &vals);
@@ -1780,6 +2187,9 @@ impl<'a> Search<'a> {
     /// Extract the instances actually used and independently check the
     /// propositional refutation.
     fn certify(&mut self) -> Proof {
+        if let Some(p) = self.lemma_result.take() {
+            return p; // checked step by step as it was built
+        }
         let total = self.instances.len();
         // 1. a core of the inputs and instances, with a fresh solver under
         // assumptions; then a smaller one, while time allows
@@ -1814,7 +2224,7 @@ impl<'a> Search<'a> {
             }
         }
         let core_inst: Vec<(TermId, TermId, FId)> = core.iter().map(|&i| self.instances[i]).collect();
-        let mut proof = Proof { inputs, core: core_inst, total_instances: total, checked: None, clauses: 0 };
+        let mut proof = Proof { inputs, core: core_inst, total_instances: total, checked: None, clauses: 0, lemmas: Vec::new(), derived: 0 };
         if !self.opts.certify {
             return proof;
         }
@@ -1854,6 +2264,68 @@ impl<'a> Search<'a> {
 }
 
 /// The assumptions that the solver used to refute `on`, if it is refuted.
+/// The critical instances that take a formula from the epsilon terms of
+/// its lifted variables `gv` (outer ones first, each with the outer
+/// variables free) to the values `vals` (a variable without one keeps its
+/// epsilon term): `(epsilon term, witness)` pairs, outer ones first.
+fn chain(st: &mut Store, gv: &[(u32, TermId)], vals: &FxHashMap<u32, TermId>) -> Vec<(TermId, TermId)> {
+    let mut out = Vec::new();
+    let mut cur: FxHashMap<u32, TermId> = FxHashMap::default();
+    for &(b, g) in gv {
+        let gi = {
+            let env = |v: u32| cur.get(&v).copied();
+            st.subst_term(g, &env, &mut FxHashMap::default())
+        };
+        if !st.is_ground(gi) {
+            break; // cannot happen: outer variables come first
+        }
+        match vals.get(&b) {
+            Some(&t) if t != gi => {
+                out.push((gi, t));
+                cur.insert(b, t);
+            }
+            _ => {
+                cur.insert(b, gi);
+            }
+        }
+    }
+    out
+}
+
+/// The critical instances of `pairs`, added to `core` unless they are
+/// there (`core_of`), and their indices to `out`.
+fn add_crit(
+    st: &mut Store,
+    core: &mut Vec<(TermId, TermId, FId)>,
+    core_of: &mut FxHashMap<(TermId, TermId), usize>,
+    pairs: Vec<(TermId, TermId)>,
+    out: &mut Vec<usize>,
+) {
+    for (e, t) in pairs {
+        let k = match core_of.get(&(e, t)) {
+            Some(&k) => k,
+            None => {
+                let f = st.critical(e, t);
+                core.push((e, t, f));
+                core_of.insert((e, t), core.len() - 1);
+                core.len() - 1
+            }
+        };
+        out.push(k);
+    }
+}
+
+/// The variables of `t`, added to `out`.
+fn vars_in(st: &Store, t: TermId, out: &mut Vec<u32>) {
+    if st.is_ground(t) {
+        return;
+    }
+    match &st.terms[t as usize].node {
+        TermNode::Var(v) => out.push(*v),
+        TermNode::App(_, args) => args.iter().for_each(|&a| vars_in(st, a, out)),
+    }
+}
+
 fn failed(sat: &mut Sat, on: &[i32]) -> Option<Vec<i32>> {
     if sat.solve_with(on.iter().copied()) == Some(false) {
         Some(on.iter().copied().filter(|&g| sat.failed(g)).collect())

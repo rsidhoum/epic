@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use search::{Options, Outcome, Proof, Search, Step};
+use search::{Options, Outcome, Proof, ProofForm, Search, Step};
 use store::Store;
 
 struct Args {
@@ -34,6 +34,8 @@ struct Args {
     batch: usize,
     certify: bool,
     proof: bool,
+    /// The form of the proof of a resolution refutation.
+    proof_form: ProofForm,
     verbose: bool,
     root: Option<PathBuf>,
     max_weight: u32,
@@ -108,6 +110,13 @@ fn usage() -> ! {
          \x20 --tptp-root DIR       where include() files are looked up (also $TPTP)\n\
          \x20 --no-certify          do not re-check the propositional refutation\n\
          \x20 --no-proof            do not print the proof\n\
+         \x20 --proof-form F        the form of a proof that comes from resolution\n\
+         \x20                       (res, sos, mix): flat (default), one propositional\n\
+         \x20                       step from the input formulas and the critical\n\
+         \x20                       instances; lemmas, one step per derived clause,\n\
+         \x20                       at epsilon terms of its own; compact, steps only\n\
+         \x20                       for the derived clauses where a step costs less\n\
+         \x20                       than expanding the clause at each of its uses\n\
          \x20 -v, --verbose         print statistics\n\
          \x20 --trace               print every critical instance as it is added (stderr)"
     );
@@ -121,6 +130,7 @@ fn parse_args() -> Args {
         batch: 2048,
         certify: true,
         proof: true,
+        proof_form: ProofForm::Flat,
         verbose: false,
         root: None,
         max_weight: 400,
@@ -149,6 +159,14 @@ fn parse_args() -> Args {
             "--tptp-root" => a.root = Some(PathBuf::from(val(&mut i))),
             "--no-certify" => a.certify = false,
             "--no-proof" => a.proof = false,
+            "--proof-form" => {
+                a.proof_form = match val(&mut i).as_str() {
+                    "flat" => ProofForm::Flat,
+                    "lemmas" => ProofForm::Lemmas,
+                    "compact" => ProofForm::Compact,
+                    _ => usage(),
+                }
+            }
             "-v" | "--verbose" => a.verbose = true,
             "--trace" => a.trace = true,
             "--age-ratio" => a.age_ratio = val(&mut i).parse().unwrap_or_else(|_| usage()),
@@ -313,6 +331,7 @@ fn main() -> ExitCode {
             lemma_lits: args.lemma_lits,
             mix_hints: args.mix_hints,
             ground: s == Strategy::Epr,
+            proof_form: args.proof_form,
             sat_answer,
         })
         .collect();

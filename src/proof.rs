@@ -24,11 +24,10 @@ use crate::store::{FId, FNode, Store, SymId, SymKind, TermId, TermNode};
 use crate::tptp::{self, PForm, PTerm, Role, Statement};
 use crate::translate::Input;
 
-/// A term that occurs more than once is named when it would print larger
-/// than this (its named subterms counting as one symbol each)...
-const LIMIT: u64 = 64;
-/// ... and any term when it would print larger than this.
-const BIG: u64 = 1024;
+/// The cost of a definition record beyond its two sides, in symbols (about
+/// 70 characters; from 2 to 32 the proofs of LCL403+2 and LCL017-1 change
+/// by 5% at most, and 16 gives the smallest).
+const DEF_COST: u64 = 16;
 
 /// What a printed formula mentions: named terms and epsilon symbols.
 #[derive(Default, Clone)]
@@ -64,22 +63,23 @@ struct Rec {
     /// For the order of the output: the symbols it mentions are introduced
     /// before it.
     uses: Uses,
+    /// Printed as a comment line before it.
+    comment: Option<String>,
 }
 
 struct Printer<'a> {
     st: &'a Store,
     eps: String,
     tdef: String,
-    /// Printed sizes, named subterms counting as one symbol.
-    sizes: FxHashMap<TermId, u64>,
-    /// Occurrences of each term in what is printed: as an argument of an
-    /// atom, once per record; as an argument of a term, once per term.
-    refs: FxHashMap<TermId, u32>,
+    /// The terms to name (see `plan_names`).
+    named: FxHashSet<TermId>,
     names: FxHashMap<TermId, usize>,
     defs: Vec<Def>,
     recs: Vec<Rec>,
     choice: FxHashMap<u32, usize>,
     leaves: FxHashMap<usize, usize>,
+    /// Print terms in full, naming none (for comments).
+    plain: bool,
 }
 
 /// Is the formula ground and quantifier-free? Then it is its own
@@ -122,55 +122,142 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// The size of `t` as printed: its named subterms count as one symbol.
-    fn printed_size(&mut self, t: TermId) -> u64 {
-        if let Some(&n) = self.sizes.get(&t) {
-            return n;
-        }
+    /// Which terms to name, for the formulas `roots`, each printed as many
+    /// times as it says. A term is named when the copies that its name
+    /// saves outweigh its definition: when `(n - 1) * (s - a) > a + v + c`,
+    /// where `n` is the number of times it would be printed (each time a
+    /// formula or an unnamed term that contains it is), `s` its printed
+    /// size (its named subterms counting as their names applied to their
+    /// variables), `v` its number of variables, `a = v + 1` the size of its
+    /// name applied to them, and `c` the cost of a definition record. Both
+    /// `n` and `s` depend on what else is named: decided from the root
+    /// terms down, with the sizes of the previous round (the trees, at
+    /// first), three times.
+    fn plan_names(&mut self, roots: &[(FId, u64)]) {
         let st = self.st;
-        let n = match &st.terms[t as usize].node {
-            TermNode::Var(_) => 1,
-            TermNode::App(_, args) => {
-                let mut n = 1u64;
-                for &a in args.iter() {
-                    n = n.saturating_add(if self.def_of(a).is_some() { 1 } else { self.printed_size(a) });
-                }
-                n
+        // the formulas, each with the number of times it is printed
+        let mut fmult: FxHashMap<FId, u64> = FxHashMap::default();
+        let mut todo: Vec<FId> = Vec::new();
+        for &(f, m) in roots {
+            let e = fmult.entry(f).or_insert(0);
+            if *e == 0 {
+                todo.push(f);
             }
-        };
-        self.sizes.insert(t, n);
-        n
-    }
-
-    /// Count the occurrences of the terms of `f`, a formula printed in a
-    /// record of its own (see `refs`): the arguments of its atoms count
-    /// once per record, those of terms once per term.
-    fn count(&mut self, f: FId, seen_t: &mut FxHashSet<TermId>) {
-        let st = self.st;
-        let mut seen_f = FxHashSet::default();
-        let mut todo = vec![f];
-        let mut terms: Vec<TermId> = Vec::new();
+            *e = e.saturating_add(m);
+        }
+        let mut fs: Vec<FId> = Vec::new();
+        let mut fseen: FxHashSet<FId> = todo.iter().copied().collect();
         while let Some(f) = todo.pop() {
-            if !seen_f.insert(f) {
-                continue;
-            }
-            match &st.forms[f as usize] {
-                FNode::True | FNode::False => {}
-                FNode::Atom(a) => terms.extend(st.atoms[*a as usize].args.iter().copied()),
-                FNode::Not(a) => todo.push(*a),
-                FNode::And(xs) | FNode::Or(xs) => todo.extend(xs.iter().copied()),
-                FNode::Imp(a, b) | FNode::Iff(a, b) => {
-                    todo.push(*a);
-                    todo.push(*b);
+            fs.push(f);
+            let kids: Vec<FId> = match &st.forms[f as usize] {
+                FNode::Not(a) => vec![*a],
+                FNode::And(xs) | FNode::Or(xs) => xs.to_vec(),
+                FNode::Imp(a, b) | FNode::Iff(a, b) => vec![*a, *b],
+                _ => Vec::new(),
+            };
+            for k in kids {
+                if fseen.insert(k) {
+                    todo.push(k);
                 }
             }
         }
-        while let Some(t) = terms.pop() {
-            *self.refs.entry(t).or_insert(0) += 1;
-            if seen_t.insert(t) {
-                terms.extend(st.args(t).iter().copied());
+        // subformulas have smaller ids: from the top down
+        fs.sort_unstable_by(|a, b| b.cmp(a));
+        let mut top: FxHashMap<TermId, u64> = FxHashMap::default();
+        for &f in &fs {
+            let m = fmult.get(&f).copied().unwrap_or(0);
+            match &st.forms[f as usize] {
+                FNode::Atom(a) => {
+                    for &t in st.atoms[*a as usize].args.iter() {
+                        let e = top.entry(t).or_insert(0);
+                        *e = e.saturating_add(m);
+                    }
+                }
+                FNode::Not(a) => {
+                    let e = fmult.entry(*a).or_insert(0);
+                    *e = e.saturating_add(m);
+                }
+                FNode::And(xs) | FNode::Or(xs) => {
+                    for &x in xs.iter() {
+                        let e = fmult.entry(x).or_insert(0);
+                        *e = e.saturating_add(m);
+                    }
+                }
+                FNode::Imp(a, b) | FNode::Iff(a, b) => {
+                    for x in [*a, *b] {
+                        let e = fmult.entry(x).or_insert(0);
+                        *e = e.saturating_add(m);
+                    }
+                }
+                FNode::True | FNode::False => {}
             }
         }
+        // the terms, subterms first (they have smaller ids)
+        let mut ts: Vec<TermId> = Vec::new();
+        let mut tseen: FxHashSet<TermId> = FxHashSet::default();
+        let mut stack: Vec<TermId> = top.keys().copied().collect();
+        while let Some(t) = stack.pop() {
+            if tseen.insert(t) {
+                ts.push(t);
+                stack.extend(st.args(t).iter().copied());
+            }
+        }
+        ts.sort_unstable();
+        let index: FxHashMap<TermId, usize> = ts.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+        // variables, and the sizes of the trees
+        let mut nvars: Vec<u64> = vec![0; ts.len()];
+        let mut size: Vec<u64> = vec![1; ts.len()];
+        let mut vsets: Vec<Vec<u32>> = vec![Vec::new(); ts.len()];
+        for (i, &t) in ts.iter().enumerate() {
+            match &st.terms[t as usize].node {
+                TermNode::Var(v) => vsets[i] = vec![*v],
+                TermNode::App(_, args) => {
+                    let mut vs: Vec<u32> = Vec::new();
+                    for &a in args.iter() {
+                        let j = index[&a];
+                        size[i] = size[i].saturating_add(size[j]);
+                        if !st.terms[a as usize].ground {
+                            vs.extend_from_slice(&vsets[j]);
+                        }
+                    }
+                    vs.sort_unstable();
+                    vs.dedup();
+                    vsets[i] = vs;
+                }
+            }
+            nvars[i] = vsets[i].len() as u64;
+        }
+        drop(vsets);
+        let mut named = vec![false; ts.len()];
+        for _round in 0..3 {
+            // from the top down: how often each would be printed
+            let mut occ: Vec<u64> = ts.iter().map(|t| top.get(t).copied().unwrap_or(0)).collect();
+            let mut next = vec![false; ts.len()];
+            for i in (0..ts.len()).rev() {
+                let t = ts[i];
+                let TermNode::App(_, args) = &st.terms[t as usize].node else { continue };
+                let (n, a, v) = (occ[i], nvars[i] + 1, nvars[i]);
+                next[i] = n >= 2 && size[i] > a && (n - 1).saturating_mul(size[i] - a) > a + v + DEF_COST;
+                let m = if next[i] { 1 } else { n };
+                for &x in args.iter() {
+                    let j = index[&x];
+                    occ[j] = occ[j].saturating_add(m);
+                }
+            }
+            named = next;
+            // from the bottom up: the printed sizes
+            for (i, &t) in ts.iter().enumerate() {
+                if let TermNode::App(_, args) = &st.terms[t as usize].node {
+                    let mut n = 1u64;
+                    for &x in args.iter() {
+                        let j = index[&x];
+                        n = n.saturating_add(if named[j] { nvars[j] + 1 } else { size[j] });
+                    }
+                    size[i] = n;
+                }
+            }
+        }
+        self.named = ts.iter().zip(named.iter()).filter(|p| *p.1).map(|p| *p.0).collect();
     }
 
     fn vars_of(&self, t: TermId, seen: &mut FxHashSet<TermId>, out: &mut Vec<u32>) {
@@ -195,15 +282,13 @@ impl<'a> Printer<'a> {
 
     /// The name of a large term (defined on first use).
     fn def_of(&mut self, t: TermId) -> Option<usize> {
+        if self.plain {
+            return None;
+        }
         if let Some(&d) = self.names.get(&t) {
             return Some(d);
         }
-        if matches!(self.st.terms[t as usize].node, TermNode::Var(_)) {
-            return None;
-        }
-        let size = self.printed_size(t);
-        let shared = self.refs.get(&t).copied().unwrap_or(0) > 1;
-        if size <= LIMIT || (size <= BIG && !shared) {
+        if !self.named.contains(&t) {
             return None;
         }
         let st = self.st;
@@ -313,6 +398,7 @@ impl<'a> Printer<'a> {
             source: Source::Fixed(source),
             parents: Vec::new(),
             uses: Uses::default(),
+            comment: None,
         });
         self.leaves.insert(i, r);
         r
@@ -340,6 +426,7 @@ impl<'a> Printer<'a> {
             source: Source::Fixed("introduced(tautology,[],[])".into()),
             parents: Vec::new(),
             uses: u.clone(),
+            comment: None,
         });
         let r = self.add(Rec {
             lang: "fof",
@@ -352,6 +439,7 @@ impl<'a> Printer<'a> {
             ),
             parents: vec![taut],
             uses: u,
+            comment: None,
         });
         self.choice.insert(k, r);
         r
@@ -391,6 +479,7 @@ impl<'a> Printer<'a> {
                     source: Source::Fixed(format!("introduced(definition,[new_symbols(definition,[{}])],[])", name)),
                     parents: Vec::new(),
                     uses,
+                    comment: None,
                 });
                 self.defs[d].rec = Some(r);
                 r
@@ -415,6 +504,7 @@ impl<'a> Printer<'a> {
             source: Source::Inference(rule, "status(thm)".into()),
             parents,
             uses: u,
+            comment: None,
         })
     }
 }
@@ -438,35 +528,75 @@ pub fn print(st: &Store, name: &str, stmts: &[Statement], inputs: &[Input], proo
         st,
         eps,
         tdef,
-        sizes: FxHashMap::default(),
-        refs: FxHashMap::default(),
+        named: FxHashSet::default(),
         names: FxHashMap::default(),
         defs: Vec::new(),
         recs: Vec::new(),
         choice: FxHashMap::default(),
         leaves: FxHashMap::default(),
+        plain: false,
     };
-    // how often each term occurs in what is printed, for the naming
+    // which terms to name: those of the formulas printed, and of the bodies
+    // of the types (four times each: twice in full, and at Y and at the
+    // epsilon term)
     {
-        let mut seen = FxHashSet::default();
+        let mut roots: Vec<(FId, u64)> = Vec::new();
         let mut types: Vec<u32> = Vec::new();
         for &i in &proof.inputs {
-            p.count(inputs[i].form, &mut seen);
+            roots.push((inputs[i].form, 1));
             types.extend_from_slice(&inputs[i].choice);
         }
         for &(e, _, f) in &proof.core {
-            p.count(f, &mut seen);
+            roots.push((f, 1));
             types.extend(st.eps_type(e));
         }
-        types.sort_unstable();
-        types.dedup();
-        for k in types {
-            // in the tautology and in the choice axiom
-            p.count(st.types[k as usize].body, &mut seen);
-            p.count(st.types[k as usize].body, &mut seen);
+        for s in &proof.lemmas {
+            roots.push((s.form, 1));
         }
+        // the types those mention, and the types theirs mention
+        let mut seen_t: FxHashSet<TermId> = FxHashSet::default();
+        let mut stack: Vec<TermId> = Vec::new();
+        let mut fstack: Vec<FId> = roots.iter().map(|r| r.0).collect();
+        let mut seen_f: FxHashSet<FId> = FxHashSet::default();
+        let mut tseen: FxHashSet<u32> = types.iter().copied().collect();
+        let mut tqueue: Vec<u32> = types.clone();
+        loop {
+            while let Some(f) = fstack.pop() {
+                if !seen_f.insert(f) {
+                    continue;
+                }
+                match &st.forms[f as usize] {
+                    FNode::Atom(a) => stack.extend(st.atoms[*a as usize].args.iter().copied()),
+                    FNode::Not(a) => fstack.push(*a),
+                    FNode::And(xs) | FNode::Or(xs) => fstack.extend(xs.iter().copied()),
+                    FNode::Imp(a, b) | FNode::Iff(a, b) => fstack.extend([*a, *b]),
+                    FNode::True | FNode::False => {}
+                }
+            }
+            while let Some(t) = stack.pop() {
+                if !seen_t.insert(t) {
+                    continue;
+                }
+                if let Some(k) = st.eps_type(t) {
+                    if tseen.insert(k) {
+                        tqueue.push(k);
+                    }
+                }
+                stack.extend(st.args(t).iter().copied());
+            }
+            match tqueue.pop() {
+                Some(k) => {
+                    let b = st.types[k as usize].body;
+                    roots.push((b, 4));
+                    fstack.push(b);
+                }
+                None => break,
+            }
+        }
+        p.plan_names(&roots);
     }
     let mut premises = Vec::new();
+    let mut input_rec: FxHashMap<usize, usize> = FxHashMap::default();
     let mut negated = Vec::new();
     for &i in &proof.inputs {
         let inp = &inputs[i];
@@ -483,6 +613,7 @@ pub fn print(st: &Store, name: &str, stmts: &[Statement], inputs: &[Input], proo
                 source: Source::Inference("negate_conjecture", "status(cth)".into()),
                 parents: conj,
                 uses: Uses::default(),
+                comment: None,
             });
             negated.push(r);
             r
@@ -495,30 +626,68 @@ pub fn print(st: &Store, name: &str, stmts: &[Statement], inputs: &[Input], proo
         // (the other premises must spell its atoms the same way)
         if inp.role != Role::Conjecture && u.defs.is_empty() && ground_qf(&stmts[inp.sources[0]].form) {
             premises.push(src);
+            input_rec.insert(i, src);
             continue;
         }
         let mut parents = vec![src];
         for &k in &inp.choice {
             parents.push(p.choice_axiom(k));
         }
-        premises.push(p.step("epsilon_translation", formula, u, parents));
+        let r = p.step("epsilon_translation", formula, u, parents);
+        premises.push(r);
+        input_rec.insert(i, r);
     }
+    let mut crit_rec = Vec::with_capacity(proof.core.len());
     for &(e, _, f) in &proof.core {
         let k = st.eps_type(e).expect("critical instance of a non-epsilon term");
         let axiom = p.choice_axiom(k);
         let mut u = Uses::default();
         let formula = p.form(f, None, &mut u);
-        premises.push(p.step("critical_instance", formula, u, vec![axiom]));
+        let r = p.step("critical_instance", formula, u, vec![axiom]);
+        premises.push(r);
+        crit_rec.push(r);
     }
-    let root = p.add(Rec {
-        lang: "fof",
-        name: None,
-        role: "plain",
-        formula: "$false".into(),
-        source: Source::Inference("propositional_refutation", "status(thm)".into()),
-        parents: premises,
-        uses: Uses::default(),
-    });
+    let root = if proof.lemmas.is_empty() {
+        p.add(Rec {
+            lang: "fof",
+            name: None,
+            role: "plain",
+            formula: "$false".into(),
+            source: Source::Inference("propositional_refutation", "status(thm)".into()),
+            parents: premises,
+            uses: Uses::default(),
+            comment: None,
+        })
+    } else {
+        // one step per derived clause, the empty clause last
+        let mut step_rec: Vec<usize> = Vec::with_capacity(proof.lemmas.len());
+        for s in &proof.lemmas {
+            let mut u = Uses::default();
+            let formula = p.form(s.form, None, &mut u);
+            let mut parents: Vec<usize> = s.inputs.iter().map(|i| input_rec[i]).collect();
+            parents.extend(s.steps.iter().map(|&j| step_rec[j]));
+            parents.extend(s.insts.iter().map(|&k| crit_rec[k]));
+            let r = p.step("epsilon_resolution", formula, u, parents);
+            if !s.vars.is_empty() {
+                p.plain = true;
+                let mut cu = Uses::default();
+                let mut c = p.form(s.clause, None, &mut cu);
+                p.plain = false;
+                if c.len() > 2000 {
+                    let mut end = 2000;
+                    while !c.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    c.truncate(end);
+                    c.push_str(" ...");
+                }
+                let vs: Vec<String> = s.vars.iter().map(|v| format!("X{}", v)).collect();
+                p.recs[r].comment = Some(format!("the clause ! [{}] : {}, at its epsilon terms", vs.join(","), c));
+            }
+            step_rec.push(r);
+        }
+        *step_rec.last().expect("a proof has a last step")
+    };
 
     // the records the root depends on, each after its parents and after the
     // records that introduce the symbols it mentions
@@ -596,7 +765,45 @@ pub fn print(st: &Store, name: &str, stmts: &[Statement], inputs: &[Input], proo
                 format!("inference({},[{}],[{}])", rule, info, ps.join(","))
             }
         };
+        if let Some(c) = &rec.comment {
+            println!("% {}", c);
+        }
         println!("{}({},{},{},{}).", rec.lang, names[r], rec.role, rec.formula, source);
+    }
+    if !proof.lemmas.is_empty() {
+        let lemmas = proof.lemmas.len() - 1;
+        let d = proof.derived - 1;
+        if d == 0 {
+            println!("% The resolution refutation derives no clause before the empty one.");
+        } else if lemmas == 0 {
+            println!(
+                "% The resolution refutation derives {} clauses before the empty one, all expanded within the last step (none would make it shorter as a step of its own).",
+                d
+            );
+        } else if lemmas == d {
+            println!(
+                "% The resolution refutation derives {} clauses before the empty one: each is a step, at epsilon terms of its own.",
+                d
+            );
+        } else {
+            println!(
+                "% The resolution refutation derives {} clauses before the empty one: {} are steps, at epsilon terms of their own, and the others are expanded within the steps that use them.",
+                d, lemmas
+            );
+        }
+        println!(
+            "% The steps use {} of the {} input formulas and {} critical instances.",
+            proof.inputs.len(),
+            inputs.len(),
+            proof.core.len()
+        );
+        println!(
+            "% Each step follows propositionally from what it cites, checked by reverse unit propagation ({} clauses, {} lemmas in all).",
+            proof.clauses,
+            proof.checked.unwrap_or(0)
+        );
+        println!("% SZS output end Proof for {}", name);
+        return;
     }
     println!(
         "% The refutation uses {} of the {} input formulas and {} of the {} critical instances generated.",

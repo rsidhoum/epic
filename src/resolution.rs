@@ -63,6 +63,26 @@ enum Img {
     Bank(u8),
 }
 
+/// A derived clause of a refutation, for a proof with lemmas (see
+/// `refutation`).
+pub struct DagNode {
+    /// Its literals, over the variables `0..nvars`; a variable that occurs
+    /// in none is one the refutation leaves open.
+    pub lits: Vec<Lit>,
+    pub nvars: u32,
+    /// Its parents, each with the images of its variables as terms over the
+    /// variables of this clause (and others, left open by the refutation).
+    pub parents: Vec<(DagParent, Vec<TermId>)>,
+}
+
+pub enum DagParent {
+    /// A clause of input formula `input`: its variable `i` is the variable
+    /// `vmap[i]` of the lifted formula.
+    Input { input: u32, vmap: Box<[u32]> },
+    /// An earlier node.
+    Derived(usize),
+}
+
 /// The substitution of an inference: the bindings of its banks, and the
 /// names given to the variables of the derived clause.
 struct Subst {
@@ -129,6 +149,8 @@ pub enum Status {
 
 pub struct Prover {
     clauses: Vec<Clause>,
+    /// What the atoms `$defN` of the clausal form stand for.
+    defs: Defs,
     /// Waiting (passive) clauses: the input ones, all by age, negative
     /// ones by weight, the others by weight. Entries of clauses that are no
     /// longer waiting are skipped.
@@ -233,10 +255,20 @@ pub struct InputClause {
 
 /// The clauses of the lifted input formulas.
 pub fn clausify(st: &mut Store, inputs: &[Lifted]) -> Vec<InputClause> {
+    clausify_defs(st, inputs).0
+}
+
+/// The definitions of the atoms `$defN(vars)` that the clausal form
+/// introduces: by predicate, the variables and the formula it stands for.
+pub type Defs = FxHashMap<SymId, (Box<[u32]>, FId)>;
+
+/// `clausify`, and the definitions of the atoms it introduced.
+pub fn clausify_defs(st: &mut Store, inputs: &[Lifted]) -> (Vec<InputClause>, Defs) {
     let mut defs = 0;
     let mut all = Vec::new();
+    let mut bodies = Defs::default();
     for (i, l) in inputs.iter().enumerate() {
-        let mut cnf = Cnf { st, defs, extra: Vec::new() };
+        let mut cnf = Cnf { st, defs, extra: Vec::new(), bodies: &mut bodies };
         let mut cs = cnf.clauses(l.lifted, true);
         cs.extend(std::mem::take(&mut cnf.extra));
         defs = cnf.defs;
@@ -262,7 +294,68 @@ pub fn clausify(st: &mut Store, inputs: &[Lifted]) -> Vec<InputClause> {
             all.push(InputClause { lits, nvars: vars.len() as u32, input: i as u32, vmap: vars.into_boxed_slice(), goal: l.goal });
         }
     }
-    all
+    (all, bodies)
+}
+
+/// `f` with every atom `$defN(args)` replaced by what it stands for.
+pub fn expand_defs(st: &mut Store, defs: &Defs, f: FId, memo: &mut FxHashMap<FId, FId>) -> FId {
+    if defs.is_empty() {
+        return f;
+    }
+    if let Some(&r) = memo.get(&f) {
+        return r;
+    }
+    let r = match st.forms[f as usize].clone() {
+        FNode::True | FNode::False => f,
+        FNode::Atom(a) => match defs.get(&st.atoms[a as usize].pred) {
+            None => f,
+            Some((vars, body)) => {
+                let args = st.atoms[a as usize].args.clone();
+                let map: FxHashMap<u32, TermId> = vars.iter().copied().zip(args.iter().copied()).collect();
+                let env = |v: u32| map.get(&v).copied();
+                let inst = st.subst_form(*body, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
+                expand_defs(st, defs, inst, memo)
+            }
+        },
+        FNode::Not(a) => {
+            let x = expand_defs(st, defs, a, memo);
+            st.f_not(x)
+        }
+        FNode::And(xs) | FNode::Or(xs) => {
+            let ys: Vec<FId> = xs.iter().map(|&x| expand_defs(st, defs, x, memo)).collect();
+            if matches!(st.forms[f as usize], FNode::And(_)) {
+                st.f_and(ys)
+            } else {
+                st.f_or(ys)
+            }
+        }
+        FNode::Imp(a, b) => {
+            let (x, y) = (expand_defs(st, defs, a, memo), expand_defs(st, defs, b, memo));
+            st.f_imp(x, y)
+        }
+        FNode::Iff(a, b) => {
+            let (x, y) = (expand_defs(st, defs, a, memo), expand_defs(st, defs, b, memo));
+            st.f_iff(x, y)
+        }
+    };
+    memo.insert(f, r);
+    r
+}
+
+/// The disjunction of the literals.
+pub fn clause_form(st: &mut Store, lits: &[Lit]) -> FId {
+    let ls: Vec<FId> = lits
+        .iter()
+        .map(|&(a, s)| {
+            let x = st.f_atom(a);
+            if s {
+                x
+            } else {
+                st.f_not(x)
+            }
+        })
+        .collect();
+    st.f_or(ls)
 }
 
 // ---- clausal normal form
@@ -276,6 +369,8 @@ struct Cnf<'a> {
     defs: usize,
     /// Definition clauses produced on the way.
     extra: Vec<Vec<Lit>>,
+    /// What each definition stands for.
+    bodies: &'a mut Defs,
 }
 
 impl<'a> Cnf<'a> {
@@ -371,6 +466,9 @@ impl<'a> Cnf<'a> {
         }
         let p = self.st.sym(&format!("$def{}", self.defs), vars.len() as u32, true);
         self.defs += 1;
+        let conj: Vec<FId> = cs.iter().map(|c| clause_form(self.st, c)).collect();
+        let body = self.st.f_and(conj);
+        self.bodies.insert(p, (vars.clone().into_boxed_slice(), body));
         let args: Vec<TermId> = vars.iter().map(|&v| self.st.var(v)).collect();
         let d = self.st.atom(p, args);
         for mut c in cs {
@@ -566,6 +664,7 @@ impl Prover {
     pub fn new(st: &mut Store, inputs: &[Lifted], max_weight: u32, limit: usize, sos: bool) -> Self {
         let mut p = Prover {
             clauses: Vec::new(),
+            defs: Defs::default(),
             inputs: VecDeque::new(),
             fifo: VecDeque::new(),
             neg: BinaryHeap::new(),
@@ -603,7 +702,9 @@ impl Prover {
             stop_at: None,
             ticks: 0,
         };
-        let all: Vec<(Vec<Lit>, u32, From, bool)> = clausify(st, inputs)
+        let (clauses, defs) = clausify_defs(st, inputs);
+        p.defs = defs;
+        let all: Vec<(Vec<Lit>, u32, From, bool)> = clauses
             .into_iter()
             .map(|c| (c.lits, c.nvars, From::Input { input: c.input, vmap: c.vmap }, c.goal))
             .collect();
@@ -1347,6 +1448,72 @@ impl Prover {
     pub fn lits(&self, c: u32) -> (&[(AtomId, bool)], u32) {
         let cl = &self.clauses[c as usize];
         (&cl.lits, cl.nvars)
+    }
+
+    /// The derived clauses of the refutation, each after its parents, the
+    /// empty clause last (when it is an input clause, a node with that
+    /// clause as its parent).
+    pub fn refutation(&self, st: &mut Store) -> Option<Vec<DagNode>> {
+        let root = self.empty?;
+        if let From::Input { input, vmap } = &self.clauses[root as usize].from {
+            // an input clause is empty: the refutation is that clause
+            let nvars = self.clauses[root as usize].nvars;
+            let img = (0..nvars).map(|v| st.var(v)).collect();
+            let parents = vec![(DagParent::Input { input: *input, vmap: vmap.clone() }, img)];
+            return Some(vec![DagNode { lits: Vec::new(), nvars, parents }]);
+        }
+        let mut index: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut out: Vec<DagNode> = Vec::new();
+        let mut stack = vec![(root, false)];
+        while let Some((c, expanded)) = stack.pop() {
+            if index.contains_key(&c) {
+                continue;
+            }
+            let From::Infer { parents, subst } = &self.clauses[c as usize].from else { continue };
+            if !expanded {
+                stack.push((c, true));
+                for (p, _) in parents {
+                    if matches!(self.clauses[*p as usize].from, From::Infer { .. }) && !index.contains_key(p) {
+                        stack.push((*p, false));
+                    }
+                }
+                continue;
+            }
+            let u = subst.as_ref().map(|s| Unifier::from_snapshot(&s.banks));
+            let mut names: FxHashMap<(u32, u8), u32> =
+                subst.as_ref().map(|s| s.names.iter().copied().collect()).unwrap_or_default();
+            let mut ps = Vec::with_capacity(parents.len());
+            for (p, img) in parents {
+                let img: Vec<TermId> = match img {
+                    Img::Terms(ts) => ts.to_vec(),
+                    Img::Bank(b) => {
+                        let u = u.as_ref().expect("a bank image needs the substitution");
+                        (0..self.clauses[*p as usize].nvars)
+                            .map(|v| {
+                                let t = st.var(v);
+                                u.resolve(st, t, *b, &mut names)
+                            })
+                            .collect()
+                    }
+                };
+                let src = match &self.clauses[*p as usize].from {
+                    From::Input { input, vmap } => DagParent::Input { input: *input, vmap: vmap.clone() },
+                    From::Infer { .. } => DagParent::Derived(index[p]),
+                };
+                ps.push((src, img));
+            }
+            let cl = &self.clauses[c as usize];
+            index.insert(c, out.len());
+            out.push(DagNode { lits: cl.lits.to_vec(), nvars: cl.nvars, parents: ps });
+        }
+        Some(out)
+    }
+
+    /// The formula of a clause: the disjunction of its literals, the atoms
+    /// of the clausal form's definitions replaced by what they stand for.
+    pub fn clause_formula(&self, st: &mut Store, lits: &[Lit]) -> FId {
+        let f = clause_form(st, lits);
+        expand_defs(st, &self.defs, f, &mut FxHashMap::default())
     }
 
     /// The input instances from which clause `root`, with its variables
