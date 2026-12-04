@@ -16,11 +16,16 @@
 //! representation is stable under substitution for variables other than
 //! `x`, so plain substitution is capture-avoiding substitution.
 //!
-//! (One parameter per *occurrence* would also identify terms that only
-//! coincide after a substitution, such as `eps y. q(y,U,V)[U,V := a]` and
+//! One parameter per *occurrence* also identifies terms that only coincide
+//! after a substitution, such as `eps y. q(y,U,V)[U,V := a]` and
 //! `eps y. q(y,a,a)`, but the arity of nested types then grows
-//! exponentially with the quantifier depth. Here these are two terms, just
-//! as they would be two Skolem terms.)
+//! exponentially with the quantifier depth. With shared parameters these
+//! are two terms, as they would be two Skolem terms: harmless for the
+//! translation of a first-order problem, where all the terms of a
+//! quantifier occurrence have one type, but incomplete for epsilon terms
+//! written in the input, whose identity is that of the epsilon calculus.
+//! So `per_occurrence` is set, and parameters are one per occurrence, when
+//! the input has epsilon terms.
 
 use rustc_hash::FxHashMap;
 
@@ -119,6 +124,9 @@ pub struct Store {
     form_map: FxHashMap<FNode, FId>,
     pub types: Vec<EpsType>,
     type_map: FxHashMap<FId, u32>,
+    /// One parameter per occurrence instead of per distinct subterm (set when
+    /// the input has epsilon terms of its own; see the module comment).
+    pub per_occurrence: bool,
 }
 
 impl Store {
@@ -500,8 +508,10 @@ impl Store {
         if self.is_var(t) == Some(c.x) {
             return self.var(0);
         }
-        if let Some(&r) = c.terms.get(&t) {
-            return r;
+        if !self.per_occurrence {
+            if let Some(&r) = c.terms.get(&t) {
+                return r;
+            }
         }
         let r = if !self.contains_var(t, c.x, &mut c.has_x) {
             // one parameter per distinct maximal subterm without x
@@ -516,13 +526,17 @@ impl Store {
                 TermNode::Var(_) => unreachable!(),
             }
         };
-        c.terms.insert(t, r);
+        if !self.per_occurrence {
+            c.terms.insert(t, r);
+        }
         r
     }
 
     fn canon_form(&mut self, f: FId, c: &mut Canon) -> FId {
-        if let Some(&r) = c.forms.get(&f) {
-            return r;
+        if !self.per_occurrence {
+            if let Some(&r) = c.forms.get(&f) {
+                return r;
+            }
         }
         let r = match self.forms[f as usize].clone() {
             FNode::True | FNode::False => f,
@@ -556,7 +570,9 @@ impl Store {
                 self.f_iff(a2, b2)
             }
         };
-        c.forms.insert(f, r);
+        if !self.per_occurrence {
+            c.forms.insert(f, r);
+        }
         r
     }
 

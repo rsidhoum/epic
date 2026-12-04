@@ -207,12 +207,12 @@ TPTP problems (234 proved in 5 s on one core) all pass `--structure`.
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 46
+terms) and every problem in `examples/` against `tests/expected.txt`: 48
 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up, raw epsilon inputs, and inputs that must be
 rejected. Every proof must be a well-formed derivation with a re-checked
 refutation. The 36 proofs of the examples without raw epsilon terms also
-pass `tools/check-proof.py` with Vampire 5.0.1 (the other four use `@+`,
+pass `tools/check-proof.py` with Vampire 5.0.1 (the other six use `@+`,
 which FOF provers do not read).
 
 ## Results
@@ -390,13 +390,16 @@ equivalent bodies are equal, needs equality, which epic does not have. The
 choice operator of higher-order logic (TPTP `@+` in THF) is extensional,
 so a higher-order prover that reads it answers a different question.
 
-One gap remains on epsilon input: canonical types share a parameter among
-repeated subterms (see `src/store.rs`), so `@+[X] : p(X, a, a)` written
-directly and `@+[X] : p(X, a, Y)` with `a` for `Y` are different terms.
-From `! [Y] : q(@+[X] : p(X, a, Y))`, epic does not derive
-`q(@+[X] : p(X, a, a))`, which takes one critical formula in the epsilon
-calculus; it gives up. This is sound, and it does not affect first-order
-input, where all the terms of a quantifier occurrence have the same type.
+Substitution is respected as in the epsilon calculus, whose critical
+formulas are closed under substitution: from `! [Y] : q(@+[X] : p(X, a, Y))`
+epic derives `q(@+[X] : p(X, a, a))` (`eps-subst.p`), but not
+`q(@+[X] : p(X, b, b))` (`eps-subst-other.p`). For this, when the input has
+epsilon terms, canonical types take one parameter per occurrence of a
+subterm, so that a term built by a substitution and the same term written
+directly coincide. On first-order input, parameters are shared among
+repeated subterms, which keeps the arity of nested types from growing
+exponentially with the quantifier depth; there the sharing loses nothing,
+as all the terms of a quantifier occurrence have the same type.
 
 ## Limitations and next steps
 

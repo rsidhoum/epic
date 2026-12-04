@@ -275,6 +275,26 @@ pub fn lift(st: &mut Store, statements: &[Statement]) -> Result<Vec<Lifted>, Str
     Ok(out)
 }
 
+fn has_eps_term(t: &PTerm) -> bool {
+    match t {
+        PTerm::Var(_) => false,
+        PTerm::App(_, args) => args.iter().any(has_eps_term),
+        PTerm::Eps(..) => true,
+    }
+}
+
+fn has_eps(f: &PForm) -> bool {
+    match f {
+        PForm::True | PForm::False => false,
+        PForm::Atom(_, args) => args.iter().any(has_eps_term),
+        PForm::Eq(a, b) => has_eps_term(a) || has_eps_term(b),
+        PForm::Not(a) => has_eps(a),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().any(has_eps),
+        PForm::Imp(a, b) | PForm::Iff(a, b) => has_eps(a) || has_eps(b),
+        PForm::Forall(_, b) | PForm::Exists(_, b) => has_eps(b),
+    }
+}
+
 fn free_vars_term(t: &PTerm, bound: &mut Vec<String>, out: &mut Vec<String>) {
     match t {
         PTerm::Var(v) => {
@@ -325,6 +345,9 @@ fn sorted(mut v: Vec<u32>) -> Vec<u32> {
 pub fn translate(st: &mut Store, statements: &[Statement]) -> Result<(Vec<Input>, bool), String> {
     let mut inputs = Vec::new();
     let mut has_conjecture = false;
+    // epsilon terms in the input are identified as in the epsilon calculus,
+    // which needs one parameter per occurrence (see `store`)
+    st.per_occurrence = statements.iter().any(|s| has_eps(&s.form));
     let mut tr = Translator::new(st);
     let mut conjectures: Vec<(usize, FId)> = Vec::new();
     let mut conj_choice = Vec::new();

@@ -9,6 +9,8 @@ eps-alpha.p                  Theorem
 eps-critical.p               Theorem
 eps-intensional.p            GaveUp
 eps-nested.p                 Theorem
+eps-subst.p                  Theorem
+eps-subst-other.p            GaveUp
 eps-witness.p                Theorem
 equality.p                   Inappropriate
 invalid-alternation.p        GaveUp
