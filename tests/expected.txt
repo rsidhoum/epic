@@ -10,6 +10,9 @@ epr-sat.p                    GaveUp               --strategies epr
 eps-alpha.p                  Theorem
 eps-critical.p               Theorem
 eps-intensional.p            GaveUp
+eps-equality.p               Theorem
+eps-equality-nested.p        Theorem
+eps-equality-intensional.p   GaveUp               --strategies res
 eps-nested.p                 Theorem
 eps-subst.p                  Theorem
 eps-subst-other.p            GaveUp

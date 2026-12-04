@@ -318,14 +318,15 @@ TPTP problems (234 proved in 5 s on one core) all pass `--structure`.
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 51
+terms) and every problem in `examples/` against `tests/expected.txt`: 54
 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
-non-theorems that must give up, raw epsilon inputs, inputs that must be
+non-theorems that must give up, raw epsilon inputs (three with equality),
+inputs that must be
 rejected, and two function-free clause sets that `epr` alone must refute
 or saturate (a third column of `expected.txt` holds options). Every proof must be a well-formed derivation with a re-checked
 refutation. The 36 proofs of the examples without raw epsilon terms also
-pass `tools/check-proof.py` with Vampire 5.0.1 (the other six use `@+`,
-which FOF provers do not read).
+pass `tools/check-proof.py` with Vampire 5.0.1 (the other eight use `@+`,
+which FOF provers do not read; they pass `--structure`).
 
 ## Results
 
@@ -513,8 +514,21 @@ calculus, substitutive but not extensional (in the terms of Giese and
 Ahrendt, TABLEAUX 1999): alpha-equivalent terms are the same term
 (`eps-alpha.p`), but `@+[X] : (p(X) & q(X))` and `@+[X] : (q(X) & p(X))`
 are different terms, so `r(e1) <=> r(e2)` is not valid and epic gives up
-(`eps-intensional.p`). The extensional calculus, where terms with
-equivalent bodies are equal, needs equality, which epic does not have. The
+(`eps-intensional.p`). With equality, epic adds for the epsilon terms of
+the input the epsilon-equality formulas `u = v => eps x A(x;u) = eps x
+A(x;v)` of Miyamoto and Moser (The Epsilon Calculus with Equality and
+Herbrand Complexity, 2019, Definition 4.4), one per parameter of the
+term's matrix (its maximal subterms without a variable the term binds,
+one per occurrence), so that equals replace equals inside epsilon terms:
+from `a = b`, `p(@+[X] : q(X,a))` gives `p(@+[X] : q(X,b))`
+(`eps-equality.p`; nested terms, inner quantifiers and two parameters in
+`eps-equality-nested.p`). Translation turns each into congruence for the
+term's epsilon symbol. Without them epic gave up on `eps-equality.p`.
+First-order input needs none: critical formulas and the equality axioms
+prove what predicate logic with equality proves (their Lemma 3.9).
+Extensionality, where terms with equivalent bodies are equal, is another
+axiom, which epic does not add: with equality the two terms above still
+differ (`eps-equality-intensional.p`). The
 choice operator of higher-order logic (TPTP `@+` in THF) is extensional,
 so a higher-order prover that reads it answers a different question.
 
@@ -551,7 +565,8 @@ as all the terms of a quantifier occurrence have the same type.
 - Equality only through its axioms. When a problem has `=`, epic reads it
   as an ordinary predicate and adds reflexivity, symmetry, transitivity and
   congruence for every function and predicate symbol, one axiom per
-  argument position. A proof cites them as `introduced(theory(equality),[])`,
+  argument position (and, for epsilon terms in the input, the
+  epsilon-equality formulas above). A proof cites them as `introduced(theory(equality),[])`,
   and `tools/check-proof.py` checks each one as valid in logic with
   equality. There is no rewriting or paramodulation, so equational problems
   are weak. On 200 random rating-0 FOF/CNF problems with equality (5 s,

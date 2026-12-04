@@ -701,7 +701,9 @@ pub fn uses_equality(statements: &[Statement]) -> bool {
 /// The equality axioms for the symbols of `statements`, which then read
 /// `=` as an ordinary predicate: reflexivity, symmetry, transitivity, and
 /// congruence for every function and predicate symbol, one axiom per
-/// argument position (narrow clauses are cheaper here than one wide one).
+/// argument position (narrow clauses are cheaper here than one wide one);
+/// and, for the epsilon terms of the input, the epsilon-equality formulas
+/// (`eps_equality`).
 pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
     use std::collections::BTreeMap;
     fn term(t: &PTerm, funs: &mut BTreeMap<String, usize>, preds: &mut BTreeMap<String, usize>) {
@@ -792,6 +794,9 @@ pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
             out.push(("pred", all(&vs, body)));
         }
     }
+    for f in eps_equality(statements) {
+        out.push(("eps", f));
+    }
     let file: Arc<str> = Arc::from(EQUALITY_AXIOMS);
     out.into_iter()
         .enumerate()
@@ -804,4 +809,183 @@ pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
             file: file.clone(),
         })
         .collect()
+}
+
+/// The epsilon-equality formulas for the epsilon terms of `statements`
+/// (Miyamoto and Moser, The Epsilon Calculus with Equality and Herbrand
+/// Complexity, 2019, Definition 4.4): `u = v => eps x A(x;u) = eps x
+/// A(x;v)`, where `eps x A(x;a1..an)` is the term's epsilon matrix: each of
+/// its maximal subterms without a variable that the term binds, one per
+/// occurrence, becomes a parameter. One formula per parameter, as for a
+/// function symbol (their Section 7.3), so that equals can be replaced by
+/// equals inside epsilon terms: from `a = b`, `p(@+[X] : q(X,a))` gives
+/// `p(@+[X] : q(X,b))`. Translation turns each into congruence for the
+/// term's epsilon symbol. First-order input needs none (their Lemma 3.9:
+/// critical formulas and the equality axioms prove what predicate logic
+/// with equality proves), and has no epsilon terms to give any.
+fn eps_equality(statements: &[Statement]) -> Vec<PForm> {
+    use std::collections::{BTreeSet, HashSet};
+    fn fv_t(t: &PTerm, out: &mut BTreeSet<String>) {
+        match t {
+            PTerm::Var(v) => {
+                out.insert(v.clone());
+            }
+            PTerm::App(_, args) => args.iter().for_each(|a| fv_t(a, out)),
+            PTerm::Eps(y, b) => {
+                let mut s = BTreeSet::new();
+                fv_f(b, &mut s);
+                s.remove(y);
+                out.extend(s);
+            }
+        }
+    }
+    fn fv_f(f: &PForm, out: &mut BTreeSet<String>) {
+        match f {
+            PForm::True | PForm::False => {}
+            PForm::Eq(a, b) => {
+                fv_t(a, out);
+                fv_t(b, out);
+            }
+            PForm::Atom(_, args) => args.iter().for_each(|a| fv_t(a, out)),
+            PForm::Not(a) => fv_f(a, out),
+            PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| fv_f(x, out)),
+            PForm::Imp(a, b) | PForm::Iff(a, b) => {
+                fv_f(a, out);
+                fv_f(b, out);
+            }
+            PForm::Forall(vs, b) | PForm::Exists(vs, b) => {
+                let mut s = BTreeSet::new();
+                fv_f(b, &mut s);
+                vs.iter().for_each(|v| {
+                    s.remove(v);
+                });
+                out.extend(s);
+            }
+        }
+    }
+    // the matrix: `bound` holds the variables bound inside the epsilon term
+    // on the way down; a subterm free of them is a parameter
+    fn abs_t(t: &PTerm, bound: &mut Vec<String>, n: &mut usize) -> PTerm {
+        let mut fv = BTreeSet::new();
+        fv_t(t, &mut fv);
+        if !fv.iter().any(|v| bound.contains(v)) {
+            *n += 1;
+            return PTerm::Var(format!("EpsEq_A{}", n));
+        }
+        match t {
+            PTerm::Var(v) => PTerm::Var(v.clone()),
+            PTerm::App(f, args) => PTerm::App(f.clone(), args.iter().map(|a| abs_t(a, bound, n)).collect()),
+            PTerm::Eps(y, b) => {
+                bound.push(y.clone());
+                let b = abs_f(b, bound, n);
+                bound.pop();
+                PTerm::Eps(y.clone(), Box::new(b))
+            }
+        }
+    }
+    fn abs_f(f: &PForm, bound: &mut Vec<String>, n: &mut usize) -> PForm {
+        match f {
+            PForm::True => PForm::True,
+            PForm::False => PForm::False,
+            PForm::Eq(a, b) => PForm::Eq(abs_t(a, bound, n), abs_t(b, bound, n)),
+            PForm::Atom(p, args) => PForm::Atom(p.clone(), args.iter().map(|a| abs_t(a, bound, n)).collect()),
+            PForm::Not(a) => PForm::Not(Box::new(abs_f(a, bound, n))),
+            PForm::And(xs) => PForm::And(xs.iter().map(|x| abs_f(x, bound, n)).collect()),
+            PForm::Or(xs) => PForm::Or(xs.iter().map(|x| abs_f(x, bound, n)).collect()),
+            PForm::Imp(a, b) => PForm::Imp(Box::new(abs_f(a, bound, n)), Box::new(abs_f(b, bound, n))),
+            PForm::Iff(a, b) => PForm::Iff(Box::new(abs_f(a, bound, n)), Box::new(abs_f(b, bound, n))),
+            PForm::Forall(vs, b) | PForm::Exists(vs, b) => {
+                let k = bound.len();
+                bound.extend(vs.iter().cloned());
+                let b = Box::new(abs_f(b, bound, n));
+                bound.truncate(k);
+                if matches!(f, PForm::Forall(..)) {
+                    PForm::Forall(vs.clone(), b)
+                } else {
+                    PForm::Exists(vs.clone(), b)
+                }
+            }
+        }
+    }
+    // a parameter replaced by a term (the parameters are fresh names, which
+    // no binder of the matrix captures)
+    fn sub_t(t: &PTerm, x: &str, by: &PTerm) -> PTerm {
+        match t {
+            PTerm::Var(v) if v == x => by.clone(),
+            PTerm::Var(v) => PTerm::Var(v.clone()),
+            PTerm::App(f, args) => PTerm::App(f.clone(), args.iter().map(|a| sub_t(a, x, by)).collect()),
+            PTerm::Eps(y, b) => PTerm::Eps(y.clone(), Box::new(sub_f(b, x, by))),
+        }
+    }
+    fn sub_f(f: &PForm, x: &str, by: &PTerm) -> PForm {
+        let s = |g: &PForm| sub_f(g, x, by);
+        match f {
+            PForm::True => PForm::True,
+            PForm::False => PForm::False,
+            PForm::Eq(a, b) => PForm::Eq(sub_t(a, x, by), sub_t(b, x, by)),
+            PForm::Atom(p, args) => PForm::Atom(p.clone(), args.iter().map(|a| sub_t(a, x, by)).collect()),
+            PForm::Not(a) => PForm::Not(Box::new(s(a))),
+            PForm::And(xs) => PForm::And(xs.iter().map(s).collect()),
+            PForm::Or(xs) => PForm::Or(xs.iter().map(s).collect()),
+            PForm::Imp(a, b) => PForm::Imp(Box::new(s(a)), Box::new(s(b))),
+            PForm::Iff(a, b) => PForm::Iff(Box::new(s(a)), Box::new(s(b))),
+            PForm::Forall(vs, b) => PForm::Forall(vs.clone(), Box::new(s(b))),
+            PForm::Exists(vs, b) => PForm::Exists(vs.clone(), Box::new(s(b))),
+        }
+    }
+    // every epsilon term, nested ones included, with its number of parameters
+    fn walk_t(t: &PTerm, out: &mut Vec<(PTerm, usize)>) {
+        match t {
+            PTerm::Var(_) => {}
+            PTerm::App(_, args) => args.iter().for_each(|a| walk_t(a, out)),
+            PTerm::Eps(y, b) => {
+                let mut n = 0;
+                let m = abs_f(b, &mut vec![y.clone()], &mut n);
+                out.push((PTerm::Eps(y.clone(), Box::new(m)), n));
+                walk_f(b, out);
+            }
+        }
+    }
+    fn walk_f(f: &PForm, out: &mut Vec<(PTerm, usize)>) {
+        match f {
+            PForm::True | PForm::False => {}
+            PForm::Eq(a, b) => {
+                walk_t(a, out);
+                walk_t(b, out);
+            }
+            PForm::Atom(_, args) => args.iter().for_each(|a| walk_t(a, out)),
+            PForm::Not(a) => walk_f(a, out),
+            PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| walk_f(x, out)),
+            PForm::Imp(a, b) | PForm::Iff(a, b) => {
+                walk_f(a, out);
+                walk_f(b, out);
+            }
+            PForm::Forall(_, b) | PForm::Exists(_, b) => walk_f(b, out),
+        }
+    }
+    let mut terms = Vec::new();
+    for s in statements {
+        walk_f(&s.form, &mut terms);
+    }
+    let v = |x: &str| PTerm::Var(x.to_string());
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (m, n) in terms {
+        if n == 0 || !seen.insert(show_formula(&PForm::Eq(m.clone(), m.clone()))) {
+            continue;
+        }
+        let PTerm::Eps(y, body) = &m else { continue };
+        for i in 1..=n {
+            let a = format!("EpsEq_A{}", i);
+            let at = |by: &str| PTerm::Eps(y.clone(), Box::new(sub_f(body, &a, &v(by))));
+            let mut vs = vec!["EpsEq_X".to_string(), "EpsEq_Y".to_string()];
+            vs.extend((1..=n).filter(|&j| j != i).map(|j| format!("EpsEq_A{}", j)));
+            let body = PForm::Imp(
+                Box::new(PForm::Eq(v("EpsEq_X"), v("EpsEq_Y"))),
+                Box::new(PForm::Eq(at("EpsEq_X"), at("EpsEq_Y"))),
+            );
+            out.push(PForm::Forall(vs, Box::new(body)));
+        }
+    }
+    out
 }
