@@ -212,6 +212,12 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    // equality is an ordinary predicate with its axioms (not in --print-tptp,
+    // which prints the problem as given)
+    if tptp::uses_equality(&loader.statements) {
+        let ax = tptp::equality_axioms(&loader.statements);
+        loader.statements.extend(ax);
+    }
     let mut st = Store::new();
     let (inputs, has_conjecture) = match translate::translate(&mut st, &loader.statements) {
         Ok(x) => x,

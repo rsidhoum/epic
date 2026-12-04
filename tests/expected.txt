@@ -12,7 +12,8 @@ eps-nested.p                 Theorem
 eps-subst.p                  Theorem
 eps-subst-other.p            GaveUp
 eps-witness.p                Theorem
-equality.p                   Inappropriate
+equality.p                   Theorem
+equality-congruence.p        Theorem
 invalid-alternation.p        GaveUp
 nested.p                     Theorem
 new-atom.p                   Theorem

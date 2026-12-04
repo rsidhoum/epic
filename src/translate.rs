@@ -102,7 +102,14 @@ impl<'a> Translator<'a> {
                 let atom = self.st.atom(s, a);
                 self.st.f_atom(atom)
             }
-            PForm::Eq(..) => return Err("equality is not supported".into()),
+            // an ordinary predicate: `main` adds the equality axioms
+            PForm::Eq(a, b) => {
+                let x = self.term(a)?;
+                let y = self.term(b)?;
+                let s = self.st.sym("=", 2, true);
+                let atom = self.st.atom(s, vec![x, y]);
+                self.st.f_atom(atom)
+            }
             PForm::Not(a) => {
                 let x = self.form(a, -pol)?;
                 self.st.f_not(x)

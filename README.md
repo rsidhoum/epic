@@ -1,6 +1,7 @@
 # epic — a SAT-based prover for the epsilon calculus
 
-`epic` proves first-order problems (TPTP FOF and CNF, without equality) by
+`epic` proves first-order problems (TPTP FOF and CNF; equality through its
+axioms, see below) by
 translating them into **quantifier-free epsilon formulas** and searching for
 the **critical instances** that make them propositionally unsatisfiable. The
 input may also contain epsilon terms directly, written with the TPTP choice
@@ -161,7 +162,7 @@ epic [options] FILE
 ```
 
 Output follows the SZS conventions: `Theorem` / `Unsatisfiable` with a proof,
-`GaveUp`, `Timeout`, `Inappropriate` (equality, typed formulas) or
+`GaveUp`, `Timeout`, `Inappropriate` (typed formulas) or
 `SyntaxError`. A watchdog thread prints `Timeout` and exits at the time limit
 whatever the prover is doing.
 
@@ -454,10 +455,16 @@ as all the terms of a quantifier occurrence have the same type.
   instance of the clause that it yields, with the epsilon terms as fresh
   symbols: the proof of a CNF problem would then be a set of ground
   instances of its clauses, in CNF, without choice axioms.
-- No equality. Problems with `=` are answered `Inappropriate`; the
-  equality axioms could be added as an option. In EPR problems the
-  equality is often only between constants (`true != false`), where the
-  axioms would cost little.
+- Equality only through its axioms. When a problem has `=`, epic reads it
+  as an ordinary predicate and adds reflexivity, symmetry, transitivity and
+  congruence for every function and predicate symbol, one axiom per
+  argument position. A proof cites them as `introduced(theory(equality),[])`,
+  and `tools/check-proof.py` checks each one as valid in logic with
+  equality. There is no rewriting or paramodulation, so equational problems
+  are weak. On 200 random rating-0 FOF/CNF problems with equality (5 s,
+  one core): 56 of the 109 theorems and unsatisfiable ones solved, no
+  wrong answer; SWC 7/7, SWV 5/6, MGT 4/4, KRS 4/4, but COL 1/10, BOO 1/5,
+  REL 0/3, GRP 7/14. The benchmarks below are all equality-free.
 - Memory: the store keeps every term ever built, those of discarded
   clauses included. With four threads, NUN085+1 takes 4 GB in 30 s.
 - Wide clauses are expensive: an instance of a block of n universal

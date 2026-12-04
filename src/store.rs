@@ -681,7 +681,9 @@ impl Store {
     pub fn show_atom(&self, a: AtomId) -> String {
         let info = &self.atoms[a as usize];
         let name = &self.syms[info.pred as usize].name;
-        if info.args.is_empty() {
+        if name == "=" && info.args.len() == 2 {
+            format!("({} = {})", self.show_term(info.args[0]), self.show_term(info.args[1]))
+        } else if info.args.is_empty() {
             name.clone()
         } else {
             let a: Vec<String> = info.args.iter().map(|&x| self.show_term(x)).collect();

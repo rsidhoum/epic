@@ -637,6 +637,9 @@ pub fn leaf(s: &Statement) -> (&'static str, String, String) {
             show_literal(l, &mut clause)
         });
     let body = if is_clause { format!("({})", clause) } else { show_formula(&s.form) };
+    if &*s.file == EQUALITY_AXIOMS {
+        return ("fof", body, "introduced(theory(equality),[])".into());
+    }
     let file = s.file.replace('\\', "\\\\").replace('\'', "\\'");
     (if is_clause { "cnf" } else { "fof" }, body, format!("file('{}',{})", file, s.name))
 }
@@ -664,4 +667,141 @@ pub fn show_statement(s: &Statement) -> String {
         Role::NegatedConjecture => "negated_conjecture",
     };
     format!("fof({},{},{}).", s.name, role, body)
+}
+
+// ---- equality
+
+/// The `file` of the equality axioms that epic adds: a proof cites them as
+/// `introduced(theory(equality),[])`.
+pub const EQUALITY_AXIOMS: &str = "equality axioms";
+
+/// Does any statement use equality?
+pub fn uses_equality(statements: &[Statement]) -> bool {
+    fn term(t: &PTerm) -> bool {
+        match t {
+            PTerm::Var(_) => false,
+            PTerm::App(_, args) => args.iter().any(term),
+            PTerm::Eps(_, b) => form(b),
+        }
+    }
+    fn form(f: &PForm) -> bool {
+        match f {
+            PForm::True | PForm::False => false,
+            PForm::Eq(..) => true,
+            PForm::Atom(_, args) => args.iter().any(term),
+            PForm::Not(a) => form(a),
+            PForm::And(xs) | PForm::Or(xs) => xs.iter().any(form),
+            PForm::Imp(a, b) | PForm::Iff(a, b) => form(a) || form(b),
+            PForm::Forall(_, b) | PForm::Exists(_, b) => form(b),
+        }
+    }
+    statements.iter().any(|s| form(&s.form))
+}
+
+/// The equality axioms for the symbols of `statements`, which then read
+/// `=` as an ordinary predicate: reflexivity, symmetry, transitivity, and
+/// congruence for every function and predicate symbol, one axiom per
+/// argument position (narrow clauses are cheaper here than one wide one).
+pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
+    use std::collections::BTreeMap;
+    fn term(t: &PTerm, funs: &mut BTreeMap<String, usize>, preds: &mut BTreeMap<String, usize>) {
+        match t {
+            PTerm::Var(_) => {}
+            PTerm::App(f, args) => {
+                if !args.is_empty() {
+                    funs.insert(f.clone(), args.len());
+                }
+                args.iter().for_each(|a| term(a, funs, preds));
+            }
+            PTerm::Eps(_, b) => form(b, funs, preds),
+        }
+    }
+    fn form(f: &PForm, funs: &mut BTreeMap<String, usize>, preds: &mut BTreeMap<String, usize>) {
+        match f {
+            PForm::True | PForm::False => {}
+            PForm::Eq(a, b) => {
+                term(a, funs, preds);
+                term(b, funs, preds);
+            }
+            PForm::Atom(p, args) => {
+                if !args.is_empty() {
+                    preds.insert(p.clone(), args.len());
+                }
+                args.iter().for_each(|a| term(a, funs, preds));
+            }
+            PForm::Not(a) => form(a, funs, preds),
+            PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| form(x, funs, preds)),
+            PForm::Imp(a, b) | PForm::Iff(a, b) => {
+                form(a, funs, preds);
+                form(b, funs, preds);
+            }
+            PForm::Forall(_, b) | PForm::Exists(_, b) => form(b, funs, preds),
+        }
+    }
+    let (mut funs, mut preds) = (BTreeMap::new(), BTreeMap::new());
+    for s in statements {
+        form(&s.form, &mut funs, &mut preds);
+    }
+    let v = |x: &str| PTerm::Var(x.to_string());
+    let eq = |a: PTerm, b: PTerm| PForm::Eq(a, b);
+    let all = |vs: &[String], b: PForm| PForm::Forall(vs.to_vec(), Box::new(b));
+    let imp = |a: PForm, b: PForm| PForm::Imp(Box::new(a), Box::new(b));
+    let names = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut out = vec![
+        ("refl", all(&names(&["X"]), eq(v("X"), v("X")))),
+        ("sym", all(&names(&["X", "Y"]), imp(eq(v("X"), v("Y")), eq(v("Y"), v("X"))))),
+        (
+            "trans",
+            all(
+                &names(&["X", "Y", "Z"]),
+                imp(PForm::And(vec![eq(v("X"), v("Y")), eq(v("Y"), v("Z"))]), eq(v("X"), v("Z"))),
+            ),
+        ),
+    ];
+    // f(A1..X..An) = f(A1..Y..An), p(A1..X..An) => p(A1..Y..An)
+    let position = |n: usize, i: usize, x: &str| -> (Vec<String>, Vec<PTerm>) {
+        let mut vs = names(&["X", "Y"]);
+        let args = (0..n)
+            .map(|k| {
+                if k == i {
+                    v(x)
+                } else {
+                    vs.push(format!("A{}", k + 1));
+                    v(&format!("A{}", k + 1))
+                }
+            })
+            .collect();
+        (vs, args)
+    };
+    for (f, &n) in &funs {
+        for i in 0..n {
+            let (vs, a) = position(n, i, "X");
+            let (_, b) = position(n, i, "Y");
+            let body = imp(eq(v("X"), v("Y")), eq(PTerm::App(f.clone(), a), PTerm::App(f.clone(), b)));
+            out.push(("fun", all(&vs, body)));
+        }
+    }
+    for (p, &n) in &preds {
+        for i in 0..n {
+            let (vs, a) = position(n, i, "X");
+            let (_, b) = position(n, i, "Y");
+            let body = imp(
+                PForm::And(vec![eq(v("X"), v("Y")), PForm::Atom(p.clone(), a)]),
+                PForm::Atom(p.clone(), b),
+            );
+            out.push(("pred", all(&vs, body)));
+        }
+    }
+    let file: Arc<str> = Arc::from(EQUALITY_AXIOMS);
+    out.into_iter()
+        .enumerate()
+        .map(|(k, (kind, form))| Statement {
+            name: format!("epic_equality_{}_{}", kind, k),
+            role: Role::Axiom,
+            form,
+            role_name: "axiom".into(),
+            cnf: false,
+            file: file.clone(),
+        })
+        .collect()
 }

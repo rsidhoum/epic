@@ -263,6 +263,9 @@ impl<'a> Printer<'a> {
             FNode::Atom(a) => {
                 let info = &st.atoms[*a as usize];
                 let args: Vec<String> = info.args.iter().map(|&t| self.term(t, x0, u)).collect();
+                if st.syms[info.pred as usize].name == "=" && args.len() == 2 {
+                    return format!("({} = {})", args[0], args[1]);
+                }
                 self.app(info.pred, args)
             }
             FNode::Not(a) => format!("~ {}", self.form(*a, x0, u)),
