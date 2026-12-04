@@ -103,7 +103,13 @@ strategies work this way:
   264, against 264 for units alone. With work slices, N = 3 changes the
   search on about 100 of them and gains PLA031-1.004 and SYN457-1, both
   near the limit, with no loss. Too little to change the default, which is
-  1.
+  1. With `--mix-hints N`, the model also steers resolution: every round,
+  waiting derived clauses that the model makes false (found by the same
+  join, under its own budget) go to a queue of their own, lightest first,
+  and one given clause in N comes from it. On the same sample, hints fired
+  on 89 problems; there, against a control that scans but never uses the
+  hints, they solved the same 61, with a median time ratio of 0.99. The
+  scan itself cost 5 problems. Default 0 (off).
 
 Both keep Prover9's given-clause discipline: the input clauses first, then
 in every nine picks the oldest clause once, the lightest negative clause
@@ -152,6 +158,8 @@ epic [options] FILE
                         strategies of a thread share it (default 1)
   --res-max-weight N    heaviest clause kept by res and sos (default 100)
   --lemma-lits N        mix: longest derived clause used as a lemma (default 1)
+  --mix-hints N         mix: one given clause in N is one the SAT model
+                        makes false (default 0: none)
   --print-tptp          print the problem, includes expanded and fully
                         parenthesized, and stop
   --tptp-root DIR       where include() files are looked up (also $TPTP)
@@ -474,8 +482,8 @@ as all the terms of a quantifier occurrence have the same type.
   (162 critical instances) takes 11.5 MB, 8067 term definitions among them.
 - Only `mix` couples resolution and the SAT model, through lemmas. Non-unit
   lemmas showed no gain. `res` and `sos` hand the solver just their final
-  refutation. A model that chooses resolution's given clause (as iProver
-  does) is untried. The time limit is the one part of a `mix` run that
+  refutation. Letting the model choose resolution's given clause
+  (`--mix-hints`) made no difference. The time limit is the one part of a `mix` run that
   depends on the machine's load: on a loaded machine, a problem solved
   just inside the limit can time out.
 - Condensed detachment problems (`LCL`) are left to hyperresolution,

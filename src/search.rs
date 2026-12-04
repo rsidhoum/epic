@@ -69,6 +69,9 @@ pub struct Options {
     pub mix: bool,
     /// `mix`: the longest derived clause used as a lemma.
     pub lemma_lits: usize,
+    /// `mix`: one given clause in every `mix_hints` is one the SAT model
+    /// makes false (0: none).
+    pub mix_hints: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +125,8 @@ pub struct Stats {
     /// variables summed over the solver calls.
     pub visited: usize,
     pub sat_vars: usize,
+    /// `mix`: match attempts of the joins (lemmas and hints).
+    pub join_steps: usize,
 }
 
 pub struct Proof {
@@ -447,6 +452,8 @@ pub struct Search<'a> {
     lemma_done: FxHashSet<(u32, Vec<TermId>)>,
     /// The non-unit lemmas, scanned round-robin from `lemma_cursor`.
     long_lemmas: Vec<u32>,
+    /// `mix`: where the scan for hinted given clauses goes on.
+    hint_cursor: usize,
     lemma_cursor: usize,
     last_round_work: u64,
 }
@@ -514,6 +521,7 @@ impl<'a> Search<'a> {
             lemma_scan: 0,
             lemma_done: FxHashSet::default(),
             long_lemmas: Vec::new(),
+            hint_cursor: 0,
             lemma_cursor: 0,
             last_round_work: 0,
         }
@@ -1250,7 +1258,10 @@ impl<'a> Search<'a> {
         if self.opts.res_sos && !lifted.iter().any(|l| l.goal) {
             return false;
         }
-        let p = Prover::new(self.st, &lifted, self.opts.res_max_weight, 20000, self.opts.res_sos);
+        let mut p = Prover::new(self.st, &lifted, self.opts.res_max_weight, 20000, self.opts.res_sos);
+        if self.opts.mix {
+            p.set_hint_every(self.opts.mix_hints);
+        }
         self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
         self.res = Some(Box::new(p));
         true
@@ -1349,7 +1360,7 @@ impl<'a> Search<'a> {
     /// factor of 1.9 between quartiles, against 15 unweighted.)
     fn model_work(&self) -> u64 {
         let s = &self.stats;
-        (s.visited + s.sat_vars + (s.scanned + s.specialized + s.unifications + s.instances + s.insts) / 4) as u64
+        (s.visited + s.sat_vars + s.join_steps + (s.scanned + s.specialized + s.unifications + s.instances + s.insts) / 4) as u64
     }
 
     /// `mix`: resolution for about as long as the last model round took,
@@ -1402,7 +1413,8 @@ impl<'a> Search<'a> {
             }
         }
         const BUDGET: usize = 256;
-        let mut steps: usize = 100_000;
+        const STEPS: usize = 100_000;
+        let mut steps: usize = STEPS;
         let mut found: Vec<(u32, Vec<TermId>)> = Vec::new();
         let units = std::mem::take(&mut self.lemmas);
         self.scan_lemmas(&units, 0, &mut steps, &mut found, BUDGET);
@@ -1413,6 +1425,7 @@ impl<'a> Search<'a> {
             self.lemma_cursor = self.scan_lemmas(&long, self.lemma_cursor, &mut steps, &mut found, BUDGET);
             self.long_lemmas = long;
         }
+        self.stats.join_steps += STEPS - steps;
         for (c, sigma) in found {
             let bot = self.bot;
             let inst = self.res.as_ref().unwrap().instances_of(self.st, c, sigma, bot, 10_000);
@@ -1424,6 +1437,50 @@ impl<'a> Search<'a> {
             }
         }
         from_units
+    }
+
+    /// `mix`: the waiting derived clauses of resolution that the model
+    /// makes false (some ground instance over atoms of the SAT problem has
+    /// every literal false) become hints, which resolution gives sooner.
+    /// Scanned round-robin under a budget of match attempts per round.
+    fn hint_given(&mut self) {
+        let Some(p) = self.res.as_ref() else { return };
+        let n = p.nclauses();
+        if n == 0 {
+            return;
+        }
+        const STEPS: usize = 50_000;
+        let mut steps = STEPS;
+        let start = self.hint_cursor % n;
+        let mut found = Vec::new();
+        let mut bind: Vec<Option<TermId>> = Vec::new();
+        let mut trail: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < n && steps > 0 {
+            let c = ((start + i) % n) as u32;
+            i += 1;
+            let p = self.res.as_ref().unwrap();
+            if !p.hintable(c) {
+                continue;
+            }
+            let (lits, nvars) = p.lits(c);
+            let mut lits = lits.to_vec();
+            lits.sort_by_key(|&(a, _)| std::cmp::Reverse(self.atom_cost(a)));
+            bind.clear();
+            bind.resize(nvars as usize, None);
+            trail.clear();
+            let mut out = Vec::new();
+            self.lemma_join(c, &lits, 0, &mut bind, &mut trail, &mut steps, &mut out, 1);
+            if !out.is_empty() {
+                found.push(c);
+            }
+        }
+        self.hint_cursor = (start + i) % n;
+        self.stats.join_steps += STEPS - steps;
+        let p = self.res.as_mut().unwrap();
+        for c in found {
+            p.hint(c);
+        }
     }
 
     /// `mix`: scan `lemmas` from index `start` round-robin for new false
@@ -1544,6 +1601,9 @@ impl<'a> Search<'a> {
         self.model.push(false);
         for v in 1..=nv {
             self.model.push(self.sat.value(v as i32).unwrap_or(false));
+        }
+        if self.opts.mix && self.opts.mix_hints > 0 && !self.res_stopped {
+            self.hint_given();
         }
         let t0 = Instant::now();
         let (_, changed) = self.gather();

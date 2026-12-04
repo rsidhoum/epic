@@ -111,6 +111,9 @@ pub struct ResStats {
     pub us_subsume: u64,
     /// Time (µs) spent building hyperresolvents (with their keeping).
     pub us_emit: u64,
+    /// `mix`: clauses hinted by the SAT model, and hinted clauses given.
+    pub hints: usize,
+    pub hint_given: usize,
 }
 
 pub enum Status {
@@ -165,6 +168,12 @@ pub struct Prover {
     mbind: Vec<Option<TermId>>,
     mtrail: Vec<u32>,
     mused: Vec<bool>,
+    /// `mix`: waiting clauses the SAT model makes false, lightest first;
+    /// one pick in every `hint_every` takes from them (0: never).
+    hint: BinaryHeap<std::cmp::Reverse<(u32, u32)>>,
+    hinted: Vec<bool>,
+    hint_every: u64,
+    hint_picks: u64,
 }
 
 // ---- clausal normal form
@@ -491,6 +500,10 @@ impl Prover {
             mbind: Vec::new(),
             mtrail: Vec::new(),
             mused: Vec::new(),
+            hint: BinaryHeap::new(),
+            hinted: Vec::new(),
+            hint_every: 0,
+            hint_picks: 0,
         };
         let mut defs = 0;
         let mut all = Vec::new();
@@ -795,6 +808,16 @@ impl Prover {
         while let Some(c) = self.inputs.pop_front() {
             if !self.clauses[c as usize].active {
                 return Some(c);
+            }
+        }
+        if self.hint_every > 0 && !self.hint.is_empty() {
+            self.hint_picks += 1;
+            if self.hint_picks % self.hint_every == 0 {
+                if let Some(c) = pop_live(&self.clauses, |q| q.pop().map(|r| r.0 .1), &mut self.hint) {
+                    self.waiting -= 1;
+                    self.stats.hint_given += 1;
+                    return Some(c);
+                }
             }
         }
         for _ in 0..9 {
@@ -1157,6 +1180,27 @@ impl Prover {
 
     pub fn nclauses(&self) -> usize {
         self.clauses.len()
+    }
+
+    /// `mix`: take one given clause in every `n` from the hinted ones.
+    pub fn set_hint_every(&mut self, n: u64) {
+        self.hint_every = n;
+    }
+
+    /// May clause `c` be hinted: a waiting derived clause not hinted yet?
+    pub fn hintable(&self, c: u32) -> bool {
+        let cl = &self.clauses[c as usize];
+        !cl.active && matches!(cl.from, From::Infer { .. }) && !self.hinted.get(c as usize).copied().unwrap_or(false)
+    }
+
+    /// `mix`: the SAT model makes waiting clause `c` false; give it sooner.
+    pub fn hint(&mut self, c: u32) {
+        if self.hinted.len() <= c as usize {
+            self.hinted.resize(c as usize + 1, false);
+        }
+        self.hinted[c as usize] = true;
+        self.hint.push(std::cmp::Reverse((self.clauses[c as usize].weight, c)));
+        self.stats.hints += 1;
     }
 
     /// The literals of clause `c`, and its number of variables.
