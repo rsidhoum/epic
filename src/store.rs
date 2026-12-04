@@ -681,16 +681,6 @@ impl Store {
             FNode::Iff(a, b) => format!("({} <=> {})", self.show_form(*a), self.show_form(*b)),
         }
     }
-
-    pub fn show_type(&self, k: u32) -> String {
-        let ty = &self.types[k as usize];
-        let mut head = self.syms[ty.sym as usize].name.clone();
-        if ty.nparams > 0 {
-            let ps: Vec<String> = (1..=ty.nparams).map(|i| format!("X{}", i)).collect();
-            head = format!("{}({})", head, ps.join(","));
-        }
-        format!("{} := @+[X0] : {}", head, self.show_form(ty.body))
-    }
 }
 
 #[cfg(test)]

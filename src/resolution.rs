@@ -1,0 +1,1127 @@
+//! Resolution as a guide for critical instances.
+//!
+//! The refutation set is clausified with the variables of universal force
+//! left free (`translate::lift`): a clause variable stands for an epsilon
+//! term `eps x. ~A`, and the epsilon terms of existential force are the
+//! Skolem terms. A resolution refutation of these clauses fixes, for every
+//! input clause it uses, ground values of its variables. Each such value
+//! `t` of a variable standing for `e` is the witness of the critical formula
+//! `A(t) => A(e)`; outer variables first, the critical formulas instantiate
+//! the input formula just as the refutation instantiates its clauses.
+//! The proof is therefore still a set of critical formulas, checked by the
+//! SAT solver and certified like any other.
+//!
+//! Two calculi are available. *Positive resolution with selection*: a
+//! clause with a negative literal has one of them selected (the heaviest),
+//! and only resolves on it, with a clause without negative literals
+//! (decomposed hyperresolution); clauses without negative literals are
+//! factored. It works forward from the axioms. When every input clause is
+//! Horn, the steps are not decomposed: positive hyperresolution resolves
+//! all the negative literals of an input clause (the nucleus) at once, so
+//! every derived clause is positive. *Set of support*: binary
+//! resolution and factoring on any literal, where every inference has a
+//! parent that descends from the conjecture; the other clauses start out
+//! processed. It works backward from the goal, and is complete when the
+//! axioms are satisfiable.
+//!
+//! Given-clause loop as in Prover9: the input clauses first, then in every
+//! nine picks the oldest clause once, the lightest negative clause four
+//! times and the lightest other clause four times. Forward subsumption and
+//! unit deletion. Derived clauses heavier than the weight limit are
+//! dropped, and so are those that find the waiting set full, unless they
+//! are lighter than its heaviest clause, which they displace. Input
+//! clauses never are. So saturation does not mean satisfiability.
+
+use crate::dtree::DTree;
+use crate::index::{fingerprint, fingerprint_by, Index};
+use crate::store::{AtomId, FId, FNode, Store, SymId, TermId, TermNode};
+use crate::translate::Lifted;
+use crate::unify::Unifier;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{BinaryHeap, VecDeque};
+use std::time::Instant;
+
+/// A literal: an atom and its sign (`true` is positive).
+type Lit = (AtomId, bool);
+
+const NONE: u32 = u32::MAX;
+
+enum From {
+    /// A clause of input formula `input`; clause variable `i` is the
+    /// variable `vmap[i]` of the lifted formula.
+    Input { input: u32, vmap: Box<[u32]> },
+    /// Derived from parents; each parent comes with the images of its
+    /// variables, as terms over the variables of this clause.
+    Infer { parents: Vec<(u32, Img)>, subst: Option<Box<Subst>> },
+}
+
+/// The images of a parent's variables.
+enum Img {
+    Terms(Box<[TermId]>),
+    /// Built only for a proof, from bank `b` of the inference's `subst`:
+    /// most derived clauses are never part of one.
+    Bank(u8),
+}
+
+/// The substitution of an inference: the bindings of its banks, and the
+/// names given to the variables of the derived clause.
+struct Subst {
+    banks: Box<[Box<[Option<(TermId, u8)>]>]>,
+    names: Box<[((u32, u8), u32)]>,
+}
+
+struct Clause {
+    lits: Box<[Lit]>,
+    nvars: u32,
+    weight: u32,
+    /// Predicates with signs and function symbols present, hashed to bits:
+    /// a clause can only subsume clauses whose mask contains its own.
+    mask: u64,
+    /// The selected (negative) literal, or `NONE` for a clause without
+    /// negative literals.
+    sel: u32,
+    from: From,
+    active: bool,
+}
+
+#[derive(Default, Debug)]
+pub struct ResStats {
+    /// Hyperresolution (Horn input) rather than binary steps.
+    pub hyper: bool,
+    pub input: usize,
+    pub given: usize,
+    pub generated: usize,
+    pub kept: usize,
+    pub subsumed: usize,
+    pub deleted_lits: usize,
+    pub too_heavy: usize,
+    /// Dropped because the waiting set was full, and displaced from it.
+    pub limit_deleted: usize,
+    pub displaced: usize,
+    /// Subsumption and unit deletion candidates tested.
+    pub sub_tests: usize,
+    pub unit_tests: usize,
+    /// Resolution partners tried, and unified.
+    pub res_tries: usize,
+    pub res_unified: usize,
+    /// Time (µs) spent keeping clauses: all of it, unit deletion, forward
+    /// subsumption.
+    pub us_add: u64,
+    pub us_unit_del: u64,
+    pub us_subsume: u64,
+    /// Time (µs) spent building hyperresolvents (with their keeping).
+    pub us_emit: u64,
+}
+
+pub enum Status {
+    Running,
+    /// The empty clause was derived.
+    Refuted,
+    /// No clause left to process (incomplete: heavy clauses are dropped).
+    Saturated,
+}
+
+pub struct Prover {
+    clauses: Vec<Clause>,
+    /// Waiting (passive) clauses: the input ones, all by age, negative
+    /// ones by weight, the others by weight. Entries of clauses that are no
+    /// longer waiting are skipped.
+    inputs: VecDeque<u32>,
+    fifo: VecDeque<u32>,
+    neg: BinaryHeap<std::cmp::Reverse<(u32, u32)>>,
+    other: BinaryHeap<std::cmp::Reverse<(u32, u32)>>,
+    picks: u64,
+    /// Waiting derived clauses: how many, and by weight.
+    waiting: usize,
+    buckets: Vec<Vec<u32>>,
+    heaviest: usize,
+    limit: usize,
+    max_weight: u32,
+    /// Literals that inferences use: the literals of active clauses without
+    /// negative literals, and the selected literals of active clauses.
+    act: FxHashMap<(SymId, bool), Index>,
+    slots: Vec<(u32, u32)>,
+    /// Unit clauses, for unit deletion (instances), and for unit conflicts
+    /// (unifiable).
+    units: FxHashMap<(SymId, bool), DTree>,
+    unit_fp: FxHashMap<(SymId, bool), Index>,
+    /// All kept clauses, by their heaviest literal, for subsumption.
+    subs: FxHashMap<(SymId, bool), DTree>,
+    /// Set of support instead of positive resolution with selection.
+    sos: bool,
+    /// Positive hyperresolution (Horn problems, not `sos`): the negative
+    /// literals of the nuclei, indexed (slots into `nslots`).
+    hyper: bool,
+    nuc: FxHashMap<SymId, Index>,
+    nslots: Vec<(u32, u32)>,
+    u: Unifier,
+    /// For unit conflicts, which `add` checks in the middle of inferences
+    /// that use `u`.
+    uc: Unifier,
+    empty: Option<u32>,
+    pub stats: ResStats,
+    cand: Vec<u32>,
+    // buffers for matching
+    mbind: Vec<Option<TermId>>,
+    mtrail: Vec<u32>,
+    mused: Vec<bool>,
+}
+
+// ---- clausal normal form
+
+/// Clause sets above this size are named by a definition when they would be
+/// multiplied out.
+const NAME_ABOVE: usize = 16;
+
+struct Cnf<'a> {
+    st: &'a mut Store,
+    defs: usize,
+    /// Definition clauses produced on the way.
+    extra: Vec<Vec<Lit>>,
+}
+
+impl<'a> Cnf<'a> {
+    fn clauses(&mut self, f: FId, pos: bool) -> Vec<Vec<Lit>> {
+        match self.st.forms[f as usize].clone() {
+            FNode::True => {
+                if pos {
+                    vec![]
+                } else {
+                    vec![vec![]]
+                }
+            }
+            FNode::False => {
+                if pos {
+                    vec![vec![]]
+                } else {
+                    vec![]
+                }
+            }
+            FNode::Atom(a) => vec![vec![(a, pos)]],
+            FNode::Not(a) => self.clauses(a, !pos),
+            FNode::And(xs) => {
+                if pos {
+                    xs.iter().flat_map(|&x| self.clauses(x, true)).collect()
+                } else {
+                    self.product(xs.iter().map(|&x| (x, false)).collect())
+                }
+            }
+            FNode::Or(xs) => {
+                if pos {
+                    self.product(xs.iter().map(|&x| (x, true)).collect())
+                } else {
+                    xs.iter().flat_map(|&x| self.clauses(x, false)).collect()
+                }
+            }
+            FNode::Imp(a, b) => {
+                if pos {
+                    self.product(vec![(a, false), (b, true)])
+                } else {
+                    let mut v = self.clauses(a, true);
+                    v.extend(self.clauses(b, false));
+                    v
+                }
+            }
+            FNode::Iff(a, b) => {
+                // not produced by `lift`, but harmless
+                let (na, nb) = (self.st.f_not(a), self.st.f_not(b));
+                let x = self.st.f_or(vec![na, b]);
+                let y = self.st.f_or(vec![a, nb]);
+                let g = self.st.f_and(vec![x, y]);
+                self.clauses(g, pos)
+            }
+        }
+    }
+
+    /// The clauses of a disjunction of the parts (formula, polarity).
+    fn product(&mut self, parts: Vec<(FId, bool)>) -> Vec<Vec<Lit>> {
+        let mut acc: Vec<Vec<Lit>> = vec![vec![]];
+        for (f, pos) in parts {
+            let mut cs = self.clauses(f, pos);
+            if cs.is_empty() {
+                return vec![]; // a true disjunct
+            }
+            if acc.len() * cs.len() > NAME_ABOVE && cs.len() > 1 {
+                cs = vec![vec![self.name(cs)]];
+            }
+            if acc.len() * cs.len() > NAME_ABOVE && acc.len() > 1 {
+                acc = vec![vec![self.name(acc)]];
+            }
+            let mut next = Vec::with_capacity(acc.len() * cs.len());
+            for a in &acc {
+                for c in &cs {
+                    let mut x = a.clone();
+                    x.extend_from_slice(c);
+                    next.push(x);
+                }
+            }
+            acc = next;
+        }
+        acc
+    }
+
+    /// A new atom `d(vars)` that implies the conjunction of `cs`.
+    fn name(&mut self, cs: Vec<Vec<Lit>>) -> Lit {
+        let mut vars = Vec::new();
+        let mut seen = FxHashSet::default();
+        for c in &cs {
+            for &(a, _) in c {
+                for &t in self.st.atoms[a as usize].args.clone().iter() {
+                    collect_vars(self.st, t, &mut vars, &mut seen);
+                }
+            }
+        }
+        let p = self.st.sym(&format!("$def{}", self.defs), vars.len() as u32, true);
+        self.defs += 1;
+        let args: Vec<TermId> = vars.iter().map(|&v| self.st.var(v)).collect();
+        let d = self.st.atom(p, args);
+        for mut c in cs {
+            c.push((d, false));
+            self.extra.push(c);
+        }
+        (d, true)
+    }
+}
+
+fn collect_vars(st: &Store, t: TermId, out: &mut Vec<u32>, seen: &mut FxHashSet<TermId>) {
+    if st.is_ground(t) || !seen.insert(t) {
+        return;
+    }
+    match &st.terms[t as usize].node {
+        TermNode::Var(v) => {
+            if !out.contains(v) {
+                out.push(*v)
+            }
+        }
+        TermNode::App(_, args) => {
+            for &a in args.iter() {
+                collect_vars(st, a, out, seen);
+            }
+        }
+    }
+}
+
+// ---- matching
+
+fn match_term(st: &Store, p: TermId, t: TermId, bind: &mut [Option<TermId>], trail: &mut Vec<u32>) -> bool {
+    if st.is_ground(p) {
+        return p == t;
+    }
+    match &st.terms[p as usize].node {
+        TermNode::Var(v) => match bind[*v as usize] {
+            Some(x) => x == t,
+            None => {
+                bind[*v as usize] = Some(t);
+                trail.push(*v);
+                true
+            }
+        },
+        TermNode::App(f, args) => match &st.terms[t as usize].node {
+            TermNode::App(g, targs) if f == g => {
+                args.iter().zip(targs.iter()).all(|(&a, &b)| match_term(st, a, b, bind, trail))
+            }
+            _ => false,
+        },
+    }
+}
+
+fn match_atom(st: &Store, p: AtomId, t: AtomId, bind: &mut [Option<TermId>], trail: &mut Vec<u32>) -> bool {
+    let (pa, ta) = (&st.atoms[p as usize], &st.atoms[t as usize]);
+    pa.pred == ta.pred && pa.args.iter().zip(ta.args.iter()).all(|(&a, &b)| match_term(st, a, b, bind, trail))
+}
+
+fn undo(bind: &mut [Option<TermId>], trail: &mut Vec<u32>, to: usize) {
+    while trail.len() > to {
+        let v = trail.pop().unwrap();
+        bind[v as usize] = None;
+    }
+}
+
+/// Does `d` (with `dn` variables) subsume `c`? Each literal of `d` must
+/// match a different literal of `c` (multiset subsumption): matching two of
+/// them to one literal would merge literals, which this calculus only does
+/// for clauses without negative literals, and loses completeness.
+fn subsumes(
+    st: &Store,
+    d: &[Lit],
+    dn: u32,
+    c: &[Lit],
+    bind: &mut Vec<Option<TermId>>,
+    trail: &mut Vec<u32>,
+    used: &mut Vec<bool>,
+) -> bool {
+    if d.len() > c.len() {
+        return false;
+    }
+    fn go(
+        st: &Store,
+        d: &[Lit],
+        c: &[Lit],
+        k: usize,
+        used: &mut [bool],
+        bind: &mut [Option<TermId>],
+        trail: &mut Vec<u32>,
+    ) -> bool {
+        if k == d.len() {
+            return true;
+        }
+        let (da, ds) = d[k];
+        for (i, &(ca, cs)) in c.iter().enumerate() {
+            if cs != ds || used[i] {
+                continue;
+            }
+            let mark = trail.len();
+            if match_atom(st, da, ca, bind, trail) {
+                used[i] = true;
+                if go(st, d, c, k + 1, used, bind, trail) {
+                    return true;
+                }
+                used[i] = false;
+            }
+            undo(bind, trail, mark);
+        }
+        false
+    }
+    bind.clear();
+    bind.resize(dn as usize, None);
+    trail.clear();
+    used.clear();
+    used.resize(c.len(), false);
+    go(st, d, c, 0, used, bind, trail)
+}
+
+fn term_mask(st: &Store, t: TermId, m: &mut u64) {
+    if let TermNode::App(f, args) = &st.terms[t as usize].node {
+        *m |= 1u64 << (32 + f % 32);
+        for &a in args.iter() {
+            term_mask(st, a, m);
+        }
+    }
+}
+
+fn clause_mask(st: &Store, lits: &[Lit]) -> u64 {
+    let mut m = 0u64;
+    for &(a, s) in lits {
+        let info = &st.atoms[a as usize];
+        m |= 1u64 << ((info.pred * 2 + s as u32) % 32);
+        for &t in info.args.iter() {
+            term_mask(st, t, &mut m);
+        }
+    }
+    m
+}
+
+/// The first entry of a queue whose clause is still waiting.
+fn pop_live<Q>(clauses: &[Clause], mut pop: impl FnMut(&mut Q) -> Option<u32>, q: &mut Q) -> Option<u32> {
+    while let Some(c) = pop(q) {
+        if !clauses[c as usize].active {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn lit_weight(st: &Store, a: AtomId) -> u32 {
+    st.atoms[a as usize].args.iter().fold(1u32, |w, &t| w.saturating_add(st.terms[t as usize].weight))
+}
+
+impl Prover {
+    /// Clausify the lifted input formulas.
+    pub fn new(st: &mut Store, inputs: &[Lifted], max_weight: u32, limit: usize, sos: bool) -> Self {
+        let mut p = Prover {
+            clauses: Vec::new(),
+            inputs: VecDeque::new(),
+            fifo: VecDeque::new(),
+            neg: BinaryHeap::new(),
+            other: BinaryHeap::new(),
+            picks: 0,
+            waiting: 0,
+            buckets: vec![Vec::new(); max_weight as usize + 1],
+            heaviest: 0,
+            limit,
+            max_weight,
+            act: FxHashMap::default(),
+            slots: Vec::new(),
+            units: FxHashMap::default(),
+            unit_fp: FxHashMap::default(),
+            subs: FxHashMap::default(),
+            sos,
+            hyper: false,
+            nuc: FxHashMap::default(),
+            nslots: Vec::new(),
+            u: Unifier::default(),
+            uc: Unifier::default(),
+            empty: None,
+            stats: ResStats::default(),
+            cand: Vec::new(),
+            mbind: Vec::new(),
+            mtrail: Vec::new(),
+            mused: Vec::new(),
+        };
+        let mut defs = 0;
+        let mut all = Vec::new();
+        for (i, l) in inputs.iter().enumerate() {
+            let mut cnf = Cnf { st, defs, extra: Vec::new() };
+            let mut cs = cnf.clauses(l.lifted, true);
+            cs.extend(std::mem::take(&mut cnf.extra));
+            defs = cnf.defs;
+            for c in cs {
+                // number the variables in order of occurrence
+                let mut vars = Vec::new();
+                let mut seen = FxHashSet::default();
+                for &(a, _) in &c {
+                    for &t in st.atoms[a as usize].args.clone().iter() {
+                        collect_vars(st, t, &mut vars, &mut seen);
+                    }
+                }
+                // (substitution is simultaneous: no capture)
+                let targets: Vec<TermId> = (0..vars.len() as u32).map(|k| st.var(k)).collect();
+                let map: FxHashMap<u32, TermId> = vars.iter().zip(targets.iter()).map(|(&v, &t)| (v, t)).collect();
+                let env = |v: u32| map.get(&v).copied();
+                let mut memo = FxHashMap::default();
+                let lits: Vec<Lit> = c.into_iter().map(|(a, s)| (st.subst_atom(a, &env, &mut memo), s)).collect();
+                p.stats.input += 1;
+                if std::env::var_os("EPIC_RES_DEBUG").is_some() {
+                    let txt: Vec<String> = lits.iter().map(|&(a, s)| format!("{}{}", if s { "" } else { "~" }, st.show_atom(a))).collect();
+                    eprintln!("% input clause from {}: {}", i, txt.join(" | "));
+                }
+                all.push((lits, vars.len() as u32, From::Input { input: i as u32, vmap: vars.into_boxed_slice() }, l.goal));
+            }
+        }
+        let horn = all.iter().all(|(lits, ..)| {
+            let tautology = lits.iter().any(|&(a, s)| s && lits.contains(&(a, false)));
+            tautology || lits.iter().filter(|l| l.1).count() <= 1
+        });
+        p.hyper = !sos && horn;
+        p.stats.hyper = p.hyper;
+        for (lits, nvars, from, goal) in all {
+            let kept = p.add(st, lits, nvars, from);
+            if p.empty.is_some() {
+                return p;
+            }
+            let Some(id) = kept else { continue };
+            if sos && !goal {
+                p.activate(st, id);
+            }
+            if p.hyper && p.clauses[id as usize].lits.iter().any(|l| !l.1) {
+                // a nucleus: processed from the start, never given
+                p.clauses[id as usize].active = true;
+                let lits = p.clauses[id as usize].lits.clone();
+                for (k, &(a, s)) in lits.iter().enumerate() {
+                    if !s {
+                        let slot = p.nslots.len() as u32;
+                        p.nslots.push((id, k as u32));
+                        let pred = st.atoms[a as usize].pred;
+                        let fp = fingerprint(st, &st.atoms[a as usize].args);
+                        p.nuc.entry(pred).or_insert_with(Index::new).insert(&fp, slot);
+                    }
+                }
+            }
+        }
+        p
+    }
+
+
+    /// Simplify and keep a new clause; its number if it is kept.
+    fn add(&mut self, st: &mut Store, lits: Vec<Lit>, nvars: u32, from: From) -> Option<u32> {
+        let t0 = Instant::now();
+        let r = self.add_timed(st, lits, nvars, from);
+        self.stats.us_add += t0.elapsed().as_micros() as u64;
+        r
+    }
+
+    fn add_timed(&mut self, st: &mut Store, mut lits: Vec<Lit>, nvars: u32, from: From) -> Option<u32> {
+        self.stats.generated += 1;
+        // duplicates and tautologies
+        let mut i = 0;
+        while i < lits.len() {
+            if lits[..i].contains(&lits[i]) {
+                lits.remove(i);
+                continue;
+            }
+            if lits[..i].contains(&(lits[i].0, !lits[i].1)) {
+                return None;
+            }
+            i += 1;
+        }
+        let weight = lits.iter().fold(0u32, |w, &(a, _)| w.saturating_add(lit_weight(st, a)));
+        if weight > self.max_weight && !matches!(from, From::Input { .. }) {
+            self.stats.too_heavy += 1;
+            return None;
+        }
+        // unit deletion: a literal whose complement is an instance of a unit
+        let t1 = Instant::now();
+        let mut from = from;
+        let mut k = 0;
+        while k < lits.len() {
+            let (a, s) = lits[k];
+            let pred = st.atoms[a as usize].pred;
+            let mut hit = None;
+            if let Some(idx) = self.units.get_mut(&(pred, !s)) {
+                self.cand.clear();
+                idx.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
+                for &uc in &self.cand {
+                    self.stats.unit_tests += 1;
+                    let unit = &self.clauses[uc as usize];
+                    self.mbind.clear();
+                    self.mbind.resize(unit.nvars as usize, None);
+                    self.mtrail.clear();
+                    if match_atom(st, unit.lits[0].0, a, &mut self.mbind, &mut self.mtrail) {
+                        let img: Box<[TermId]> = self.mbind.iter().map(|b| b.unwrap_or(TermId::MAX)).collect();
+                        hit = Some((uc, img));
+                        break;
+                    }
+                }
+            }
+            match hit {
+                Some((uc, img)) => {
+                    lits.remove(k);
+                    self.stats.deleted_lits += 1;
+                    // unbound unit variables (none in practice) are grounded later
+                    let img = img.iter().map(|&t| if t == TermId::MAX { st.var(nvars) } else { t }).collect();
+                    from = match from {
+                        From::Infer { mut parents, subst } => {
+                            parents.push((uc, Img::Terms(img)));
+                            From::Infer { parents, subst }
+                        }
+                        f @ From::Input { .. } => {
+                            // an input clause simplified: keep it as an inference
+                            let id = self.push_raw(st, lits.clone(), nvars, f, true);
+                            let ident: Box<[TermId]> = (0..nvars).map(|v| st.var(v)).collect();
+                            From::Infer { parents: vec![(id, Img::Terms(ident)), (uc, Img::Terms(img))], subst: None }
+                        }
+                    };
+                }
+                None => k += 1,
+            }
+        }
+        self.stats.us_unit_del += t1.elapsed().as_micros() as u64;
+        if lits.is_empty() {
+            let id = self.push_raw(st, lits, nvars, from, true);
+            self.empty = Some(id);
+            return None;
+        }
+        let weight = lits.iter().fold(0u32, |w, &(a, _)| w.saturating_add(lit_weight(st, a)));
+        // a full waiting set only takes clauses lighter than its heaviest
+        let input = matches!(from, From::Input { .. });
+        let full = !input && self.limit > 0 && self.waiting >= self.limit;
+        if full && weight as usize >= self.heaviest_waiting() {
+            self.stats.limit_deleted += 1;
+            return None;
+        }
+        // forward subsumption
+        let t2 = Instant::now();
+        let mask = clause_mask(st, &lits);
+        for &(a, s) in &lits {
+            let pred = st.atoms[a as usize].pred;
+            if let Some(idx) = self.subs.get_mut(&(pred, s)) {
+                self.cand.clear();
+                idx.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
+                for &d in &self.cand {
+                    let dc = &self.clauses[d as usize];
+                    if dc.weight > weight || dc.lits.len() > lits.len() || dc.mask & !mask != 0 {
+                        continue;
+                    }
+                    self.stats.sub_tests += 1;
+                    if subsumes(st, &dc.lits, dc.nvars, &lits, &mut self.mbind, &mut self.mtrail, &mut self.mused) {
+                        self.stats.subsumed += 1;
+                        return None;
+                    }
+                }
+            }
+        }
+        self.stats.us_subsume += t2.elapsed().as_micros() as u64;
+        let id = self.push_raw(st, lits, nvars, from, false);
+        self.stats.kept += 1;
+        if std::env::var_os("EPIC_RES_DEBUG").is_some() {
+            eprintln!("%   kept {}", self.show(st, id));
+        }
+        if full {
+            self.displace();
+        }
+        let c = &self.clauses[id as usize];
+        if input {
+            self.inputs.push_back(id);
+        } else {
+            self.fifo.push_back(id);
+            if c.lits.iter().all(|l| !l.1) {
+                self.neg.push(std::cmp::Reverse((c.weight, id)));
+            } else {
+                self.other.push(std::cmp::Reverse((c.weight, id)));
+            }
+            self.waiting += 1;
+            let w = (c.weight as usize).min(self.buckets.len() - 1);
+            self.buckets[w].push(id);
+            self.heaviest = self.heaviest.max(w);
+        }
+        // index by the heaviest literal
+        let key = c.lits.iter().copied().max_by_key(|&(a, _)| lit_weight(st, a)).unwrap();
+        let pred = st.atoms[key.0 as usize].pred;
+        let args = &st.atoms[key.0 as usize].args;
+        self.subs.entry((pred, key.1)).or_insert_with(DTree::new).insert(st, args, id);
+        if c.lits.len() == 1 {
+            self.units.entry((pred, key.1)).or_insert_with(DTree::new).insert(st, args, id);
+            let fp = fingerprint(st, args);
+            self.unit_conflict(st, id, &fp);
+            self.unit_fp.entry((pred, key.1)).or_insert_with(Index::new).insert(&fp, id);
+        }
+        Some(id)
+    }
+
+    /// A new unit clause against the complementary units it unifies with:
+    /// the empty clause at once, without waiting for either to be given.
+    fn unit_conflict(&mut self, st: &mut Store, id: u32, fp: &crate::index::Fingerprint) {
+        let (a, s) = self.clauses[id as usize].lits[0];
+        let pred = st.atoms[a as usize].pred;
+        let Some(idx) = self.unit_fp.get(&(pred, !s)) else { return };
+        self.cand.clear();
+        idx.unifiable(fp, &mut self.cand);
+        let cands = std::mem::take(&mut self.cand);
+        for &u in &cands {
+            let (na, nb) = (self.clauses[id as usize].nvars as usize, self.clauses[u as usize].nvars as usize);
+            self.uc.reset(na, nb);
+            let b = self.clauses[u as usize].lits[0].0;
+            let (x, y) = (st.atoms[a as usize].args.clone(), st.atoms[b as usize].args.clone());
+            if !x.iter().zip(y.iter()).all(|(&x, &y)| self.uc.unify(st, x, 0, y, 1)) {
+                continue;
+            }
+            let mut names = FxHashMap::default();
+            let mut image = |c: u32, bank: u8, n: usize, st: &mut Store| -> (u32, Img) {
+                let img = (0..n as u32)
+                    .map(|v| {
+                        let t = st.var(v);
+                        self.uc.resolve(st, t, bank, &mut names)
+                    })
+                    .collect();
+                (c, Img::Terms(img))
+            };
+            let parents = vec![image(id, 0, na, st), image(u, 1, nb, st)];
+            let nvars = names.len() as u32;
+            let e = self.push_raw(st, Vec::new(), nvars, From::Infer { parents, subst: None }, true);
+            self.empty = Some(e);
+            break;
+        }
+        self.cand = cands;
+    }
+
+    /// Make a clause processed without inferences (set of support: the
+    /// clauses that do not descend from the goal).
+    fn activate(&mut self, st: &Store, c: u32) {
+        self.clauses[c as usize].active = true;
+        let lits = self.clauses[c as usize].lits.clone();
+        for (i, &(a, s)) in lits.iter().enumerate() {
+            self.index_lit(st, c, i as u32, a, s);
+        }
+    }
+
+    /// Store a clause (dead clauses are only kept for proofs).
+    fn push_raw(&mut self, st: &Store, lits: Vec<Lit>, nvars: u32, from: From, dead: bool) -> u32 {
+        let weight = lits.iter().fold(0u32, |w, &(a, _)| w.saturating_add(lit_weight(st, a)));
+        let sel = lits
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.1)
+            .max_by_key(|(_, l)| lit_weight(st, l.0))
+            .map_or(NONE, |(i, _)| i as u32);
+        let id = self.clauses.len() as u32;
+        let mask = clause_mask(st, &lits);
+        self.clauses.push(Clause { lits: lits.into_boxed_slice(), nvars, weight, mask, sel, from, active: dead });
+        id
+    }
+
+    /// The weight of the heaviest waiting derived clause.
+    fn heaviest_waiting(&mut self) -> usize {
+        loop {
+            let b = &mut self.buckets[self.heaviest];
+            while let Some(&c) = b.last() {
+                if self.clauses[c as usize].active {
+                    b.pop();
+                } else {
+                    return self.heaviest;
+                }
+            }
+            if self.heaviest == 0 {
+                return 0;
+            }
+            self.heaviest -= 1;
+        }
+    }
+
+    /// Drop a heaviest waiting derived clause.
+    fn displace(&mut self) {
+        let w = self.heaviest_waiting();
+        if let Some(c) = self.buckets[w].pop() {
+            self.clauses[c as usize].active = true; // never given
+            self.waiting -= 1;
+            self.stats.displaced += 1;
+        }
+    }
+
+    fn pick(&mut self) -> Option<u32> {
+        while let Some(c) = self.inputs.pop_front() {
+            if !self.clauses[c as usize].active {
+                return Some(c);
+            }
+        }
+        for _ in 0..9 {
+            let part = self.picks % 9;
+            self.picks += 1;
+            let c = if part == 0 {
+                pop_live(&self.clauses, |q| q.pop_front(), &mut self.fifo)
+            } else if part <= 4 {
+                pop_live(&self.clauses, |q| q.pop().map(|r| r.0 .1), &mut self.neg)
+            } else {
+                pop_live(&self.clauses, |q| q.pop().map(|r| r.0 .1), &mut self.other)
+            };
+            if let Some(c) = c {
+                self.waiting -= 1;
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// Process given clauses until `until`, a refutation, or saturation.
+    pub fn run(&mut self, st: &mut Store, until: Instant) -> Status {
+        if self.empty.is_some() {
+            return Status::Refuted;
+        }
+        loop {
+            if Instant::now() >= until {
+                return Status::Running;
+            }
+            let Some(g) = self.pick() else { return Status::Saturated };
+            self.given(st, g);
+            if self.empty.is_some() {
+                return Status::Refuted;
+            }
+        }
+    }
+
+    fn show(&self, st: &Store, c: u32) -> String {
+        let cl = &self.clauses[c as usize];
+        let txt: Vec<String> = cl
+            .lits
+            .iter()
+            .enumerate()
+            .map(|(k, &(a, s))| format!("{}{}{}", if k as u32 == cl.sel { "*" } else { "" }, if s { "" } else { "~" }, st.show_atom(a)))
+            .collect();
+        format!("[{}] {}", c, txt.join(" | "))
+    }
+
+    fn given(&mut self, st: &mut Store, g: u32) {
+        if std::env::var_os("EPIC_RES_DEBUG").is_some() {
+            eprintln!("% given {}", self.show(st, g));
+        }
+        self.stats.given += 1;
+        self.clauses[g as usize].active = true;
+        let sel = self.clauses[g as usize].sel;
+        let lits = self.clauses[g as usize].lits.clone();
+        if self.hyper {
+            self.given_hyper(st, g, &lits);
+        } else if self.sos {
+            // any literal, the clause itself included
+            for (i, &(a, s)) in lits.iter().enumerate() {
+                self.index_lit(st, g, i as u32, a, s);
+            }
+            for i in 0..lits.len() {
+                for j in i + 1..lits.len() {
+                    if lits[i].1 == lits[j].1 && st.atoms[lits[i].0 as usize].pred == st.atoms[lits[j].0 as usize].pred {
+                        self.factor(st, g, i, j);
+                        if self.empty.is_some() {
+                            return;
+                        }
+                    }
+                }
+            }
+            for (i, &(a, s)) in lits.iter().enumerate() {
+                for (c, j) in self.partners(st, a, !s) {
+                    self.resolve(st, g, i, c, j as usize);
+                    if self.empty.is_some() {
+                        return;
+                    }
+                }
+            }
+        } else if sel == NONE {
+            // factors
+            for i in 0..lits.len() {
+                for j in i + 1..lits.len() {
+                    if st.atoms[lits[i].0 as usize].pred == st.atoms[lits[j].0 as usize].pred {
+                        self.factor(st, g, i, j);
+                        if self.empty.is_some() {
+                            return;
+                        }
+                    }
+                }
+            }
+            // against the selected literals of active clauses
+            for (i, &(a, _)) in lits.iter().enumerate() {
+                for (c, j) in self.partners(st, a, false) {
+                    self.resolve(st, g, i, c, j as usize);
+                    if self.empty.is_some() {
+                        return;
+                    }
+                }
+            }
+            for (i, &(a, _)) in lits.iter().enumerate() {
+                self.index_lit(st, g, i as u32, a, true);
+            }
+        } else {
+            let (a, _) = lits[sel as usize];
+            for (c, j) in self.partners(st, a, true) {
+                self.resolve(st, g, sel as usize, c, j as usize);
+                if self.empty.is_some() {
+                    return;
+                }
+            }
+            self.index_lit(st, g, sel, a, false);
+        }
+    }
+
+    /// A given positive clause: as a satellite of every nucleus literal it
+    /// unifies with, the other negative literals of the nucleus resolved
+    /// with processed positive clauses, the given one included.
+    fn given_hyper(&mut self, st: &mut Store, g: u32, lits: &[Lit]) {
+        for (i, &(a, _)) in lits.iter().enumerate() {
+            self.index_lit(st, g, i as u32, a, true);
+        }
+        for i in 0..lits.len() {
+            for j in i + 1..lits.len() {
+                if st.atoms[lits[i].0 as usize].pred == st.atoms[lits[j].0 as usize].pred {
+                    self.factor(st, g, i, j);
+                    if self.empty.is_some() {
+                        return;
+                    }
+                }
+            }
+        }
+        for (i, &(a, _)) in lits.iter().enumerate() {
+            let pred = st.atoms[a as usize].pred;
+            let Some(idx) = self.nuc.get(&pred) else { continue };
+            self.cand.clear();
+            idx.unifiable(&fingerprint(st, &st.atoms[a as usize].args), &mut self.cand);
+            let nucs: Vec<(u32, u32)> = self.cand.iter().map(|&s| self.nslots[s as usize]).collect();
+            for (n, k) in nucs {
+                let nl = self.clauses[n as usize].lits.clone();
+                let (nn, gn) = (self.clauses[n as usize].nvars as usize, self.clauses[g as usize].nvars as usize);
+                self.u.reset_banks(&[nn, gn]);
+                self.stats.res_tries += 1;
+                let (x, y) = (st.atoms[nl[k as usize].0 as usize].args.clone(), st.atoms[a as usize].args.clone());
+                if !x.iter().zip(y.iter()).all(|(&x, &y)| self.u.unify(st, x, 0, y, 1)) {
+                    continue;
+                }
+                let todo: Vec<usize> = (0..nl.len()).filter(|&j| j != k as usize && !nl[j].1).collect();
+                let mut sats = vec![(g, i as u32, 1u8)];
+                self.hyper_rec(st, n, &nl, &todo, 0, &mut sats);
+                if self.empty.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Resolve negative literals `todo[d..]` of nucleus `n` (bank 0) with
+    /// processed positive clauses, each in its own bank.
+    fn hyper_rec(&mut self, st: &mut Store, n: u32, nl: &[Lit], todo: &[usize], d: usize, sats: &mut Vec<(u32, u32, u8)>) {
+        if d == todo.len() {
+            self.stats.res_unified += 1;
+            self.emit_hyper(st, n, nl, sats);
+            return;
+        }
+        let a = nl[todo[d]].0;
+        let pred = st.atoms[a as usize].pred;
+        let Some(idx) = self.act.get(&(pred, true)) else { return };
+        let args = st.atoms[a as usize].args.clone();
+        let u = &self.u;
+        let fp = fingerprint_by(st, &args, 0, &|t, b| u.deref(st, t, b));
+        self.cand.clear();
+        idx.unifiable(&fp, &mut self.cand);
+        let sat: Vec<(u32, u32)> = self.cand.iter().map(|&s| self.slots[s as usize]).collect();
+        let bank = (d + 2) as u8;
+        for (c, ci) in sat {
+            let mark = self.u.mark();
+            self.u.set_bank(bank, self.clauses[c as usize].nvars as usize);
+            let b = self.clauses[c as usize].lits[ci as usize].0;
+            let bargs = st.atoms[b as usize].args.clone();
+            if args.iter().zip(bargs.iter()).all(|(&x, &y)| self.u.unify(st, x, 0, y, bank)) {
+                sats.push((c, ci, bank));
+                self.hyper_rec(st, n, nl, todo, d + 1, sats);
+                sats.pop();
+            }
+            self.u.undo(mark);
+            if self.empty.is_some() {
+                return;
+            }
+        }
+    }
+
+    fn emit_hyper(&mut self, st: &mut Store, n: u32, nl: &[Lit], sats: &[(u32, u32, u8)]) {
+        let t0 = Instant::now();
+        self.emit_hyper_timed(st, n, nl, sats);
+        self.stats.us_emit += t0.elapsed().as_micros() as u64;
+    }
+
+    fn emit_hyper_timed(&mut self, st: &mut Store, n: u32, nl: &[Lit], sats: &[(u32, u32, u8)]) {
+        let mut names = FxHashMap::default();
+        let mut memo = FxHashMap::default();
+        let mut lits = Vec::new();
+        for &(x, s) in nl {
+            if s {
+                lits.push((self.resolve_atom(st, x, 0, &mut names, &mut memo), true));
+            }
+        }
+        for &(c, ci, b) in sats {
+            let cl = self.clauses[c as usize].lits.clone();
+            for (m, &(x, s)) in cl.iter().enumerate() {
+                if m as u32 != ci {
+                    lits.push((self.resolve_atom(st, x, b, &mut names, &mut memo), s));
+                }
+            }
+        }
+        // satellite k is in bank k + 1
+        let mut parents = vec![(n, Img::Bank(0))];
+        parents.extend(sats.iter().map(|&(c, _, b)| (c, Img::Bank(b))));
+        let subst = self.subst(sats.len() + 1, &names);
+        let nvars = names.len() as u32;
+        if std::env::var_os("EPIC_RES_DEBUG").is_some() {
+            let txt: Vec<String> = lits.iter().map(|&(a, s)| format!("{}{}", if s { "" } else { "~" }, st.show_atom(a))).collect();
+            eprintln!("%   hyper nucleus {} sats {:?} => {}", n, sats, txt.join(" | "));
+        }
+        self.add(st, lits, nvars, From::Infer { parents, subst });
+    }
+
+    /// The current substitution, banks `0..n`, for building parent images
+    /// later.
+    fn subst(&self, n: usize, names: &FxHashMap<(u32, u8), u32>) -> Option<Box<Subst>> {
+        Some(Box::new(Subst { banks: self.u.snapshot(n), names: names.iter().map(|(&k, &v)| (k, v)).collect() }))
+    }
+
+    fn index_lit(&mut self, st: &Store, c: u32, i: u32, a: AtomId, sign: bool) {
+        let slot = self.slots.len() as u32;
+        self.slots.push((c, i));
+        let pred = st.atoms[a as usize].pred;
+        let fp = fingerprint(st, &st.atoms[a as usize].args);
+        self.act.entry((pred, sign)).or_insert_with(Index::new).insert(&fp, slot);
+    }
+
+    /// Active literals of sign `sign` that may unify with `a`.
+    fn partners(&mut self, st: &Store, a: AtomId, sign: bool) -> Vec<(u32, u32)> {
+        let pred = st.atoms[a as usize].pred;
+        let Some(idx) = self.act.get(&(pred, sign)) else { return Vec::new() };
+        self.cand.clear();
+        idx.unifiable(&fingerprint(st, &st.atoms[a as usize].args), &mut self.cand);
+        self.cand.iter().map(|&s| self.slots[s as usize]).collect()
+    }
+
+    fn resolve_atom(
+        &self,
+        st: &mut Store,
+        a: AtomId,
+        bank: u8,
+        names: &mut FxHashMap<(u32, u8), u32>,
+        memo: &mut FxHashMap<(TermId, u8), TermId>,
+    ) -> AtomId {
+        let pred = st.atoms[a as usize].pred;
+        let args = st.atoms[a as usize].args.clone();
+        let new: Vec<TermId> = args.iter().map(|&t| self.u.resolve_memo(st, t, bank, names, memo)).collect();
+        st.atom(pred, new)
+    }
+
+    fn resolve(&mut self, st: &mut Store, a: u32, i: usize, b: u32, j: usize) {
+        let (na, nb) = (self.clauses[a as usize].nvars as usize, self.clauses[b as usize].nvars as usize);
+        let (xa, xb) = (self.clauses[a as usize].lits[i].0, self.clauses[b as usize].lits[j].0);
+        self.u.reset(na, nb);
+        self.stats.res_tries += 1;
+        let (aargs, bargs) = (st.atoms[xa as usize].args.clone(), st.atoms[xb as usize].args.clone());
+        if !aargs.iter().zip(bargs.iter()).all(|(&x, &y)| self.u.unify(st, x, 0, y, 1)) {
+            return;
+        }
+        self.stats.res_unified += 1;
+        let mut names = FxHashMap::default();
+        let mut memo = FxHashMap::default();
+        let mut lits = Vec::new();
+        let (la, lb) = (self.clauses[a as usize].lits.clone(), self.clauses[b as usize].lits.clone());
+        for (k, &(x, s)) in la.iter().enumerate() {
+            if k != i {
+                lits.push((self.resolve_atom(st, x, 0, &mut names, &mut memo), s));
+            }
+        }
+        for (k, &(x, s)) in lb.iter().enumerate() {
+            if k != j {
+                lits.push((self.resolve_atom(st, x, 1, &mut names, &mut memo), s));
+            }
+        }
+        let subst = self.subst(2, &names);
+        let nvars = names.len() as u32;
+        self.add(st, lits, nvars, From::Infer { parents: vec![(a, Img::Bank(0)), (b, Img::Bank(1))], subst });
+    }
+
+    fn factor(&mut self, st: &mut Store, c: u32, i: usize, j: usize) {
+        let n = self.clauses[c as usize].nvars as usize;
+        let lits = self.clauses[c as usize].lits.clone();
+        self.u.reset(n, 0);
+        let (aargs, bargs) = (st.atoms[lits[i].0 as usize].args.clone(), st.atoms[lits[j].0 as usize].args.clone());
+        if !aargs.iter().zip(bargs.iter()).all(|(&x, &y)| self.u.unify(st, x, 0, y, 0)) {
+            return;
+        }
+        let mut names = FxHashMap::default();
+        let mut memo = FxHashMap::default();
+        let mut out = Vec::new();
+        for (k, &(x, s)) in lits.iter().enumerate() {
+            if k != j {
+                out.push((self.resolve_atom(st, x, 0, &mut names, &mut memo), s));
+            }
+        }
+        let subst = self.subst(1, &names);
+        let nvars = names.len() as u32;
+        self.add(st, out, nvars, From::Infer { parents: vec![(c, Img::Bank(0))], subst });
+    }
+
+    /// The ground instances of input clauses that the refutation uses: for
+    /// each, the input formula and the values of its lifted variables.
+    /// Variables the refutation leaves open take the value `bot`.
+    pub fn instances(&self, st: &mut Store, bot: TermId, limit: usize) -> Option<Vec<(u32, Vec<(u32, TermId)>)>> {
+        let root = self.empty?;
+        let mut out = Vec::new();
+        let mut seen: FxHashSet<(u32, Vec<TermId>)> = FxHashSet::default();
+        let mut todo = vec![(root, vec![bot; self.clauses[root as usize].nvars as usize])];
+        while let Some((c, sigma)) = todo.pop() {
+            if !seen.insert((c, sigma.clone())) {
+                continue;
+            }
+            if seen.len() > limit {
+                return None;
+            }
+            match &self.clauses[c as usize].from {
+                From::Input { input, vmap } => {
+                    out.push((*input, vmap.iter().copied().zip(sigma.iter().copied()).collect()));
+                }
+                From::Infer { parents, subst } => {
+                    // the parent images, over the variables of this clause
+                    let u = subst.as_ref().map(|s| Unifier::from_snapshot(&s.banks));
+                    let mut names: FxHashMap<(u32, u8), u32> =
+                        subst.as_ref().map(|s| s.names.iter().copied().collect()).unwrap_or_default();
+                    for (p, img) in parents {
+                        let img: Vec<TermId> = match img {
+                            Img::Terms(ts) => ts.to_vec(),
+                            Img::Bank(b) => {
+                                let u = u.as_ref().expect("a bank image needs the substitution");
+                                (0..self.clauses[*p as usize].nvars)
+                                    .map(|v| {
+                                        let t = st.var(v);
+                                        u.resolve(st, t, *b, &mut names)
+                                    })
+                                    .collect()
+                            }
+                        };
+                        let env = |v: u32| Some(sigma.get(v as usize).copied().unwrap_or(bot));
+                        let mut memo = FxHashMap::default();
+                        let s: Vec<TermId> = img.iter().map(|&t| st.subst_term(t, &env, &mut memo)).collect();
+                        todo.push((*p, s));
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+}

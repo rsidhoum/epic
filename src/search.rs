@@ -40,6 +40,9 @@
 use crate::cnf::Encoder;
 use crate::store::{AtomId, FId, FNode, Store, SymKind, TermId, TermNode};
 use crate::translate::Input;
+use crate::resolution::{Prover, ResStats, Status};
+use crate::translate::Lifted;
+use crate::unify::Unifier;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Instant;
 
@@ -54,6 +57,12 @@ pub struct Options {
     /// Expand queued literals cheapest first (alternating with the oldest
     /// as for candidates), instead of in the order they were selected.
     pub cost_queue: bool,
+    /// Find the critical instances by resolution instead (see
+    /// `resolution`); the heaviest clause kept.
+    pub resolution: bool,
+    pub res_max_weight: u32,
+    /// Resolution from the goal (set of support).
+    pub res_sos: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +77,8 @@ pub enum Outcome {
 pub enum Step {
     Continue,
     Done(Outcome),
+    /// This search can do nothing more, which proves nothing.
+    Stopped,
 }
 
 #[derive(Default, Debug)]
@@ -96,6 +107,8 @@ pub struct Stats {
 }
 
 pub struct Proof {
+    /// The input formulas used, by index.
+    pub inputs: Vec<usize>,
     /// (epsilon term, witness, critical formula) of the instances used.
     pub core: Vec<(TermId, TermId, FId)>,
     pub total_instances: usize,
@@ -286,125 +299,6 @@ struct Variant {
     open: Vec<bool>,
 }
 
-#[derive(Default)]
-struct Unifier {
-    bind: [Vec<Option<(TermId, u8)>>; 2],
-    /// Pairs of large terms already unified, and large terms already
-    /// searched by the occurs check: terms are shared DAGs, and walking
-    /// them as trees can take exponential time.
-    unified: FxHashSet<(TermId, u8, TermId, u8)>,
-    searched: FxHashSet<(TermId, u8)>,
-}
-
-/// Terms at least this large are memoized by the unifier.
-const MEMO_WEIGHT: u32 = 16;
-
-impl Unifier {
-    fn new(n0: usize, n1: usize) -> Self {
-        Unifier { bind: [vec![None; n0], vec![None; n1]], ..Default::default() }
-    }
-
-    /// Forget all bindings, for variables `0..n0` and `0..n1`.
-    fn reset(&mut self, n0: usize, n1: usize) {
-        for (b, n) in self.bind.iter_mut().zip([n0, n1]) {
-            b.clear();
-            b.resize(n, None);
-        }
-        self.unified.clear();
-    }
-
-    fn deref(&self, st: &Store, mut t: TermId, mut b: u8) -> (TermId, u8) {
-        while let Some(v) = st.is_var(t) {
-            match self.bind[b as usize].get(v as usize).copied().flatten() {
-                Some((t2, b2)) => {
-                    t = t2;
-                    b = b2;
-                }
-                None => break,
-            }
-        }
-        (t, b)
-    }
-
-    fn occurs(&mut self, st: &Store, v: u32, bv: u8, t: TermId, bt: u8) -> bool {
-        self.searched.clear();
-        self.occurs_in(st, v, bv, t, bt)
-    }
-
-    fn occurs_in(&mut self, st: &Store, v: u32, bv: u8, t: TermId, bt: u8) -> bool {
-        let (t, bt) = self.deref(st, t, bt);
-        if st.is_ground(t) {
-            return false;
-        }
-        match &st.terms[t as usize].node {
-            TermNode::Var(w) => *w == v && bt == bv,
-            TermNode::App(_, args) => {
-                if st.terms[t as usize].weight >= MEMO_WEIGHT && !self.searched.insert((t, bt)) {
-                    return false; // searched before, without success
-                }
-                let n = args.len();
-                (0..n).any(|i| {
-                    let a = match &st.terms[t as usize].node {
-                        TermNode::App(_, args) => args[i],
-                        TermNode::Var(_) => unreachable!(),
-                    };
-                    self.occurs_in(st, v, bv, a, bt)
-                })
-            }
-        }
-    }
-
-    fn unify(&mut self, st: &Store, a: TermId, ba: u8, b: TermId, bb: u8) -> bool {
-        let (a, ba) = self.deref(st, a, ba);
-        let (b, bb) = self.deref(st, b, bb);
-        if a == b && (ba == bb || st.is_ground(a)) {
-            return true;
-        }
-        if let Some(v) = st.is_var(a) {
-            if self.occurs(st, v, ba, b, bb) {
-                return false;
-            }
-            self.bind[ba as usize][v as usize] = Some((b, bb));
-            return true;
-        }
-        if st.is_var(b).is_some() {
-            return self.unify(st, b, bb, a, ba);
-        }
-        match (&st.terms[a as usize].node, &st.terms[b as usize].node) {
-            (TermNode::App(f, xs), TermNode::App(g, ys)) => {
-                if f != g || (st.is_ground(a) && st.is_ground(b)) {
-                    return false; // distinct ground terms, or symbol clash
-                }
-                let big = st.terms[a as usize].weight >= MEMO_WEIGHT || st.terms[b as usize].weight >= MEMO_WEIGHT;
-                if big && !self.unified.insert((a, ba, b, bb)) {
-                    return true; // done before, and its bindings are still there
-                }
-                xs.iter().zip(ys.iter()).all(|(&x, &y)| self.unify(st, x, ba, y, bb))
-            }
-            _ => false,
-        }
-    }
-
-    /// `t` (of bank `b`) under the unifier, with the remaining variables
-    /// renumbered in order of first occurrence.
-    fn resolve(&self, st: &mut Store, t: TermId, b: u8, names: &mut FxHashMap<(u32, u8), u32>) -> TermId {
-        if st.is_ground(t) {
-            return t;
-        }
-        let (t, b) = self.deref(st, t, b);
-        match st.terms[t as usize].node.clone() {
-            TermNode::Var(v) => {
-                let n = names.len() as u32;
-                let id = *names.entry((v, b)).or_insert(n);
-                st.var(id)
-            }
-            TermNode::App(f, args) => {
-                let new: Vec<TermId> = args.iter().map(|&a| self.resolve(st, a, b, names)).collect();
-                st.app(f, new)
-            }
-        }
-    }
-}
 
 /// A literal that has been selected at some point.
 struct Lit {
@@ -522,6 +416,10 @@ pub struct Search<'a> {
     done: FxHashSet<(TermId, TermId)>,
     instances: Vec<(TermId, TermId, FId)>,
     pub stats: Stats,
+    /// Resolution strategy: the prover, and per input formula its lifted
+    /// variables with the epsilon terms they stand for.
+    res: Option<Box<Prover>>,
+    gvars: Vec<Vec<(u32, TermId)>>,
 }
 
 impl<'a> Search<'a> {
@@ -579,6 +477,8 @@ impl<'a> Search<'a> {
             atoms_by_pred: FxHashMap::default(),
             done: FxHashSet::default(),
             instances: Vec::new(),
+            res: None,
+            gvars: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -1302,8 +1202,93 @@ impl<'a> Search<'a> {
         self.initial = false;
     }
 
+    /// Use resolution to find the critical instances. Refused (and the
+    /// search stays as it is) if the lifted formulas do not match the
+    /// input formulas.
+    pub fn set_resolution(&mut self, lifted: Vec<Lifted>) -> bool {
+        if lifted.len() != self.inputs.len() || lifted.iter().zip(self.inputs.iter()).any(|(l, i)| l.orig != i.form) {
+            return false;
+        }
+        if self.opts.res_sos && !lifted.iter().any(|l| l.goal) {
+            return false;
+        }
+        let p = Prover::new(self.st, &lifted, self.opts.res_max_weight, 20000, self.opts.res_sos);
+        self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
+        self.res = Some(Box::new(p));
+        true
+    }
+
+    pub fn res_stats(&self) -> Option<&ResStats> {
+        self.res.as_ref().map(|p| &p.stats)
+    }
+
+    /// The critical formulas that instantiate input formula `input` with
+    /// these values of its lifted variables, outer variables first.
+    fn add_chain(&mut self, input: u32, vals: &[(u32, TermId)]) {
+        let gv = self.gvars[input as usize].clone();
+        let val: FxHashMap<u32, TermId> = vals.iter().copied().collect();
+        let mut cur: FxHashMap<u32, TermId> = FxHashMap::default();
+        for (b, g) in gv {
+            let gi = {
+                let env = |v: u32| cur.get(&v).copied();
+                self.st.subst_term(g, &env, &mut FxHashMap::default())
+            };
+            if !self.st.is_ground(gi) {
+                return; // cannot happen: outer variables come first
+            }
+            match val.get(&b) {
+                Some(&t) if t != gi => {
+                    self.add_instance(gi, t);
+                    cur.insert(b, t);
+                }
+                _ => {
+                    cur.insert(b, gi);
+                }
+            }
+        }
+    }
+
+    /// A slice of the resolution strategy.
+    fn res_step(&mut self) -> Step {
+        if self.expired() {
+            return Step::Done(Outcome::Timeout);
+        }
+        self.stats.rounds += 1;
+        let mut until = Instant::now() + std::time::Duration::from_millis(20);
+        if let Some(d) = self.opts.deadline {
+            until = until.min(d);
+        }
+        let prover = self.res.as_mut().unwrap();
+        match prover.run(self.st, until) {
+            Status::Running => Step::Continue,
+            Status::Saturated => Step::Stopped,
+            Status::Refuted => {
+                let Some(inst) = prover.instances(self.st, self.bot, 200_000) else { return Step::Stopped };
+                for (input, vals) in inst {
+                    self.add_chain(input, &vals);
+                }
+                let t0 = Instant::now();
+                let r = self.sat.solve();
+                self.stats.sat_ms += t0.elapsed().as_millis();
+                match r {
+                    Some(false) => Step::Done(Outcome::Proved),
+                    None => Step::Done(Outcome::Timeout),
+                    Some(true) => {
+                        if self.opts.trace {
+                            eprintln!("% resolution refutation, but its critical instances are satisfiable");
+                        }
+                        Step::Stopped
+                    }
+                }
+            }
+        }
+    }
+
     /// One round: a SAT call, then the instances its model asks for.
     pub fn step(&mut self) -> Step {
+        if self.res.is_some() {
+            return self.res_step();
+        }
         if self.expired() {
             return Step::Done(Outcome::Timeout);
         }
@@ -1392,16 +1377,20 @@ impl<'a> Search<'a> {
     /// propositional refutation.
     fn certify(&mut self) -> Proof {
         let total = self.instances.len();
-        // 1. a core of the instances, with a fresh solver under assumptions
+        // 1. a core of the inputs and instances, with a fresh solver under
+        // assumptions; then a smaller one, while time allows
         let mut core: Vec<usize> = (0..total).collect();
+        let mut inputs: Vec<usize> = (0..self.inputs.len()).collect();
         {
             let mut enc = Encoder::new();
             let mut sat: Sat = cadical::Solver::new();
             sat.set_callbacks(Some(Callbacks { deadline: self.opts.deadline }));
+            let mut sels = Vec::with_capacity(self.inputs.len() + total);
             for inp in self.inputs {
-                enc.assert(self.st, inp.form, true, None);
+                let g = enc.new_var();
+                enc.assert(self.st, inp.form, true, Some(g));
+                sels.push(g);
             }
-            let mut sels = Vec::with_capacity(total);
             for &(_, _, f) in &self.instances {
                 let g = enc.new_var();
                 enc.assert(self.st, f, true, Some(g));
@@ -1410,19 +1399,25 @@ impl<'a> Search<'a> {
             for c in enc.out.drain(..) {
                 sat.add_clause(c);
             }
-            if sat.solve_with(sels.iter().copied()) == Some(false) {
-                core = (0..total).filter(|&i| sat.failed(sels[i])).collect();
+            if let Some(on) = failed(&mut sat, &sels) {
+                let budget = Instant::now() + std::time::Duration::from_millis(1000);
+                let until = self.opts.deadline.map_or(budget, |d| d.min(budget));
+                let on = shrink(&mut sat, on, until);
+                let on: FxHashSet<i32> = on.into_iter().collect();
+                let n = self.inputs.len();
+                inputs = (0..n).filter(|&i| on.contains(&sels[i])).collect();
+                core = (0..total).filter(|&i| on.contains(&sels[n + i])).collect();
             }
         }
         let core_inst: Vec<(TermId, TermId, FId)> = core.iter().map(|&i| self.instances[i]).collect();
-        let mut proof = Proof { core: core_inst, total_instances: total, checked: None, clauses: 0 };
+        let mut proof = Proof { inputs, core: core_inst, total_instances: total, checked: None, clauses: 0 };
         if !self.opts.certify {
             return proof;
         }
         // 2. rebuild the core with the trusted constructor, re-encode from scratch
         let mut enc = Encoder::new();
-        for inp in self.inputs {
-            enc.assert(self.st, inp.form, true, None);
+        for &i in &proof.inputs {
+            enc.assert(self.st, self.inputs[i].form, true, None);
         }
         for &(e, t, f) in &proof.core {
             let again = self.st.critical(e, t);
@@ -1448,6 +1443,40 @@ impl<'a> Search<'a> {
     pub fn nclauses(&self) -> usize {
         self.enc.nclauses
     }
+}
+
+/// The assumptions that the solver used to refute `on`, if it is refuted.
+fn failed(sat: &mut Sat, on: &[i32]) -> Option<Vec<i32>> {
+    if sat.solve_with(on.iter().copied()) == Some(false) {
+        Some(on.iter().copied().filter(|&g| sat.failed(g)).collect())
+    } else {
+        None
+    }
+}
+
+/// A smaller refuted set of assumptions than `on`, until `until`: the core
+/// of the core, then without each member in turn that is not needed.
+fn shrink(sat: &mut Sat, mut on: Vec<i32>, until: Instant) -> Vec<i32> {
+    while Instant::now() < until {
+        match failed(sat, &on) {
+            Some(f) if f.len() < on.len() => on = f,
+            _ => break,
+        }
+    }
+    let cands = on.clone();
+    for x in cands {
+        if Instant::now() >= until {
+            break;
+        }
+        if !on.contains(&x) {
+            continue;
+        }
+        let rest: Vec<i32> = on.iter().copied().filter(|&y| y != x).collect();
+        if let Some(f) = failed(sat, &rest) {
+            on = f;
+        }
+    }
+    on
 }
 
 /// Does `n` occur in `f` outside the subformula `own`?

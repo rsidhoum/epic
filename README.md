@@ -4,8 +4,10 @@
 translating them into **quantifier-free epsilon formulas** and searching for
 the **critical instances** that make them propositionally unsatisfiable. The
 input may also contain epsilon terms directly, written with the TPTP choice
-binder `@+[X] : phi`. Every proof is a list of critical formulas
-`A(t) => A(eps x. A)`, re-checked by an independent unit-propagation checker.
+binder `@+[X] : phi`. Every proof is printed as a TSTP derivation from the
+problem's formulas, through critical formulas `A(t) => A(eps x. A)`, to a
+propositional refutation re-checked by an independent unit-propagation
+checker.
 
 It is written from scratch in Rust. The only dependency besides a hash map is
 the CaDiCaL SAT solver, used through the `cadical` crate.
@@ -52,22 +54,61 @@ batch from the pool, alternating the cheapest and the oldest; the batch
 starts at 16 and doubles every round, up to `--batch`.
 
 The order in which queued literals are expanded matters more than it
-seems, and no order wins everywhere. So two strategies run side by side in
-one process, each on its own copy of the problem: one expands literals in
-the order they were selected, the other alternates the cheapest and the
-oldest. The strategy that has used less time takes the next round, and
-the first proof wins.
+seems, and no order wins everywhere. So there are two Inst-Gen strategies:
+`fifo` expands literals in the order they were selected, `cost` alternates
+the cheapest and the oldest.
+
+**Resolution as a guide** (`src/resolution.rs`). Resolution can find the
+critical instances too. The refutation set is clausified a second time with
+the variables of universal force left free (`translate::lift`): a clause
+variable stands for an epsilon term `eps x. ~A`, and the epsilon terms of
+existential force play the part of Skolem terms. A resolution refutation of
+these clauses fixes ground values for the variables of the input clauses it
+uses. Each value `t` of a variable that stands for `e` is the witness of the
+critical formula `A(t) => A(e)`, outer variables first, so the refutation
+turns into critical formulas, which the SAT solver checks like any others,
+and the proof is made of critical formulas whichever strategy finds it. Two
+strategies work this way:
+
+- `res`: positive resolution with selection (a clause with negative
+  literals resolves only on its heaviest one), and positive hyperresolution
+  when every clause is Horn. It works forward from the axioms.
+- `sos`: binary resolution and factoring with a *set of support*, the
+  clauses of the negated conjecture: every inference has a parent that
+  descends from the goal. It works backward, and is skipped when there is
+  no conjecture.
+
+Both keep Prover9's given-clause discipline: the input clauses first, then
+in every nine picks the oldest clause once, the lightest negative clause
+four times and the lightest other clause four times. Derived clauses
+heavier than 100 symbols are dropped, the waiting set holds at most 20000
+clauses (a lighter newcomer displaces the heaviest), and a new unit clause
+that unifies with a complementary unit closes the refutation at once.
+Forward subsumption and unit deletion find their candidates in
+discrimination trees (`src/dtree.rs`). Parent substitutions are kept as the
+unifier's bindings and turned into terms only for clauses of the final
+refutation.
+
+All four strategies run side by side in one process, each on its own copy
+of the problem. The strategy furthest behind its share of the time takes
+the next step (`--shares`, equal by default), and the first proof wins.
+With `--cores N` they run on N threads instead: strategy k runs on thread
+k mod N, so `--cores 4` gives each strategy a core of its own. CASC lets a
+system use all the cores of its CPU (eight in CASC-J13).
 
 If the SAT problem becomes unsatisfiable, the input is refuted. If the
 search runs out of conflicts, it stops with **GaveUp**. epic never claims
 that a formula is not a theorem.
 
-**Certification** (`src/check.rs`). A core of the critical instances is
-extracted with solver assumptions. Each one is rebuilt by the single trusted
-constructor `Store::critical` and re-encoded from scratch. A small CDCL
-solver proposes lemmas, and a reverse-unit-propagation checker accepts the
-refutation only if every lemma it uses follows by unit propagation. The proof
-reports whether it was checked.
+**Certification** (`src/check.rs`). A core of the input formulas and
+critical instances is extracted with solver assumptions, then made smaller
+for up to a second: the core of the core, then without each member that
+the refutation can do without. Each critical instance of the core is
+rebuilt by the single trusted constructor `Store::critical`, and the core is
+re-encoded from scratch. A small CDCL solver proposes lemmas, and a
+reverse-unit-propagation checker accepts the refutation only if every lemma
+it uses follows by unit propagation. The proof reports whether it was
+checked.
 
 ## Usage
 
@@ -77,8 +118,14 @@ epic [options] FILE
   --batch N             most instances added between two SAT calls (default 2048)
   --age-ratio N         cheapest candidates taken per oldest one (default 1)
   --max-weight N        largest witness term considered (default 400)
-  --queue LIST          order in which new literals are expanded: fifo, cost,
-                        or both as fifo,cost to run the two side by side (default)
+  --strategies LIST     strategies run side by side, among fifo, cost, res
+                        and sos (default fifo,cost,res,sos)
+  --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)
+  --cores N             threads; strategy k runs on thread k mod N and the
+                        strategies of a thread share it (default 1)
+  --res-max-weight N    heaviest clause kept by res and sos (default 100)
+  --print-tptp          print the problem, includes expanded and fully
+                        parenthesized, and stop
   --tptp-root DIR       where include() files are looked up (also $TPTP)
   --no-certify          do not re-check the propositional refutation
   --no-proof            do not print the proof
@@ -91,21 +138,71 @@ Output follows the SZS conventions: `Theorem` / `Unsatisfiable` with a proof,
 `SyntaxError`. A watchdog thread prints `Timeout` and exits at the time limit
 whatever the prover is doing.
 
+## Proofs
+
+A proof is a TSTP derivation from the problem's formulas to `$false`
+(`src/proof.rs`), written to the TPTP guidelines for derivations:
+
+- the problem's formulas that the refutation uses, cited by `file()`, and
+  the conjecture, negated (`negate_conjecture`, status `cth`);
+- for each epsilon symbol a step relies on, its choice axiom
+  `! [X1..Xn] : ((? [X0] : A) => A[X0 := epsK(X1..Xn)])`, the
+  Skolemization (`esa`, `new_symbols(skolem,[epsK])`) of the tautology
+  `! [X1..Xn] : ? [Y] : ((? [X0] : A) => A[X0 := Y])`;
+- definitions `tN = term` of large terms: nested epsilon terms share
+  subterms, and their trees can be exponentially larger than their graphs.
+  A term is named when it occurs more than once and would print larger
+  than 64 symbols, or when it would print larger than 1024;
+- for each formula used, its translation (`epsilon_translation`, `thm`)
+  from the formula and the choice axioms of its quantifiers of existential
+  force (a quantifier of universal force only instantiates);
+- for each critical instance used, `A(t) => A(epsK(..))`
+  (`critical_instance`, `thm`) from the choice axiom of `epsK`;
+- `$false` (`propositional_refutation`, `thm`) from the translations and
+  the critical instances, the refutation that the RUP checker re-checked.
+
 Example (`examples/drinker.p`):
 
 ```
 % SZS status Theorem for drinker
 % SZS output start Proof for drinker
-% Epsilon types (X0 is bound, X1..Xn are parameters):
-%   eps0 := @+[X0] : ~d(X0)
-%   eps1(X1) := @+[X0] : (d(X0) => d(X1))
-% Translated refutation set:
-input(goal, negated_conjecture, ~(d(eps1(eps0)) => d(eps0))).
-% Critical instances A(t) => A(eps x. A), 1 of 2 generated:
-critical(c1, eps(eps1(eps0)), witness(eps0), ((d(eps0) => d(eps0)) => (d(eps1(eps0)) => d(eps0)))).
-% Propositional refutation: 5 clauses, checked by reverse unit propagation (0 lemmas).
+fof(goal,conjecture,(? [X] : (d(X) => (! [Y] : d(Y)))),file('drinker.p',goal)).
+fof(f1,negated_conjecture,~ (? [X] : (d(X) => (! [Y] : d(Y)))),inference(negate_conjecture,[status(cth)],[goal])).
+fof(f2,plain,! [X1] : ? [Y] : ((? [X0] : (d(X0) => d(X1))) => (d(Y) => d(X1))),introduced(tautology,[],[])).
+fof(f3,plain,! [X1] : ((? [X0] : (d(X0) => d(X1))) => (d(eps1(X1)) => d(X1))),inference(skolemize,[status(esa),new_symbols(skolem,[eps1]),skolemize(Y,eps1(X1))],[f2])).
+fof(f4,plain,? [Y] : ((? [X0] : ~ d(X0)) => ~ d(Y)),introduced(tautology,[],[])).
+fof(f5,plain,((? [X0] : ~ d(X0)) => ~ d(eps0)),inference(skolemize,[status(esa),new_symbols(skolem,[eps0]),skolemize(Y,eps0)],[f4])).
+fof(f6,plain,~ (d(eps1(eps0)) => d(eps0)),inference(epsilon_translation,[status(thm)],[f1,f5])).
+fof(f7,plain,((d(eps0) => d(eps0)) => (d(eps1(eps0)) => d(eps0))),inference(critical_instance,[status(thm)],[f3])).
+fof(f8,plain,$false,inference(propositional_refutation,[status(thm)],[f6,f7])).
+% The refutation uses 1 of the 1 input formulas and 1 of the 2 critical instances generated.
+% The last step is a propositional refutation of 5 clauses, checked by reverse unit propagation (0 lemmas).
 % SZS output end Proof for drinker
 ```
+
+`tools/check-proof.py PROBLEM [PROOF]` checks a proof step by step with
+another prover (Vampire by default, run with `-fde none` so that it does
+not inline the term definitions; `--prover` to change it): the structure
+(unique names, parents first, every formula used on the way to `$false`),
+each leaf against the problem formula it cites, each `thm` and `cth` step
+and each tautology by a proof of it, and each Skolemization and definition
+for a new symbol in the required form. With `--minimal` it also drops each
+parent of a `thm` step in turn, to see that the step no longer follows;
+`--fallback` names a second prover for the steps the first one fails on;
+and `--structure` checks the structure and the new symbols only, without a
+prover.
+
+All 125 proofs of the CASC problems that epic proves with `--cores 4` in
+[the table below](#casc-problems) (58 J13 FNE, 57 CASC-30 FNE and 10
+CASC-30 EPU problems) pass the checker, in 10 minutes on 14 threads.
+Vampire 5.0.1 proves every step but five, which iProver 3.9.3 proves: the
+translations of the large conjectures of LCL656+1.015, LCL688+1.001 and
+SYO604+1, and the leaf and the negation of the conjecture of SYO604+1.
+Most proofs are small: half of them are under 41 KB, 83 under 100 KB. The
+largest are those of the single-axiom systems (`LCL3xx+2`), from 14 to
+39 MB, almost all of it term definitions: the 12,050 critical instances of
+LCL403+2 need 44,155 of them. The proofs of a sample of 300 equality-free
+TPTP problems (234 proved in 5 s on one core) all pass `--structure`.
 
 ## Tests
 
@@ -113,7 +210,10 @@ critical(c1, eps(eps1(eps0)), witness(eps0), ((d(eps0) => d(eps0)) => (d(eps1(ep
 terms) and every problem in `examples/` against `tests/expected.txt`: 44
 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up, raw epsilon inputs, and inputs that must be
-rejected.
+rejected. Every proof must be a well-formed derivation with a re-checked
+refutation. The 36 proofs of the examples without raw epsilon terms also
+pass `tools/check-proof.py` with Vampire 5.0.1 (the other three use `@+`,
+which FOF provers do not read).
 
 ## Results
 
@@ -121,9 +221,10 @@ rejected.
 
 All 3004 problems of TPTP v10.0.0 that are equality-free FOF or CNF with
 status Theorem, Unsatisfiable or ContradictoryAxioms. Each problem got 5 s on
-one core, with 14 problems at a time on a 16-core machine. Vampire 5.1.2
+one core, with 14 problems at a time on a 16-thread laptop CPU. Vampire 5.1.2
 (upstream master `ace336e`, `--mode casc`, one core) ran under the same
-conditions.
+conditions. This table is for the two Inst-Gen strategies alone, before
+`res` and `sos` were added; see the sample below for the current version.
 
 | Class | Problems | epic | Vampire | both | epic only |
 |---|---|---|---|---|---|
@@ -136,9 +237,12 @@ conditions.
 
 - Every answer was Theorem, Unsatisfiable or Timeout: no GaveUp, no crash.
 - Most proofs are quick: 1435 of the 1844 took under 0.1 s, 1747 under 1 s.
-- Running the two strategies side by side solves 1844 problems; the first
-  strategy alone solves 1839 and the second alone 1832. Their two separate runs solve
-  1866 between them at 5 s each, so a longer time limit should widen the gain.
+- The two Inst-Gen strategies side by side solve 1844 problems; alone,
+  they solve 1839 and 1832, and 1866 between them at 5 s each.
+- With all four strategies (the current default, still on one core), a
+  random sample of 300 of these problems went from 188 solved to 233, for
+  one lost (SYO665-1). Vampire solves 253 of the sample. A full run with
+  the current version is still to be done.
 - The problems only epic solves include SYN121-1, SYN250-1, PUZ031+2,
   MED005+1, COM005-1 and SWV420-1.005.
 - Vampire's one CounterSatisfiable answer, KRS180+1, is right: its TPTP
@@ -147,37 +251,93 @@ conditions.
 - Random formula fuzzing (about 1450 small formulas) found no wrong
   answer: every theorem was proved and every non-theorem gave up.
 
-### CASC-30 problems
+### CASC problems
 
-The problems of the last CASC (CASC-30, 2025) that are in epic's scope: FNE
-(FOF without equality, 100 problems) and EPU (unsatisfiable EPR, 100
-problems, 42 of them with equality). Each problem got 30 s on one core,
-compared with 240 s at the competition. Prover9 1109a is CASC's fixed
-reference system. iProver 3.9.3 was built without Z3 and ran its FOF
-schedule on one core.
+The problems of the last two CASCs that are in epic's scope: FNE (FOF
+theorems without equality, 100 problems) of CASC-J13 (2026) and of CASC-30
+(2025), and EPU (unsatisfiable EPR, 100 problems, 42 of them with
+equality) of CASC-30. Each problem got 30 s on the same laptop, several
+problems at a time (up to 14); the competitions gave 180 s (J13, on an
+8-core CPU per problem) and 240 s (CASC-30).
 
-| Prover | FNE /100 | EPU /100 | FEQ (with equality) /400 |
+epic ran on one core, its four strategies interleaved, like the other
+provers here, and with `--cores 4`, a thread per strategy, as CASC allows.
+Prover9 1109a is CASC's fixed reference system. It read its input from
+epic's `--print-tptp`, because its own `tptp_to_ladr` reads
+`~ ? [X] : p(X)` as `p(X)` (which gave it four false proofs of CASC-30
+problems). iProver 3.9.3 was built without Z3 and ran its FOF schedule on
+one core.
+
+| 30 s per problem | J13 FNE | CASC-30 FNE | CASC-30 EPU |
 |---|---|---|---|
-| epic | 16 | 8 | not supported |
-| Prover9 1109a | 28 | 9 | 113 |
-| iProver 3.9.3 | 51 | 45 | 152 |
-| Vampire 5.1.2 | 65 | 55 | 317 |
+| epic, one core | 52 | 44 | 10 |
+| epic, `--cores 4` | 58 | 57 | 10 |
+| Prover9 1109a | 22 | 24 | 9 |
+| iProver 3.9.3, one core | | 51 | 45 |
+| Vampire 5.1.2, one core | | 65 | 55 |
+| VIP 1.718, one core | 13 | 9 | 6 |
 
-On these hard problems epic is below the reference prover. It solves no
-problem that all three others miss, though it does solve 9 FNE problems that
-Prover9 misses. The FOF division is 80% problems with equality.
+At CASC-J13 itself (180 s, eight cores), FNE problems solved, with the
+solutions (TSTP proofs) in brackets where they differ: Vampire 5.0.1 94,
+E 3.5.1 75, iProver 3.9.4 64 (63), Prover9 2026-6A 50, Prover9 1109a 23
+(0), VIP 1.718 14.
+
+- epic proves twice as many FNE problems as Prover9 1109a. On one core it
+  misses 3 J13 and 9 CASC-30 problems that Prover9 proves; all but two are
+  lost to the time split, as `res` alone proves them in 6 to 18 s. With
+  `--cores 4` it misses only NUN085+1 and SWB014+3 (CASC-30), whose
+  Prover9 proofs use UR-resolution and unit deletion.
+- With `--cores 4`, epic proves two CASC-30 problems that none of the
+  other four provers proves here: CSR116+6 and LCL390+2.
+- VIP, written with extensive LLM assistance, proved 14 J13 FNE problems at
+  CASC-J13 and 13 here, in 30 s on one core (`--portfolio casc-150`). epic
+  proves 12 of those 13 on one core and all of them with `--cores 4`, as
+  well as all 15 FNE and EPU problems that VIP proves of CASC-30.
+- epic proves all 22 CSR problems of J13 (Prover9: none), but only 10 of
+  its 37 LCL problems: most single-axiom systems (`LCL3xx+2`) and the large
+  modal formulas (`LCL6xx`) are out of reach in 30 s.
+- The resolution strategies win most of these problems: with `--cores 4`,
+  `res` and `sos` find 56 of the 58 J13 proofs and 52 of the 67 CASC-30
+  ones.
+- Most of the FOF division has equality: CASC-30 had 400 FEQ problems,
+  of which Prover9 proves 113 in 30 s, iProver 152 and Vampire 317.
 
 ## Limitations and next steps
 
+- The proofs take a few liberties with the TPTP guidelines for
+  derivations. Under `<=>`, a translation cites the choice axioms that both
+  directions need, even where one direction would do (Pelletier 29, where
+  `--minimal` finds two of them unnecessary). A CNF problem gets a FOF
+  proof, as choice axioms need quantifiers. Several conjectures are negated
+  together, in one step with several parents. The core is made smaller for
+  a second at most, so in large proofs it may not be minimal.
+- The translation of a formula is one step, however many quantifiers it
+  has, and checking it can be hard for a saturation prover: Vampire fails
+  in 30 s on the translations of the conjectures of LCL656+1.015,
+  LCL688+1.001 (2 KB, 11 choice axioms) and SYO604+1, which iProver proves.
+  A step per quantifier would make every step easy, for an output
+  quadratic in the size of the formula.
+- For a clause, a critical instance could be printed as the ground
+  instance of the clause that it yields, with the epsilon terms as fresh
+  symbols: the proof of a CNF problem would then be a set of ground
+  instances of its clauses, in CNF, without choice axioms.
 - No equality. Problems with `=` are answered `Inappropriate`; the
   equality axioms could be added as an option. In EPR problems the
   equality is often only between constants (`true != false`), where the
   axioms would cost little.
-- Proofs are printed as critical formulas, not as a TSTP derivation, which
-  CASC requires before it counts a solution.
+- Memory: the store keeps every term ever built, those of discarded
+  clauses included. With four threads, NUN085+1 takes 4 GB in 30 s.
 - Wide clauses are expensive: an instance of a block of n universal
   quantifiers is a chain of n critical formulas whose bodies hold the nested
-  epsilon terms of the rest of the block.
-- Problems with one predicate and deep terms (condensed detachment, `LCL`)
-  spend most of their time unifying literals, even with the index.
+  epsilon terms of the rest of the block. They make large proofs too: the
+  54-variable clauses of PUZ037-2 nest 54 epsilon types, and its proof
+  (162 critical instances) takes 11.5 MB, 8067 term definitions among them.
+- The resolution strategies ignore the SAT model: they hand the solver
+  only their final refutation. Feeding it the groundings of their clauses
+  as they are derived, the way iProver couples resolution and
+  instantiation, would let the model-guided and the resolution strategies
+  guide each other.
+- Condensed detachment problems (`LCL`) are left to hyperresolution,
+  which builds clauses about half as fast as Prover9 (LCL370+2: 240,000
+  against 460,000 per second).
 - GaveUp is sound but uninformative: there is no model output.

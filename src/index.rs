@@ -61,6 +61,33 @@ fn feature(st: &Store, args: &[TermId], path: &[usize]) -> u32 {
     }
 }
 
+/// The fingerprint of `args` (variables of bank `bank`) under a
+/// substitution, given as `deref`, which follows bound variables.
+pub fn fingerprint_by(st: &Store, args: &[TermId], bank: u8, deref: &dyn Fn(TermId, u8) -> (TermId, u8)) -> Fingerprint {
+    let mut fp = [NONE; LEN];
+    'pos: for (k, path) in POSITIONS.iter().enumerate() {
+        let Some(&first) = args.get(path[0]) else { continue };
+        let (mut t, mut b) = deref(first, bank);
+        for &j in &path[1..] {
+            match &st.terms[t as usize].node {
+                TermNode::Var(_) => {
+                    fp[k] = BELOW;
+                    continue 'pos;
+                }
+                TermNode::App(_, xs) => match xs.get(j) {
+                    Some(&x) => (t, b) = deref(x, b),
+                    None => continue 'pos, // NONE
+                },
+            }
+        }
+        fp[k] = match &st.terms[t as usize].node {
+            TermNode::Var(_) => VAR,
+            TermNode::App(f, _) => *f,
+        };
+    }
+    fp
+}
+
 /// May two atoms with these features at one position unify?
 fn compatible(x: u32, y: u32) -> bool {
     x == y

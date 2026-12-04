@@ -8,12 +8,15 @@
 mod check;
 mod cnf;
 mod index;
+mod dtree;
+mod proof;
+mod resolution;
 mod search;
 mod store;
 mod tptp;
 mod translate;
+mod unify;
 
-use rustc_hash::FxHashSet;
 use std::path::{Path, PathBuf};
 use std::io::Write;
 use std::process::ExitCode;
@@ -21,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use search::{Options, Outcome, Proof, Search, Step};
-use store::{FId, FNode, Store, TermId};
+use store::Store;
 
 struct Args {
     file: PathBuf,
@@ -34,8 +37,38 @@ struct Args {
     max_weight: u32,
     trace: bool,
     age_ratio: usize,
-    /// One strategy per entry: does it expand literals cheapest first?
-    queues: Vec<bool>,
+    /// The strategies run side by side.
+    strategies: Vec<Strategy>,
+    /// Relative share of the time of each strategy (default: equal).
+    shares: Vec<f64>,
+    /// Threads; strategy k runs on thread k mod cores.
+    cores: usize,
+    res_max_weight: u32,
+    /// Only print the problem back, includes expanded and fully parenthesized.
+    print_tptp: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strategy {
+    /// Inst-Gen, literals expanded in the order they were selected
+    Fifo,
+    /// Inst-Gen, literals expanded cheapest first
+    Cost,
+    /// resolution finds the critical instances: positive resolution
+    Res,
+    /// the same with set-of-support resolution, from the goal
+    Sos,
+}
+
+impl Strategy {
+    fn name(self) -> &'static str {
+        match self {
+            Strategy::Fifo => "fifo",
+            Strategy::Cost => "cost",
+            Strategy::Res => "res",
+            Strategy::Sos => "sos",
+        }
+    }
 }
 
 fn usage() -> ! {
@@ -45,8 +78,14 @@ fn usage() -> ! {
          \x20 --batch N             most instances added between two SAT calls (default 2048)\n\
          \x20 --age-ratio N         cheapest candidates taken per oldest one (default 1)\n\
          \x20 --max-weight N        largest witness term considered (default 400)\n\
-         \x20 --queue LIST          order in which new literals are expanded: fifo, cost, or\n\
-         \x20                       both as fifo,cost to run the two side by side (default)\n\
+         \x20 --strategies LIST     strategies run side by side, among fifo, cost, res\n\
+         \x20                       and sos (default fifo,cost,res,sos)\n\
+         \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)\n\
+         \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
+         \x20                       strategies of a thread share it (default 1)\n\
+         \x20 --res-max-weight N    heaviest clause kept by res and sos (default 100)\n\
+         \x20 --print-tptp          print the problem, includes expanded and fully\n\
+         \x20                       parenthesized, and stop\n\
          \x20 --tptp-root DIR       where include() files are looked up (also $TPTP)\n\
          \x20 --no-certify          do not re-check the propositional refutation\n\
          \x20 --no-proof            do not print the proof\n\
@@ -68,7 +107,11 @@ fn parse_args() -> Args {
         max_weight: 400,
         trace: false,
         age_ratio: 1,
-        queues: vec![false, true],
+        strategies: vec![Strategy::Fifo, Strategy::Cost, Strategy::Res, Strategy::Sos],
+        shares: Vec::new(),
+        cores: 1,
+        res_max_weight: 100,
+        print_tptp: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut file = None;
@@ -88,16 +131,24 @@ fn parse_args() -> Args {
             "-v" | "--verbose" => a.verbose = true,
             "--trace" => a.trace = true,
             "--age-ratio" => a.age_ratio = val(&mut i).parse().unwrap_or_else(|_| usage()),
-            "--queue" => {
-                a.queues = val(&mut i)
+            "--strategies" => {
+                a.strategies = val(&mut i)
                     .split(',')
                     .map(|q| match q {
-                        "fifo" => false,
-                        "cost" => true,
+                        "fifo" => Strategy::Fifo,
+                        "cost" => Strategy::Cost,
+                        "res" => Strategy::Res,
+                        "sos" => Strategy::Sos,
                         _ => usage(),
                     })
                     .collect()
             }
+            "--shares" => {
+                a.shares = val(&mut i).split(',').map(|x| x.parse().unwrap_or_else(|_| usage())).collect();
+            }
+            "--cores" => a.cores = val(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--print-tptp" => a.print_tptp = true,
+            "--res-max-weight" => a.res_max_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "-h" | "--help" => usage(),
             s if s.starts_with('-') => {
                 eprintln!("unknown option {}", s);
@@ -110,80 +161,6 @@ fn parse_args() -> Args {
     a.file = file.unwrap_or_else(|| usage());
     a.batch = a.batch.max(1);
     a
-}
-
-/// Epsilon types mentioned by the given formulas, closed under nesting.
-fn used_types(st: &Store, roots: &[FId]) -> Vec<u32> {
-    fn term(st: &Store, t: TermId, seen: &mut FxHashSet<TermId>, types: &mut FxHashSet<u32>, todo: &mut Vec<FId>) {
-        if !seen.insert(t) {
-            return;
-        }
-        if let Some(k) = st.eps_type(t) {
-            if types.insert(k) {
-                todo.push(st.types[k as usize].body);
-            }
-        }
-        for &a in st.args(t) {
-            term(st, a, seen, types, todo);
-        }
-    }
-    let mut types = FxHashSet::default();
-    let mut seen_t = FxHashSet::default();
-    let mut seen_f = FxHashSet::default();
-    let mut todo: Vec<FId> = roots.to_vec();
-    while let Some(f) = todo.pop() {
-        if !seen_f.insert(f) {
-            continue;
-        }
-        match &st.forms[f as usize] {
-            FNode::True | FNode::False => {}
-            FNode::Atom(a) => {
-                for &t in st.atoms[*a as usize].args.iter() {
-                    term(st, t, &mut seen_t, &mut types, &mut todo);
-                }
-            }
-            FNode::Not(a) => todo.push(*a),
-            FNode::And(xs) | FNode::Or(xs) => todo.extend(xs.iter().copied()),
-            FNode::Imp(a, b) | FNode::Iff(a, b) => {
-                todo.push(*a);
-                todo.push(*b);
-            }
-        }
-    }
-    let mut v: Vec<u32> = types.into_iter().collect();
-    v.sort_unstable();
-    v
-}
-
-fn print_proof(st: &Store, name: &str, inputs: &[translate::Input], proof: &Proof) {
-    let mut roots: Vec<FId> = inputs.iter().map(|i| i.form).collect();
-    roots.extend(proof.core.iter().map(|c| c.2));
-    println!("% SZS output start Proof for {}", name);
-    println!("% Epsilon types (X0 is bound, X1..Xn are parameters):");
-    for k in used_types(st, &roots) {
-        println!("%   {}", st.show_type(k));
-    }
-    println!("% Translated refutation set:");
-    for i in inputs {
-        let role = match i.role {
-            tptp::Role::Axiom => "axiom",
-            tptp::Role::NegatedConjecture => "negated_conjecture",
-            tptp::Role::Conjecture => "negated_conjecture", // the conjecture, negated
-        };
-        println!("input({}, {}, {}).", i.name, role, st.show_form(i.form));
-    }
-    println!("% Critical instances A(t) => A(eps x. A), {} of {} generated:", proof.core.len(), proof.total_instances);
-    for (n, &(e, t, f)) in proof.core.iter().enumerate() {
-        println!("critical(c{}, eps({}), witness({}), {}).", n + 1, st.show_term(e), st.show_term(t), st.show_form(f));
-    }
-    match proof.checked {
-        Some(l) => println!(
-            "% Propositional refutation: {} clauses, checked by reverse unit propagation ({} lemmas).",
-            proof.clauses, l
-        ),
-        None => println!("% Propositional refutation: reported by the SAT solver, not independently checked."),
-    }
-    println!("% SZS output end Proof for {}", name);
 }
 
 /// Set once a final status is being printed.
@@ -220,6 +197,12 @@ fn main() -> ExitCode {
         println!("% {}", e);
         return ExitCode::from(3);
     }
+    if args.print_tptp {
+        for s in &loader.statements {
+            println!("{}", tptp::show_statement(s));
+        }
+        return ExitCode::SUCCESS;
+    }
     let mut st = Store::new();
     let (inputs, has_conjecture) = match translate::translate(&mut st, &loader.statements) {
         Ok(x) => x,
@@ -231,59 +214,206 @@ fn main() -> ExitCode {
     };
     let translate_ms = start.elapsed().as_millis();
 
-    // the strategies run side by side, each with its own copy of the
-    // store; the one that has used the least time takes the next round
-    let strategies: Vec<Options> = args
-        .queues
+    // every strategy works on its own copy of the store
+    let opts: Vec<Options> = args
+        .strategies
         .iter()
-        .map(|&cost_queue| Options {
+        .map(|&s| Options {
             batch: args.batch,
             deadline,
             certify: args.certify,
             max_weight: args.max_weight,
             trace: args.trace,
             age_ratio: args.age_ratio,
-            cost_queue,
+            cost_queue: s == Strategy::Cost,
+            resolution: s == Strategy::Res || s == Strategy::Sos,
+            res_sos: s == Strategy::Sos,
+            res_max_weight: args.res_max_weight,
         })
         .collect();
     let mut stores = vec![st];
-    while stores.len() < strategies.len() {
+    while stores.len() < opts.len() {
         let copy = stores[0].clone();
         stores.push(copy);
     }
-    let (winner, outcome, proof, stats, natoms, nclauses, pool) = {
+    // the resolution strategies clausify their own copy of the input
+    let mut lifted: Vec<Option<Vec<translate::Lifted>>> = Vec::new();
+    for (k, st) in stores.iter_mut().enumerate() {
+        lifted.push(if opts[k].resolution { translate::lift(st, &loader.statements).ok() } else { None });
+    }
+    let ctx = Ctx {
+        args: &args,
+        name: &name,
+        statements: &loader.statements,
+        inputs: &inputs,
+        opts: &opts,
+        has_conjecture,
+        start,
+        translate_ms,
+    };
+
+    // strategy k runs on thread k mod cores
+    let cores = args.cores.clamp(1, opts.len());
+    let mut groups: Vec<Group> = (0..cores).map(|_| (Vec::new(), Vec::new(), Vec::new())).collect();
+    for (k, (st, l)) in stores.iter_mut().zip(lifted).enumerate() {
+        let g = &mut groups[k % cores];
+        g.0.push(k);
+        g.1.push(st);
+        g.2.push(l);
+    }
+    let code = if cores == 1 {
+        let (members, mut refs, lifted) = groups.pop().unwrap();
+        run_group(&ctx, &members, &mut refs, lifted)
+    } else {
+        std::thread::scope(|sc| {
+            for (members, mut refs, lifted) in groups {
+                let ctx = &ctx;
+                sc.spawn(move || {
+                    // the first thread with an answer prints it and ends the process
+                    if let Some(code) = run_group(ctx, &members, &mut refs, lifted) {
+                        std::process::exit(code as i32);
+                    }
+                });
+            }
+        });
+        None
+    };
+    match code {
+        Some(c) => ExitCode::from(c),
+        // every strategy stopped without an answer
+        None => ExitCode::from(report(&ctx, 0, &stores[0], Finish::stopped()).unwrap_or(1)),
+    }
+}
+
+/// The strategies of one thread: their numbers, stores and lifted inputs.
+type Group<'a> = (Vec<usize>, Vec<&'a mut Store>, Vec<Option<Vec<translate::Lifted>>>);
+
+/// What all the strategies share.
+struct Ctx<'a> {
+    args: &'a Args,
+    name: &'a str,
+    statements: &'a [tptp::Statement],
+    inputs: &'a [translate::Input],
+    opts: &'a [Options],
+    has_conjecture: bool,
+    start: Instant,
+    translate_ms: u128,
+}
+
+/// The state of the strategy that ended the run.
+struct Finish {
+    outcome: Outcome,
+    /// Every strategy stopped without an answer.
+    stopped: bool,
+    proof: Option<Proof>,
+    stats: search::Stats,
+    natoms: usize,
+    nclauses: usize,
+    pool: usize,
+    res_stats: Option<String>,
+}
+
+impl Finish {
+    fn of(s: &mut Search, outcome: Outcome, res_stats: Option<String>) -> Finish {
+        let proof = if outcome == Outcome::Proved { Some(s.proof()) } else { None };
+        Finish {
+            outcome,
+            stopped: false,
+            proof,
+            stats: std::mem::take(&mut s.stats),
+            natoms: s.natoms(),
+            nclauses: s.nclauses(),
+            pool: s.pool_size(),
+            res_stats,
+        }
+    }
+
+    fn stopped() -> Finish {
+        Finish {
+            outcome: Outcome::Saturated,
+            stopped: true,
+            proof: None,
+            stats: Default::default(),
+            natoms: 0,
+            nclauses: 0,
+            pool: 0,
+            res_stats: None,
+        }
+    }
+}
+
+/// Runs a group of strategies on this thread, each on its own store: the
+/// strategy furthest behind its share of the time takes the next step.
+/// Prints the answer of the first one that ends and returns the exit code;
+/// None if every strategy stopped without an answer, or if someone else
+/// (another thread, the watchdog) prints the answer.
+fn run_group(
+    ctx: &Ctx,
+    members: &[usize],
+    stores: &mut [&mut Store],
+    mut lifted: Vec<Option<Vec<translate::Lifted>>>,
+) -> Option<u8> {
+    let share = |k: usize| ctx.args.shares.get(k).copied().filter(|&x| x > 0.0).unwrap_or(1.0);
+    let (i, fin) = {
         let mut searches: Vec<Search> =
-            stores.iter_mut().zip(&strategies).map(|(st, opts)| Search::new(st, &inputs, opts)).collect();
-        for s in searches.iter_mut() {
-            s.start();
+            stores.iter_mut().zip(members).map(|(st, &k)| Search::new(&mut **st, ctx.inputs, &ctx.opts[k])).collect();
+        let mut alive = vec![true; searches.len()];
+        for (i, s) in searches.iter_mut().enumerate() {
+            if ctx.opts[members[i]].resolution {
+                alive[i] = match lifted[i].take() {
+                    Some(l) => s.set_resolution(l),
+                    None => false,
+                };
+            }
+            if alive[i] {
+                s.start();
+            }
         }
         let mut used = vec![Duration::ZERO; searches.len()];
-        let (w, outcome) = loop {
-            let i = (0..searches.len()).min_by_key(|&i| used[i]).unwrap();
+        let (i, outcome) = loop {
+            let Some(i) = (0..searches.len()).filter(|&i| alive[i]).min_by(|&i, &j| {
+                (used[i].as_secs_f64() / share(members[i])).total_cmp(&(used[j].as_secs_f64() / share(members[j])))
+            }) else {
+                return None;
+            };
             let t = Instant::now();
             let r = searches[i].step();
             used[i] += t.elapsed();
-            if let Step::Done(o) = r {
-                break (i, o);
+            match r {
+                Step::Continue => {}
+                Step::Done(o) => break (i, o),
+                Step::Stopped => alive[i] = false,
             }
         };
-        let proof = if outcome == Outcome::Proved { Some(searches[w].proof()) } else { None };
-        let s = &mut searches[w];
-        (w, outcome, proof, std::mem::take(&mut s.stats), s.natoms(), s.nclauses(), s.pool_size())
+        // the resolution statistics of the winner, else of the first
+        // resolution strategy of the group
+        let res_stats = searches[i]
+            .res_stats()
+            .or_else(|| searches.iter().find_map(|s| s.res_stats()))
+            .map(|r| format!("{:?}", r));
+        (i, Finish::of(&mut searches[i], outcome, res_stats))
     };
-    let st = &stores[winner];
+    report(ctx, members[i], stores[i], fin)
+}
 
-    // from here on the result is ours to print
+/// Prints the answer and returns the exit code, unless someone else
+/// already prints one.
+fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
+    let (args, name) = (ctx.args, ctx.name);
     let _lock = std::io::stdout().lock();
     if DONE.swap(true, Ordering::SeqCst) {
-        return ExitCode::from(1);
+        return None;
     }
-    match outcome {
+    match f.outcome {
         Outcome::Proved => {
-            println!("% SZS status {} for {}", if has_conjecture { "Theorem" } else { "Unsatisfiable" }, name);
+            println!("% SZS status {} for {}", if ctx.has_conjecture { "Theorem" } else { "Unsatisfiable" }, name);
             if args.proof {
-                print_proof(&st, &name, &inputs, proof.as_ref().unwrap());
+                proof::print(st, name, ctx.statements, ctx.inputs, f.proof.as_ref().unwrap());
             }
+        }
+        Outcome::Saturated if f.stopped => {
+            println!("% SZS status GaveUp for {}", name);
+            println!("% Every strategy stopped without a proof.");
         }
         Outcome::Saturated => {
             println!("% SZS status GaveUp for {}", name);
@@ -292,13 +422,20 @@ fn main() -> ExitCode {
         Outcome::Timeout => println!("% SZS status Timeout for {}", name),
     }
     if args.verbose {
-        let p = proof.as_ref();
+        let p = f.proof.as_ref();
+        let stats = &f.stats;
+        let cores = args.cores.clamp(1, args.strategies.len());
         println!(
-            "% strategy: {} queue, {} of {} run side by side",
-            if args.queues[winner] { "cost" } else { "fifo" },
+            "% strategy: {}, {} of {} run side by side on {} thread{}",
+            args.strategies[winner].name(),
             winner + 1,
-            args.queues.len()
+            args.strategies.len(),
+            cores,
+            if cores > 1 { "s" } else { "" }
         );
+        if let Some(r) = &f.res_stats {
+            println!("% resolution: {}", r);
+        }
         println!(
             "% stats: rounds {} instances {} core {} schemas {} insts {} types {} atoms {} clauses {} terms {}",
             stats.rounds,
@@ -307,8 +444,8 @@ fn main() -> ExitCode {
             stats.schemas,
             stats.insts,
             st.types.len(),
-            natoms,
-            nclauses,
+            f.natoms,
+            f.nclauses,
             st.terms.len()
         );
         println!(
@@ -316,14 +453,14 @@ fn main() -> ExitCode {
             stats.conflicts,
             stats.scanned,
             stats.specialized,
-            pool,
+            f.pool,
             stats.unifications,
             p.map_or("-".to_string(), |p| p.checked.map_or("no".into(), |l| format!("yes({})", l)))
         );
         println!(
             "% time(ms): total {} translate {} sat {} select {} (variants {} literals {} conflicts {}) add {} certify {}",
-            start.elapsed().as_millis(),
-            translate_ms,
+            ctx.start.elapsed().as_millis(),
+            ctx.translate_ms,
             stats.sat_ms,
             stats.select_ms,
             stats.variant_ms,
@@ -332,8 +469,6 @@ fn main() -> ExitCode {
             stats.add_ms,
             stats.certify_ms
         );
-    }
-    if args.verbose {
         println!(
             "% time(ms) adding: critical {} encode {} register {} variants {} schemas {}",
             stats.t_crit / 1_000_000,
@@ -343,9 +478,6 @@ fn main() -> ExitCode {
             stats.t_schema / 1_000_000
         );
     }
-    if outcome == Outcome::Proved {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
+    let _ = std::io::stdout().flush();
+    Some(if f.outcome == Outcome::Proved { 0 } else { 1 })
 }
