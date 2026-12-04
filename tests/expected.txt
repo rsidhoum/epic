@@ -5,7 +5,9 @@ alpha.p                      Theorem
 chain.p                      Theorem
 clauses.p                    Unsatisfiable
 drinker.p                    Theorem
+eps-alpha.p                  Theorem
 eps-critical.p               Theorem
+eps-intensional.p            GaveUp
 eps-nested.p                 Theorem
 eps-witness.p                Theorem
 equality.p                   Inappropriate

@@ -207,12 +207,12 @@ TPTP problems (234 proved in 5 s on one core) all pass `--structure`.
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 44
+terms) and every problem in `examples/` against `tests/expected.txt`: 46
 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up, raw epsilon inputs, and inputs that must be
 rejected. Every proof must be a well-formed derivation with a re-checked
 refutation. The 36 proofs of the examples without raw epsilon terms also
-pass `tools/check-proof.py` with Vampire 5.0.1 (the other three use `@+`,
+pass `tools/check-proof.py` with Vampire 5.0.1 (the other four use `@+`,
 which FOF provers do not read).
 
 ## Results
@@ -301,6 +301,69 @@ E 3.5.1 75, iProver 3.9.4 64 (63), Prover9 2026-6A 50, Prover9 1109a 23
   ones.
 - Most of the FOF division has equality: CASC-30 had 400 FEQ problems,
   of which Prover9 proves 113 in 30 s, iProver 152 and Vampire 317.
+
+## Questions
+
+**Which strategy is best?** None everywhere. On the CASC problems the
+resolution strategies find most proofs (`res` and `sos`: 56 of the 58 J13
+proofs with `--cores 4`), but each of the four solves problems that the
+others miss: the model-guided `fifo` and `cost` disagree on the order of
+expansion, and `res` (forward from the axioms) and `sos` (backward from the
+goal) complement each other. Running all four is the best setting when
+there are cores for them. On one core they share the time, and the split
+costs problems: some that `res` alone proves in 6 to 18 s are lost in 30 s.
+With `--cores 4` nothing is lost, and CASC gives each problem all the cores
+of its CPU.
+
+**Is resolution a second prover?** No: it only proposes witnesses. A
+resolution refutation is not the proof; its substitutions become critical
+formulas `A(t) => A(e)`, the SAT solver decides whether they refute the
+translation, and the proof is that propositional refutation, whichever
+strategy found the instances. In practice resolution does much of the
+first-order search on these problems, and the epsilon calculus gives the
+form of the proof and its certificate.
+
+**Are the proofs short?** Not in the sense of the epsilon calculus. Its
+proofs can be much shorter than cut-free ones because critical formulas
+with complex epsilon terms act like lemmas. epic's proof is a set of ground
+critical instances and a propositional refutation: in size, a Herbrand
+disjunction, like the certificate of an instance-based prover. The epsilon
+terms only name witnesses, compactly when shared. Most CASC proofs are
+small (half under 41 KB), but nested epsilon terms are large, and the
+single-axiom LCL proofs take tens of megabytes; resolution provers print
+their refutations, which are usually far shorter.
+
+**Can epic check proofs?** Its own, cheaply and without a first-order
+prover: each critical instance is syntactically an instance of its type,
+each translation is a function of its input formula, and the rest is a
+propositional refutation, which the built-in RUP checker already verifies.
+A checker of that kind would be faster and more trustworthy than
+`tools/check-proof.py`, which asks Vampire to prove every step, hard ones
+included (LCL688+1.001). Checking other provers' TSTP derivations, step by
+step as GDV does, needs a strong first-order prover with equality for each
+step; Vampire or E fit that better.
+
+**Does epic help with native epsilon formulas?** Yes. A formula with
+epsilon terms, `p(@+[X] : ~ p(X)) => p(@+[X] : p(X))` (`eps-witness.p`),
+is not FOF: FOF provers do not read `@+`, and Vampire 5.0.1 refuses it in
+THF too ("Vampire HOL cannot parse definite and indefinite description
+operators"). By hand, each epsilon term would become a fresh function of
+its free variables with its choice axiom `(? [X] : A) => A[X := f(..)]`.
+That is what epic does internally and prints in its proofs, nested terms
+and bound variables inside epsilon terms included, so the user writes the
+epsilon formula itself and gets an epsilon proof back: critical formulas
+and a propositional refutation.
+
+It does not add expressive power over first-order logic: with the choice
+axioms, every such problem is equisatisfiable with a FOF one (that is the
+first epsilon theorem at work). The semantics is that of the intensional
+epsilon calculus: alpha-equivalent terms are the same term
+(`eps-alpha.p`), but `@+[X] : (p(X) & q(X))` and `@+[X] : (q(X) & p(X))`
+are different terms, so `r(e1) <=> r(e2)` is not valid and epic gives up
+(`eps-intensional.p`). The extensional calculus, where terms with
+equivalent bodies are equal, needs equality, which epic does not have. The
+choice operator of higher-order logic (TPTP `@+` in THF) is extensional,
+so a higher-order prover that reads it answers a different question.
 
 ## Limitations and next steps
 
