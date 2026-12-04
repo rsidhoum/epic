@@ -93,8 +93,9 @@ fn usage() -> ! {
          \x20                       sos, mix and epr (default mix,sos,res, then cost\n\
          \x20                       and fifo when there are cores to spare: one per\n\
          \x20                       core, at most 5; epr first on function-free\n\
-         \x20                       problems)\n\
-         \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)\n\
+         \x20                       problems, where it can also answer Satisfiable)\n\
+         \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default\n\
+         \x20                       equal, but 3 for epr in the default portfolio)\n\
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
          \x20                       strategies of a thread share it (default: one per\n\
          \x20                       strategy, at most the cores available)\n\
@@ -200,6 +201,13 @@ fn portfolio(a: &mut Args, flat: bool) {
         let n = if a.cores > 0 { a.cores } else { avail }.clamp(3, PORTFOLIO.len());
         if flat {
             a.strategies.push(Strategy::Epr);
+            // on a thread it shares, epr gets 3 times the time of each other
+            // strategy (one core, epr,mix,sos,res with shares 1, 3, 9:
+            // CNF_UNS_EPR_NEQ 423, 429, 423 of 535 at 5 s; CASC-30 EPU 24,
+            // 27, 28 of 100 at 30 s; epr alone 406 and 34)
+            if a.shares.is_empty() {
+                a.shares = vec![3.0];
+            }
         }
         a.strategies.extend_from_slice(&PORTFOLIO[..n]);
     }
@@ -263,7 +271,11 @@ fn main() -> ExitCode {
     }
     // equality is an ordinary predicate with its axioms (not in --print-tptp,
     // which prints the problem as given)
-    if tptp::uses_equality(&loader.statements) {
+    let uses_eq = tptp::uses_equality(&loader.statements);
+    // numbers are interpreted in TPTP (1 != 2), not here: no Satisfiable
+    // answer when they meet equality
+    let numbers = uses_eq && tptp::has_numbers(&loader.statements);
+    if uses_eq {
         let ax = tptp::equality_axioms(&loader.statements);
         loader.statements.extend(ax);
     }
@@ -276,6 +288,7 @@ fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    let sat_answer = !st.per_occurrence && !numbers;
     let flat = args.strategies.is_empty() && flat_problem(&st, &loader.statements);
     portfolio(&mut args, flat);
     let args = args;
@@ -300,6 +313,7 @@ fn main() -> ExitCode {
             lemma_lits: args.lemma_lits,
             mix_hints: args.mix_hints,
             ground: s == Strategy::Epr,
+            sat_answer,
         })
         .collect();
     let mut stores = vec![st];
@@ -374,8 +388,6 @@ struct Ctx<'a> {
 /// The state of the strategy that ended the run.
 struct Finish {
     outcome: Outcome,
-    /// Every strategy stopped without an answer.
-    stopped: bool,
     proof: Option<Proof>,
     stats: search::Stats,
     natoms: usize,
@@ -389,7 +401,6 @@ impl Finish {
         let proof = if outcome == Outcome::Proved { Some(s.proof()) } else { None };
         Finish {
             outcome,
-            stopped: false,
             proof,
             stats: std::mem::take(&mut s.stats),
             natoms: s.natoms(),
@@ -402,7 +413,6 @@ impl Finish {
     fn stopped() -> Finish {
         Finish {
             outcome: Outcome::Saturated,
-            stopped: true,
             proof: None,
             stats: Default::default(),
             natoms: 0,
@@ -497,13 +507,13 @@ fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
                 proof::print(st, name, ctx.statements, ctx.inputs, f.proof.as_ref().unwrap());
             }
         }
-        Outcome::Saturated if f.stopped => {
-            println!("% SZS status GaveUp for {}", name);
-            println!("% Every strategy stopped without a proof.");
+        Outcome::Satisfiable => {
+            println!("% SZS status {} for {}", if ctx.has_conjecture { "CounterSatisfiable" } else { "Satisfiable" }, name);
+            println!("% Inst-Gen on the clauses (epr) is saturated: no selected literals conflict, so the clauses have a model.");
         }
         Outcome::Saturated => {
             println!("% SZS status GaveUp for {}", name);
-            println!("% No conflict left for the propositional model: no critical instance found.");
+            println!("% Every strategy stopped without an answer.");
         }
         Outcome::Timeout => println!("% SZS status Timeout for {}", name),
     }
@@ -571,5 +581,5 @@ fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
         );
     }
     let _ = std::io::stdout().flush();
-    Some(if f.outcome == Outcome::Proved { 0 } else { 1 })
+    Some(if matches!(f.outcome, Outcome::Proved | Outcome::Satisfiable) { 0 } else { 1 })
 }

@@ -1,12 +1,16 @@
 # file                       expected SZS status   [options]
 # Every Theorem/Unsatisfiable answer must also carry an RUP-checked refutation.
-# GaveUp is the right answer for a non-theorem: epic never claims a countermodel.
+# GaveUp is the right answer for a non-theorem, except on function-free
+# problems, where a saturated epr answers Satisfiable or CounterSatisfiable.
 alpha.p                      Theorem
 chain.p                      Theorem
 clauses.p                    Unsatisfiable
 drinker.p                    Theorem
+distinct-objects.p           Theorem
 epr.p                        Unsatisfiable        --strategies epr
-epr-sat.p                    GaveUp               --strategies epr
+epr-sat.p                    Satisfiable          --strategies epr
+epr-countersat.p             CounterSatisfiable
+epr-countersat-eq.p          CounterSatisfiable
 eps-alpha.p                  Theorem
 eps-critical.p               Theorem
 eps-intensional.p            GaveUp
@@ -21,10 +25,11 @@ equality.p                   Theorem
 equality-congruence.p        Theorem
 invalid-alternation.p        GaveUp
 nested.p                     Theorem
+numbers-equality.p           GaveUp               --strategies epr
 new-atom.p                   Theorem
 propositional.p              Theorem
 typed.p                      Inappropriate
-unconstrained.p              GaveUp
+unconstrained.p              CounterSatisfiable
 valid-alternation.p          Theorem
 worked.p                     Theorem
 pelletier/p18.p              Theorem
@@ -51,7 +56,7 @@ pelletier/p39.p              Theorem
 pelletier/p40.p              Theorem
 pelletier/p41.p              Theorem
 pelletier/p42.p              Theorem
-pelletier/p43-nonthm.p       GaveUp
+pelletier/p43-nonthm.p       CounterSatisfiable
 pelletier/p44.p              Theorem
 pelletier/p45.p              Theorem
 pelletier/p46.p              Theorem

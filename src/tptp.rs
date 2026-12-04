@@ -698,12 +698,67 @@ pub fn uses_equality(statements: &[Statement]) -> bool {
     statements.iter().any(|s| form(&s.form))
 }
 
+/// Calls `g` on every term of `f`, subterms and the terms inside epsilon
+/// terms included.
+fn each_term(f: &PForm, g: &mut dyn FnMut(&PTerm)) {
+    fn term(t: &PTerm, g: &mut dyn FnMut(&PTerm)) {
+        g(t);
+        match t {
+            PTerm::Var(_) => {}
+            PTerm::App(_, args) => args.iter().for_each(|a| term(a, g)),
+            PTerm::Eps(_, b) => each_term(b, g),
+        }
+    }
+    match f {
+        PForm::True | PForm::False => {}
+        PForm::Eq(a, b) => {
+            term(a, g);
+            term(b, g);
+        }
+        PForm::Atom(_, args) => args.iter().for_each(|a| term(a, g)),
+        PForm::Not(a) => each_term(a, g),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| each_term(x, g)),
+        PForm::Imp(a, b) | PForm::Iff(a, b) => {
+            each_term(a, g);
+            each_term(b, g);
+        }
+        PForm::Forall(_, b) | PForm::Exists(_, b) => each_term(b, g),
+    }
+}
+
+/// Is `name` a number (the lexer keeps numbers as constants)?
+fn is_number(name: &str) -> bool {
+    let b = name.as_bytes();
+    match b.first() {
+        Some(c) if c.is_ascii_digit() => true,
+        Some(b'-' | b'+') => b.get(1).is_some_and(|c| c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// Does a number occur as a term? TPTP interprets numbers as themselves
+/// (`1 != 2` is implicit), and epic does not: arithmetic is out of scope.
+/// Such a problem with equality may lack axioms, so `epr` must not call it
+/// satisfiable.
+pub fn has_numbers(statements: &[Statement]) -> bool {
+    let mut found = false;
+    for s in statements {
+        each_term(&s.form, &mut |t| {
+            if let PTerm::App(f, args) = t {
+                found |= args.is_empty() && is_number(f);
+            }
+        });
+    }
+    found
+}
+
 /// The equality axioms for the symbols of `statements`, which then read
 /// `=` as an ordinary predicate: reflexivity, symmetry, transitivity, and
 /// congruence for every function and predicate symbol, one axiom per
 /// argument position (narrow clauses are cheaper here than one wide one);
-/// and, for the epsilon terms of the input, the epsilon-equality formulas
-/// (`eps_equality`).
+/// for each pair of distinct objects (`"Apple"`, interpreted as themselves
+/// in TPTP), their inequality; and, for the epsilon terms of the input, the
+/// epsilon-equality formulas (`eps_equality`).
 pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
     use std::collections::BTreeMap;
     fn term(t: &PTerm, funs: &mut BTreeMap<String, usize>, preds: &mut BTreeMap<String, usize>) {
@@ -792,6 +847,24 @@ pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
                 PForm::Atom(p.clone(), b),
             );
             out.push(("pred", all(&vs, body)));
+        }
+    }
+    // "Apple" != "Microsoft" is implicit in TPTP
+    let mut distinct = std::collections::BTreeSet::new();
+    for s in statements {
+        each_term(&s.form, &mut |t| {
+            if let PTerm::App(f, args) = t {
+                if args.is_empty() && f.starts_with('"') {
+                    distinct.insert(f.clone());
+                }
+            }
+        });
+    }
+    let distinct: Vec<String> = distinct.into_iter().collect();
+    for (i, a) in distinct.iter().enumerate() {
+        for b in &distinct[i + 1..] {
+            let ne = PForm::Not(Box::new(eq(PTerm::App(a.clone(), vec![]), PTerm::App(b.clone(), vec![]))));
+            out.push(("distinct", ne));
         }
     }
     for f in eps_equality(statements) {

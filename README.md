@@ -1,7 +1,7 @@
 # epic — a SAT-based prover for the epsilon calculus
 
 `epic` proves first-order problems (TPTP FOF and CNF; equality through its
-axioms, see below) by
+axioms, see below), and recognizes some satisfiable function-free ones, by
 translating them into **quantifier-free epsilon formulas** and searching for
 the **critical instances** that make them propositionally unsatisfiable. The
 input may also contain epsilon terms directly, written with the TPTP choice
@@ -143,8 +143,17 @@ their most general unifier gives the two instances to add. When the
 instances become unsatisfiable, those of the unsatisfiable core, grounded
 the same way, turn into critical formulas exactly as a resolution
 refutation's ground instances do, and the main solver and the checker take
-them from there. When no conflict is left, the clauses are satisfiable and
-`epr` stops (epic still gives no answer). The solver prefers false
+them from there. When no conflict is left, the clauses are satisfiable:
+every instance selects a literal true in a model of the grounded
+instances, and every conflict between selected literals has its instances
+made, which is Inst-Gen's saturation (Ganzinger and Korovin). The clauses
+are the clausal form of the problem, with Skolem constants for the
+epsilon terms of existential force, so epic answers **Satisfiable**
+(**CounterSatisfiable** when there is a conjecture), without printing the
+model. Not on raw epsilon input, where the clauses do not carry all that
+the input's own epsilon terms ask of a model, nor on a problem with
+numbers and equality (TPTP interprets numbers, so `1 != 2` is implicit,
+and arithmetic is out of scope here). The solver prefers false
 (CaDiCaL's `phase` 0), so models are near-minimal and clauses mostly
 select negative literals: on the 100 EPU problems of CASC-30 (30 s, `epr`
 alone) that gives 29 proofs, against 18 with the default. Conflicts are found when a
@@ -164,14 +173,23 @@ the problem, and the first proof wins. By default they are `mix`, `sos`
 and `res`, plus `cost` and then `fifo` when there are cores to spare (at
 most five), each on a thread of its own, up to the number of cores. On a
 problem whose clauses are function-free, `epr` comes first, on a thread of
-its own as well (the check clausifies the problem once more). That
+its own as well (the check clausifies the problem once more), and where it
+shares a thread it gets three times the time of each other strategy. That
 is the order of what each adds on TPTP (5 s, each strategy alone): `mix`
 solves 2277 problems, `sos` adds 102, `res` 56, `cost` 7 and `fifo` 2.
 (`fifo` and `res` are both inside `mix`, so on their own they add little.
 `sos` is the one that works backward from the goal.) With `--cores N`,
 strategy k runs on thread k mod N; strategies that share a thread take
 turns, the one furthest behind its share of the time taking the next step
-(`--shares`, equal by default). CASC lets a system use all the cores of its
+(`--shares`, equal by default but 3 for `epr`; one core,
+`epr,mix,sos,res` with `epr`'s share 1, 3 and 9: CNF_UNS_EPR_NEQ 423, 429
+and 423 of 535 at 5 s, CASC-30 EPU 24, 27 and 28 of 100 at 30 s; `epr`
+alone 406 and 34). `epr` alone is no substitute for the portfolio on
+function-free problems: on the 775 TPTP problems where it runs (5 s, one
+core), it proves 641, misses 30 that the portfolio proves (7 of them in
+under a second, by `mix` or `res`, most of the rest SYN8xx that `mix`
+proves in 1 to 5 s) and gains 9. On problems with function symbols it
+stops at once. CASC lets a system use all the cores of its
 CPU (eight in CASC-J13). A spot check on the random 300 equality-free
 problems of the samples (5 s): the defaults on this 16-thread laptop (five
 threads) solve 242, the earlier four strategies on four threads 240, with
@@ -179,9 +197,14 @@ no loss. On one core, `mix`, `sos` and `res` interleaved solve 233 and the
 earlier four 230 (SYN616-1 lost: `fifo` alone proves it in 0.2 s, `mix`
 does not).
 
-If the SAT problem becomes unsatisfiable, the input is refuted. If the
-search runs out of conflicts, it stops with **GaveUp**. epic never claims
-that a formula is not a theorem.
+If the SAT problem becomes unsatisfiable, the input is refuted. If `epr`
+saturates, the problem is satisfiable. If another search runs out of
+conflicts, that proves nothing (the weight bound and the selection make it
+incomplete): it stops, and the other strategies go on. When every strategy
+has stopped, epic answers **GaveUp**; on a problem with function symbols,
+it never claims that a formula is not a theorem. (Until 2026-12-04 the
+first model-guided search to run out of conflicts ended the whole run with
+GaveUp, even while resolution was still working.)
 
 Both run in slices, between the strategies of a thread or, in `mix`, with
 the model rounds. A given clause only queues its inferences (factors,
@@ -224,7 +247,8 @@ epic [options] FILE
                         and fifo when there are cores to spare: one per
                         core, at most 5; epr first on function-free
                         problems)
-  --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)
+  --shares LIST         relative time of each strategy, as 2,1,1,1 (default
+                        equal, but 3 for epr in the default portfolio)
   --cores N             threads; strategy k runs on thread k mod N and the
                         strategies of a thread share it (default: one per
                         strategy, at most the cores available)
@@ -242,7 +266,8 @@ epic [options] FILE
 ```
 
 Output follows the SZS conventions: `Theorem` / `Unsatisfiable` with a proof,
-`GaveUp`, `Timeout`, `Inappropriate` (typed formulas) or
+`Satisfiable` / `CounterSatisfiable` (function-free problems, no model
+printed), `GaveUp`, `Timeout`, `Inappropriate` (typed formulas) or
 `SyntaxError`. The search aims to stop at 95% of the time limit, and the
 answer is printed before the memory of the search is freed (that can take a
 few hundred milliseconds), then the process exits. A watchdog thread prints
@@ -318,12 +343,14 @@ TPTP problems (234 proved in 5 s on one core) all pass `--structure`.
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 54
+terms) and every problem in `examples/` against `tests/expected.txt`: 58
 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
-non-theorems that must give up, raw epsilon inputs (three with equality),
+non-theorems that must give up or, when function-free, be found
+CounterSatisfiable, raw epsilon inputs (three with equality),
 inputs that must be
-rejected, and two function-free clause sets that `epr` alone must refute
-or saturate (a third column of `expected.txt` holds options). Every proof must be a well-formed derivation with a re-checked
+rejected, function-free problems that `epr` must refute or find
+satisfiable, one of them with equality, a distinct-object theorem, and a
+problem with numbers on which `epr` must not answer (a third column of `expected.txt` holds options). Every proof must be a well-formed derivation with a re-checked
 refutation. The 36 proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1 (the other eight use `@+`,
 which FOF provers do not read; they pass `--structure`).
@@ -565,8 +592,11 @@ as all the terms of a quantifier occurrence have the same type.
 - Equality only through its axioms. When a problem has `=`, epic reads it
   as an ordinary predicate and adds reflexivity, symmetry, transitivity and
   congruence for every function and predicate symbol, one axiom per
-  argument position (and, for epsilon terms in the input, the
-  epsilon-equality formulas above). A proof cites them as `introduced(theory(equality),[])`,
+  argument position, the inequality of each pair of distinct objects
+  (`"Apple" != "Microsoft"`, implicit in TPTP; SYO561+1 needs it), and,
+  for epsilon terms in the input, the epsilon-equality formulas above.
+  Numbers are plain constants: `1 != 2`, implicit in TPTP too, is not
+  added (arithmetic is out of scope). A proof cites them as `introduced(theory(equality),[])`,
   and `tools/check-proof.py` checks each one as valid in logic with
   equality. There is no rewriting or paramodulation, so equational problems
   are weak. On 200 random rating-0 FOF/CNF problems with equality (5 s,
@@ -589,4 +619,5 @@ as all the terms of a quantifier occurrence have the same type.
 - Condensed detachment problems (`LCL`) are left to hyperresolution,
   which builds clauses about half as fast as Prover9 (LCL370+2: 240,000
   against 460,000 per second).
-- GaveUp is sound but uninformative: there is no model output.
+- GaveUp is sound but uninformative, and Satisfiable comes only from
+  `epr`, on function-free problems, without a model.

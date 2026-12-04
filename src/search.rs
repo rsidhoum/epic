@@ -75,11 +75,19 @@ pub struct Options {
     pub mix_hints: u64,
     /// Inst-Gen on the clauses of a function-free problem (`epr`, see `ground`).
     pub ground: bool,
+    /// `epr` may answer Satisfiable when it saturates: not on epsilon input,
+    /// whose own epsilon terms ask of a model more than the clauses say, nor
+    /// with numbers and equality, whose implicit axioms (`1 != 2`) epic
+    /// does not add.
+    pub sat_answer: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Proved,
+    /// `epr` is saturated: the clauses, and so the problem, have a model.
+    Satisfiable,
+    /// Every strategy stopped without an answer.
     Saturated,
     Timeout,
 }
@@ -1309,6 +1317,14 @@ impl<'a> Search<'a> {
         let g = self.ground.as_mut().unwrap();
         match g.round(self.st, self.opts.batch) {
             GStatus::Running => Step::Continue,
+            // Inst-Gen saturation (Ganzinger and Korovin): every selected
+            // literal is true in a model of the grounded instances, and every
+            // conflict between selected literals has its instances made, so
+            // the clauses are satisfiable. They are the clausal form of the
+            // refutation set, with Skolem constants for the epsilon terms of
+            // existential force (and the equality axioms are among them), so
+            // the problem is satisfiable too, unless `sat_answer` is off.
+            GStatus::Satisfiable if self.opts.sat_answer => Step::Done(Outcome::Satisfiable),
             GStatus::Satisfiable => Step::Stopped,
             GStatus::Refuted => {
                 let core = g.core(self.st);
@@ -1743,7 +1759,11 @@ impl<'a> Search<'a> {
             if self.res.is_some() && !self.res_stopped {
                 return Step::Continue; // `mix`: resolution goes on
             }
-            return Step::Done(Outcome::Saturated);
+            // no conflict left proves nothing (the weight bound and the
+            // selection make this search incomplete): only this strategy
+            // stops, and the others go on (`epr` may find the problem
+            // satisfiable, resolution may refute it)
+            return Step::Stopped;
         }
         self.stats.add_ms += t0.elapsed().as_millis();
         Step::Continue
