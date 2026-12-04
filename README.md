@@ -392,9 +392,12 @@ fewer records than expanding it at each instance that uses it (its
 choice axioms and chains, and its own expansion at its epsilon terms,
 against the critical instances that its expansions add), and expands the
 others within the steps that use them. On `lemma.p` it expands both
-clauses and gives the flat proof, in one step. The flat form stays the
-default: a checker of flat proofs needs only critical instances and one
-propositional refutation.
+clauses and gives the flat proof, in one step. A proof with lemmas asks
+nothing new of a checker: the critical instances of a lemma's epsilon
+terms have the same form as those of the input's (the lemma's choice
+axiom, applied contrapositively), and its steps are propositional, so all
+its premises together are one propositional refutation, like a flat proof
+with fewer critical instances. The flat form is still the default.
 
 `tools/check-proof.py PROBLEM [PROOF]` checks a proof step by step with
 another prover (Vampire by default, run with `-fde none` so that it does
