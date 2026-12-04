@@ -83,7 +83,15 @@ strategies work this way:
   lemma. When a ground atom of the SAT problem matches a lemma and the model
   makes the lemma false there, the lemma's critical formulas at that instance
   go to the solver, at most 256 a round. So resolution's lemmas correct the
-  model, and the model chooses which instances of them matter.
+  model, and the model chooses which instances of them matter. With
+  `--lemma-lits N`, derived clauses of up to N literals are lemmas too: an
+  instance whose literals are all atoms of the SAT problem, all false in
+  the model, is found by a join over the literals. Unit lemmas are scanned
+  first; the longer ones only when the units give nothing, and their
+  instances do not replace the round's batch. On a sample of 387 problems
+  (5 s), N = 2, 3 and 5 solved between 259 and 264 problems across three
+  variants of the scan, against 264 for units alone. That is within `mix`'s own run-to-run variation: its slices follow
+  measured times, so results depend on machine load. The default is 1.
 
 Both keep Prover9's given-clause discipline: the input clauses first, then
 in every nine picks the oldest clause once, the lightest negative clause
@@ -131,6 +139,7 @@ epic [options] FILE
   --cores N             threads; strategy k runs on thread k mod N and the
                         strategies of a thread share it (default 1)
   --res-max-weight N    heaviest clause kept by res and sos (default 100)
+  --lemma-lits N        mix: longest derived clause used as a lemma (default 1)
   --print-tptp          print the problem, includes expanded and fully
                         parenthesized, and stop
   --tptp-root DIR       where include() files are looked up (also $TPTP)
@@ -445,10 +454,11 @@ as all the terms of a quantifier occurrence have the same type.
   epsilon terms of the rest of the block. They make large proofs too: the
   54-variable clauses of PUZ037-2 nest 54 epsilon types, and its proof
   (162 critical instances) takes 11.5 MB, 8067 term definitions among them.
-- Only `mix` couples resolution and the SAT model, and only through unit
-  lemmas. `res` and `sos` hand the solver just their final refutation.
-  Non-unit lemmas, and a model that chooses resolution's given clause (as
-  iProver does), are untried.
+- Only `mix` couples resolution and the SAT model, through lemmas. Non-unit
+  lemmas showed no gain. `res` and `sos` hand the solver just their final
+  refutation. A model that chooses resolution's given clause (as iProver
+  does) is untried. `mix` is not deterministic: its time slices follow
+  measured durations, so a problem near the limit can go either way.
 - Condensed detachment problems (`LCL`) are left to hyperresolution,
   which builds clauses about half as fast as Prover9 (LCL370+2: 240,000
   against 460,000 per second).

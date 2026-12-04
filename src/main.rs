@@ -44,6 +44,7 @@ struct Args {
     /// Threads; strategy k runs on thread k mod cores.
     cores: usize,
     res_max_weight: u32,
+    lemma_lits: usize,
     /// Only print the problem back, includes expanded and fully parenthesized.
     print_tptp: bool,
 }
@@ -88,6 +89,7 @@ fn usage() -> ! {
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
          \x20                       strategies of a thread share it (default 1)\n\
          \x20 --res-max-weight N    heaviest clause kept by res and sos (default 100)\n\
+         \x20 --lemma-lits N        mix: longest derived clause used as a lemma (default 1)\n\
          \x20 --print-tptp          print the problem, includes expanded and fully\n\
          \x20                       parenthesized, and stop\n\
          \x20 --tptp-root DIR       where include() files are looked up (also $TPTP)\n\
@@ -115,6 +117,7 @@ fn parse_args() -> Args {
         shares: Vec::new(),
         cores: 1,
         res_max_weight: 100,
+        lemma_lits: 1,
         print_tptp: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -154,6 +157,7 @@ fn parse_args() -> Args {
             "--cores" => a.cores = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--print-tptp" => a.print_tptp = true,
             "--res-max-weight" => a.res_max_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--lemma-lits" => a.lemma_lits = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "-h" | "--help" => usage(),
             s if s.starts_with('-') => {
                 eprintln!("unknown option {}", s);
@@ -235,6 +239,7 @@ fn main() -> ExitCode {
             mix: s == Strategy::Mix,
             res_sos: s == Strategy::Sos,
             res_max_weight: args.res_max_weight,
+            lemma_lits: args.lemma_lits,
         })
         .collect();
     let mut stores = vec![st];

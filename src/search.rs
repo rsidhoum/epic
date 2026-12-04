@@ -63,10 +63,12 @@ pub struct Options {
     pub res_max_weight: u32,
     /// Resolution from the goal (set of support).
     pub res_sos: bool,
-    /// Model-guided search and resolution together (`mix`): the unit
-    /// clauses that resolution derives are lemmas, whose instances the
-    /// model contradicts are added as critical formulas.
+    /// Model-guided search and resolution together (`mix`): the clauses
+    /// that resolution derives are lemmas, whose instances the model
+    /// contradicts are added as critical formulas.
     pub mix: bool,
+    /// `mix`: the longest derived clause used as a lemma.
+    pub lemma_lits: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,6 +437,9 @@ pub struct Search<'a> {
     lemmas: Vec<u32>,
     lemma_scan: usize,
     lemma_done: FxHashSet<(u32, Vec<TermId>)>,
+    /// The non-unit lemmas, scanned round-robin from `lemma_cursor`.
+    long_lemmas: Vec<u32>,
+    lemma_cursor: usize,
     last_round: std::time::Duration,
 }
 
@@ -500,6 +505,8 @@ impl<'a> Search<'a> {
             lemmas: Vec::new(),
             lemma_scan: 0,
             lemma_done: FxHashSet::default(),
+            long_lemmas: Vec::new(),
+            lemma_cursor: 0,
             last_round: std::time::Duration::ZERO,
         }
     }
@@ -1352,42 +1359,36 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// `mix`: for each lemma, the ground atoms of the SAT problem that are
-    /// instances of it and false in the model (as the lemma reads them):
-    /// the input instances behind that instance of the lemma are added, as
-    /// critical formulas, which the model must then satisfy.
-    fn lemma_conflicts(&mut self) {
-        let Some(p) = self.res.as_ref() else { return };
-        let new = p.derived_units(self.lemma_scan);
+    /// `mix`: the ground instances of the lemmas that the model makes
+    /// false, each literal an atom of the SAT problem: the input instances
+    /// behind each are added, as critical formulas, which the model must
+    /// then satisfy. Unit lemmas come first, all of them every round; the
+    /// non-unit ones only when the units give nothing, round-robin. Both
+    /// under a budget of match attempts and of new instances per round.
+    /// Whether unit lemmas gave instances.
+    fn lemma_conflicts(&mut self) -> bool {
+        let Some(p) = self.res.as_ref() else { return false };
+        let new = p.derived_lemmas(self.lemma_scan, self.opts.lemma_lits);
         self.lemma_scan = p.nclauses();
         self.stats.lemmas += new.len();
-        self.lemmas.extend(new);
-        const BUDGET: usize = 256;
-        let mut found: Vec<(u32, Vec<TermId>)> = Vec::new();
-        let mut bind: Vec<Option<TermId>> = Vec::new();
-        let mut trail: Vec<u32> = Vec::new();
-        'lemmas: for &c in &self.lemmas {
-            let (pat, sign, nvars) = p.unit(c);
-            let pred = self.st.atoms[pat as usize].pred;
-            let Some(atoms) = self.atoms_by_pred.get(&pred) else { continue };
-            for &a in atoms {
-                if !self.st.atoms[a as usize].ground || self.atom_value(a) == sign {
-                    continue;
-                }
-                let Some(_) = self.enc.atom_var(a) else { continue };
-                bind.clear();
-                bind.resize(nvars as usize, None);
-                trail.clear();
-                if crate::resolution::match_atom(self.st, pat, a, &mut bind, &mut trail) {
-                    let sigma: Vec<TermId> = bind.iter().map(|b| b.unwrap_or(self.bot)).collect();
-                    if self.lemma_done.insert((c, sigma.clone())) {
-                        found.push((c, sigma));
-                        if found.len() >= BUDGET {
-                            break 'lemmas;
-                        }
-                    }
-                }
+        for c in new {
+            if p.lits(c).0.len() == 1 {
+                self.lemmas.push(c);
+            } else {
+                self.long_lemmas.push(c);
             }
+        }
+        const BUDGET: usize = 256;
+        let mut steps: usize = 100_000;
+        let mut found: Vec<(u32, Vec<TermId>)> = Vec::new();
+        let units = std::mem::take(&mut self.lemmas);
+        self.scan_lemmas(&units, 0, &mut steps, &mut found, BUDGET);
+        self.lemmas = units;
+        let from_units = !found.is_empty();
+        if found.is_empty() && !self.long_lemmas.is_empty() {
+            let long = std::mem::take(&mut self.long_lemmas);
+            self.lemma_cursor = self.scan_lemmas(&long, self.lemma_cursor, &mut steps, &mut found, BUDGET);
+            self.long_lemmas = long;
         }
         for (c, sigma) in found {
             let bot = self.bot;
@@ -1397,6 +1398,107 @@ impl<'a> Search<'a> {
                     self.add_chain(input, &vals);
                 }
                 self.stats.lemma_insts += 1;
+            }
+        }
+        from_units
+    }
+
+    /// `mix`: scan `lemmas` from index `start` round-robin for new false
+    /// instances, into `found`; the index to start from next time.
+    fn scan_lemmas(
+        &mut self,
+        lemmas: &[u32],
+        start: usize,
+        steps: &mut usize,
+        found: &mut Vec<(u32, Vec<TermId>)>,
+        budget: usize,
+    ) -> usize {
+        let n = lemmas.len();
+        if n == 0 {
+            return 0;
+        }
+        let start = start % n;
+        let mut bind: Vec<Option<TermId>> = Vec::new();
+        let mut trail: Vec<u32> = Vec::new();
+        for i in 0..n {
+            let c = lemmas[(start + i) % n];
+            let (lits, nvars) = self.res.as_ref().unwrap().lits(c);
+            let mut lits = lits.to_vec();
+            // most constrained literal first
+            lits.sort_by_key(|&(a, _)| std::cmp::Reverse(self.atom_cost(a)));
+            bind.clear();
+            bind.resize(nvars as usize, None);
+            trail.clear();
+            let mut out = Vec::new();
+            self.lemma_join(c, &lits, 0, &mut bind, &mut trail, steps, &mut out, budget - found.len());
+            for sigma in out {
+                if self.lemma_done.insert((c, sigma.clone())) {
+                    found.push((c, sigma));
+                }
+            }
+            if found.len() >= budget || *steps == 0 {
+                return (start + i + 1) % n;
+            }
+        }
+        start
+    }
+
+    /// `mix`: extend `bind` so that literals `k..` of lemma `c` become
+    /// atoms of the SAT problem that the model makes false; each complete,
+    /// new substitution goes to `out` (at most `max_out`).
+    #[allow(clippy::too_many_arguments)]
+    fn lemma_join(
+        &self,
+        c: u32,
+        lits: &[(AtomId, bool)],
+        k: usize,
+        bind: &mut Vec<Option<TermId>>,
+        trail: &mut Vec<u32>,
+        steps: &mut usize,
+        out: &mut Vec<Vec<TermId>>,
+        max_out: usize,
+    ) {
+        if out.len() >= max_out || *steps == 0 {
+            return;
+        }
+        if k == lits.len() {
+            let sigma: Vec<TermId> = bind.iter().map(|b| b.unwrap_or(self.bot)).collect();
+            if !self.lemma_done.contains(&(c, sigma.clone())) {
+                out.push(sigma);
+            }
+            return;
+        }
+        let (pat, sign) = lits[k];
+        let falsified = |a: AtomId| self.enc.atom_var(a).is_some() && self.atom_value(a) != sign;
+        match crate::resolution::find_atom_instance(self.st, pat, bind) {
+            // every variable bound: one candidate, looked up
+            Ok(Some(a)) => {
+                *steps -= 1;
+                if falsified(a) {
+                    self.lemma_join(c, lits, k + 1, bind, trail, steps, out, max_out);
+                }
+                return;
+            }
+            Ok(None) => return, // not an atom of the SAT problem
+            Err(()) => {}
+        }
+        let pred = self.st.atoms[pat as usize].pred;
+        let Some(atoms) = self.atoms_by_pred.get(&pred) else { return };
+        for &a in atoms {
+            if *steps == 0 || out.len() >= max_out {
+                return;
+            }
+            *steps -= 1;
+            if !self.st.atoms[a as usize].ground || !falsified(a) {
+                continue;
+            }
+            let mark = trail.len();
+            if crate::resolution::match_atom(self.st, pat, a, bind, trail) {
+                self.lemma_join(c, lits, k + 1, bind, trail, steps, out, max_out);
+            }
+            while trail.len() > mark {
+                let v = trail.pop().unwrap();
+                bind[v as usize] = None;
             }
         }
     }
@@ -1425,12 +1527,10 @@ impl<'a> Search<'a> {
         if changed {
             return Step::Continue;
         }
-        if self.opts.mix {
-            let n = self.stats.lemma_insts;
-            self.lemma_conflicts();
-            if self.stats.lemma_insts != n {
-                return Step::Continue;
-            }
+        // unit lemma instances take the round, like the conflicts above;
+        // non-unit ones come in addition to the batch
+        if self.opts.mix && self.lemma_conflicts() {
+            return Step::Continue;
         }
         let t0 = Instant::now();
         // the batch starts small and doubles every round up to its limit

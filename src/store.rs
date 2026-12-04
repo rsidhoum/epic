@@ -252,6 +252,11 @@ impl Store {
         }
     }
 
+    /// The application `f(args)` if the store has it; never creates it.
+    pub fn find_app(&self, f: SymId, args: &[TermId]) -> Option<TermId> {
+        self.find_node(Self::node_hash(Some(f), 0, args), Some(f), 0, args)
+    }
+
     /// `app`, without allocating when the term exists already.
     pub fn app_slice(&mut self, f: SymId, args: &[TermId]) -> TermId {
         debug_assert_eq!(self.syms[f as usize].arity as usize, args.len());
@@ -348,6 +353,11 @@ impl Store {
         self.atoms.push(AtomInfo { pred, args: key.1.clone(), ground });
         self.atom_map.insert(key, id);
         id
+    }
+
+    /// The atom `pred(args)` if the store has it; never creates it.
+    pub fn find_atom(&self, pred: SymId, args: &[TermId]) -> Option<AtomId> {
+        self.atom_map.get(&(pred, Box::<[TermId]>::from(args))).copied()
     }
 
     pub fn subst_atom(

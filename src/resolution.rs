@@ -330,6 +330,40 @@ pub(crate) fn match_atom(st: &Store, p: AtomId, t: AtomId, bind: &mut [Option<Te
     pa.pred == ta.pred && pa.args.iter().zip(ta.args.iter()).all(|(&a, &b)| match_term(st, a, b, bind, trail))
 }
 
+/// The instance of `t` under `bind`, looked up without creating terms:
+/// `Err` if `t` has an unbound variable, `Ok(None)` if the store lacks it.
+fn find_instance(st: &Store, t: TermId, bind: &[Option<TermId>]) -> Result<Option<TermId>, ()> {
+    if st.is_ground(t) {
+        return Ok(Some(t));
+    }
+    match &st.terms[t as usize].node {
+        TermNode::Var(v) => bind[*v as usize].map(Some).ok_or(()),
+        TermNode::App(f, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for &a in args.iter() {
+                match find_instance(st, a, bind)? {
+                    Some(x) => out.push(x),
+                    None => return Ok(None),
+                }
+            }
+            Ok(st.find_app(*f, &out))
+        }
+    }
+}
+
+/// The ground instance of atom `p` under `bind`, as for `find_instance`.
+pub(crate) fn find_atom_instance(st: &Store, p: AtomId, bind: &[Option<TermId>]) -> Result<Option<AtomId>, ()> {
+    let pa = &st.atoms[p as usize];
+    let mut out = Vec::with_capacity(pa.args.len());
+    for &a in pa.args.iter() {
+        match find_instance(st, a, bind)? {
+            Some(x) => out.push(x),
+            None => return Ok(None),
+        }
+    }
+    Ok(st.find_atom(pa.pred, &out))
+}
+
 fn undo(bind: &mut [Option<TermId>], trail: &mut Vec<u32>, to: usize) {
     while trail.len() > to {
         let v = trail.pop().unwrap();
@@ -1086,11 +1120,11 @@ impl Prover {
         self.instances_of(st, root, sigma, bot, limit)
     }
 
-    /// Derived unit clauses from clause `from` on: the lemmas that the
-    /// model-guided search can use (`search`, strategy `mix`).
-    pub fn derived_units(&self, from: usize) -> Vec<u32> {
+    /// Derived clauses of at most `max_lits` literals from clause `from` on:
+    /// the lemmas that the model-guided search can use (`search`, `mix`).
+    pub fn derived_lemmas(&self, from: usize, max_lits: usize) -> Vec<u32> {
         (from..self.clauses.len())
-            .filter(|&c| self.clauses[c].lits.len() == 1 && matches!(self.clauses[c].from, From::Infer { .. }))
+            .filter(|&c| self.clauses[c].lits.len() <= max_lits && matches!(self.clauses[c].from, From::Infer { .. }))
             .map(|c| c as u32)
             .collect()
     }
@@ -1099,10 +1133,10 @@ impl Prover {
         self.clauses.len()
     }
 
-    /// The literal of unit clause `c`, and its number of variables.
-    pub fn unit(&self, c: u32) -> (AtomId, bool, u32) {
+    /// The literals of clause `c`, and its number of variables.
+    pub fn lits(&self, c: u32) -> (&[(AtomId, bool)], u32) {
         let cl = &self.clauses[c as usize];
-        (cl.lits[0].0, cl.lits[0].1, cl.nvars)
+        (&cl.lits, cl.nvars)
     }
 
     /// The input instances from which clause `root`, with its variables
