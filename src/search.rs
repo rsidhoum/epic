@@ -1720,12 +1720,18 @@ impl<'a> Search<'a> {
         if !self.opts.certify {
             return proof;
         }
-        // 2. rebuild the core with the trusted constructor, re-encode from scratch
+        // 2. rebuild the core with the trusted constructor, re-encode from
+        // scratch; at the deadline the proof stays unchecked
+        let deadline = self.opts.deadline;
+        let stop = || deadline.map_or(false, |d| Instant::now() >= d);
         let mut enc = Encoder::new();
         for &i in &proof.inputs {
             enc.assert(self.st, self.inputs[i].form, true, None);
         }
         for &(e, t, f) in &proof.core {
+            if stop() {
+                return proof;
+            }
             let again = self.st.critical(e, t);
             assert_eq!(again, f, "critical instance is not reproduced by the constructor");
             enc.assert(self.st, again, true, None);
@@ -1733,8 +1739,6 @@ impl<'a> Search<'a> {
         let clauses: Vec<Vec<i32>> = enc.out.drain(..).collect();
         proof.clauses = clauses.len();
         // 3. refute them again, trusting only the unit-propagation checker
-        let deadline = self.opts.deadline;
-        let stop = || deadline.map_or(false, |d| Instant::now() >= d);
         proof.checked = crate::check::refute(&clauses, 2_000_000, &stop);
         proof
     }

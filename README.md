@@ -78,7 +78,7 @@ strategies work this way:
   clauses of the negated conjecture: every inference has a parent that
   descends from the goal. It works backward, and is skipped when there is
   no conjecture.
-- `mix` (not in the default list): `fifo` and `res` in one search that share
+- `mix`: `fifo` and `res` in one search that share
   the SAT solver. The two alternate. Each resolution slice gets as much work
   as the last model round did, measured in counted operations and not in
   time, so a run does not depend on the machine's load: up to the time
@@ -144,6 +144,17 @@ If the SAT problem becomes unsatisfiable, the input is refuted. If the
 search runs out of conflicts, it stops with **GaveUp**. epic never claims
 that a formula is not a theorem.
 
+Both run in slices, between the strategies of a thread or, in `mix`, with
+the model rounds. A given clause only queues its inferences (factors,
+resolvents, hyperresolution nuclei), and they are made one at a time: a
+slice stops between two of them when its time or work is up, and the next
+one goes on from there. The search for the satellites of a nucleus resumes
+the same way. So one given clause with a million partners cannot hold the
+thread for seconds or run past the time limit, and the inferences come in
+the same order as when a given clause was processed whole (the given and
+generated counts of every problem refuted on a 300-problem sample are
+unchanged).
+
 **Certification** (`src/check.rs`). A core of the input formulas and
 critical instances is extracted with solver assumptions, then made smaller
 for up to a second: the core of the core, then without each member that
@@ -152,7 +163,10 @@ rebuilt by the single trusted constructor `Store::critical`, and the core is
 re-encoded from scratch. A small CDCL solver proposes lemmas, and a
 reverse-unit-propagation checker accepts the refutation only if every lemma
 it uses follows by unit propagation. The proof reports whether it was
-checked.
+checked. Certification stops at the deadline, and the proof is then reported
+unchecked rather than lost. The CDCL solver is simple (its decisions scan
+every variable): on large cores it is far slower than CaDiCaL, for example
+94 s against 0.2 s on the 127000 clauses of SYN885-1.
 
 ## Usage
 
@@ -185,8 +199,11 @@ epic [options] FILE
 
 Output follows the SZS conventions: `Theorem` / `Unsatisfiable` with a proof,
 `GaveUp`, `Timeout`, `Inappropriate` (typed formulas) or
-`SyntaxError`. A watchdog thread prints `Timeout` and exits at the time limit
-whatever the prover is doing.
+`SyntaxError`. The search aims to stop at 95% of the time limit, and the
+answer is printed before the memory of the search is freed (that can take a
+few hundred milliseconds), then the process exits. A watchdog thread prints
+`Timeout` and exits at the time limit whatever the prover is doing, for
+instance during a long translation, which does not watch the clock.
 
 ## Proofs
 

@@ -362,13 +362,20 @@ pub fn propose_lemmas(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn(
         }
     }
     let mut conflicts = 0;
+    // the clock, every few conflicts and decisions: a decision scans every
+    // variable, so a few hundred of them can already take a second
+    let mut ticks = 0u32;
     loop {
+        ticks = ticks.wrapping_add(1);
+        if ticks % 16 == 0 && stop() {
+            return None;
+        }
         if let Some(c) = s.propagate() {
             if s.lim.is_empty() {
                 return Some(lemmas);
             }
             conflicts += 1;
-            if conflicts > max_conflicts || (conflicts % 256 == 0 && stop()) {
+            if conflicts > max_conflicts {
                 return None;
             }
             let (learnt, back) = s.analyze(c);
@@ -407,9 +414,12 @@ pub fn refute(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn() -> boo
         rup.add(c);
     }
     let mut used = 0;
-    for l in &lemmas {
+    for (k, l) in lemmas.iter().enumerate() {
         if rup.inconsistent {
             break;
+        }
+        if k % 16 == 15 && stop() {
+            return None;
         }
         if rup.is_rup(l) {
             rup.add(l);

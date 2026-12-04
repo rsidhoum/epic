@@ -174,6 +174,47 @@ pub struct Prover {
     hinted: Vec<bool>,
     hint_every: u64,
     hint_picks: u64,
+    /// Inferences of given clauses not made yet, and the hyperresolution
+    /// in progress; where `drive` stops (work, time), and a counter for
+    /// reading the clock.
+    tasks: VecDeque<Task>,
+    job: Option<HyperJob>,
+    stop_work: u64,
+    stop_at: Option<Instant>,
+    ticks: u32,
+}
+
+/// An inference queued by `given`.
+#[derive(Clone, Copy)]
+enum Task {
+    /// Clause, literals `i < j`.
+    Factor(u32, u32, u32),
+    /// Clause, literal, partner, literal.
+    Resolve(u32, u32, u32, u32),
+    /// Given clause, literal, nucleus, literal.
+    Hyper(u32, u32, u32, u32),
+}
+
+/// A hyperresolution in progress (`hyper_start`): literal `i` of `g` with
+/// literal `k` of nucleus `n`, and the satellites tried so far for the
+/// other negative literals `todo` of the nucleus.
+struct HyperJob {
+    g: u32,
+    i: u32,
+    n: u32,
+    k: u32,
+    nl: Box<[Lit]>,
+    todo: Box<[u32]>,
+    /// Per depth: the candidates and how many were tried. Below the top
+    /// frame, the chosen candidate is the last one tried.
+    frames: Vec<(Vec<(u32, u32)>, usize)>,
+}
+
+impl HyperJob {
+    fn chosen(&self, d: usize) -> (u32, u32) {
+        let f = &self.frames[d];
+        f.0[f.1 - 1]
+    }
 }
 
 // ---- clausal normal form
@@ -504,6 +545,11 @@ impl Prover {
             hinted: Vec::new(),
             hint_every: 0,
             hint_picks: 0,
+            tasks: VecDeque::new(),
+            job: None,
+            stop_work: u64::MAX,
+            stop_at: None,
+            ticks: 0,
         };
         let mut defs = 0;
         let mut all = Vec::new();
@@ -838,7 +884,6 @@ impl Prover {
         None
     }
 
-    /// Process given clauses until `until`, a refutation, or saturation.
     /// Work done so far, in counted operations: unlike time, the same on
     /// every run (`mix` shares its time by it).
     pub fn work(&self) -> u64 {
@@ -846,37 +891,69 @@ impl Prover {
         (s.generated + s.sub_tests + s.unit_tests + s.res_tries) as u64
     }
 
-    /// As `run`, until `work` has grown by `budget` (checked between given
-    /// clauses) or the deadline.
+    /// As `run`, until `work` has grown by `budget` or the deadline.
     pub fn run_work(&mut self, st: &mut Store, budget: u64, deadline: Option<Instant>) -> Status {
-        if self.empty.is_some() {
-            return Status::Refuted;
-        }
-        let end = self.work() + budget;
+        let end = self.work().saturating_add(budget);
+        self.drive(st, end, deadline)
+    }
+
+    /// Process given clauses until `until`, a refutation, or saturation.
+    pub fn run(&mut self, st: &mut Store, until: Instant) -> Status {
+        self.drive(st, u64::MAX, Some(until))
+    }
+
+    /// The given-clause loop. A given clause only queues its inferences
+    /// (`given`), which are made one at a time (`infer`): the loop can stop
+    /// between two of them when the work or the time is up, and goes on
+    /// from there at the next call. One given clause can take seconds.
+    fn drive(&mut self, st: &mut Store, end: u64, deadline: Option<Instant>) -> Status {
+        self.stop_work = end;
+        self.stop_at = deadline;
         loop {
+            if self.empty.is_some() {
+                return Status::Refuted;
+            }
             if self.work() >= end || deadline.map_or(false, |d| Instant::now() >= d) {
                 return Status::Running;
             }
+            if self.job.is_some() || !self.tasks.is_empty() {
+                self.infer(st);
+                continue;
+            }
             let Some(g) = self.pick() else { return Status::Saturated };
             self.given(st, g);
-            if self.empty.is_some() {
-                return Status::Refuted;
-            }
         }
     }
 
-    pub fn run(&mut self, st: &mut Store, until: Instant) -> Status {
-        if self.empty.is_some() {
-            return Status::Refuted;
+    /// Whether `drive` must stop: the work is checked every time, the
+    /// clock every few times.
+    fn out_of_time(&mut self) -> bool {
+        if self.work() >= self.stop_work {
+            return true;
         }
+        let Some(d) = self.stop_at else { return false };
+        self.ticks = self.ticks.wrapping_add(1);
+        self.ticks % 8 == 0 && Instant::now() >= d
+    }
+
+    /// Make queued inferences until none is left, a refutation, or the
+    /// work or time is up.
+    fn infer(&mut self, st: &mut Store) {
         loop {
-            if Instant::now() >= until {
-                return Status::Running;
+            if self.job.is_some() {
+                self.hyper_job(st);
+                if self.job.is_some() || self.empty.is_some() {
+                    return;
+                }
             }
-            let Some(g) = self.pick() else { return Status::Saturated };
-            self.given(st, g);
-            if self.empty.is_some() {
-                return Status::Refuted;
+            let Some(t) = self.tasks.pop_front() else { return };
+            match t {
+                Task::Factor(c, i, j) => self.factor(st, c, i as usize, j as usize),
+                Task::Resolve(a, i, b, j) => self.resolve(st, a, i as usize, b, j as usize),
+                Task::Hyper(g, i, n, k) => self.hyper_start(st, g, i, n, k),
+            }
+            if self.empty.is_some() || self.out_of_time() {
+                return;
             }
         }
     }
@@ -892,6 +969,9 @@ impl Prover {
         format!("[{}] {}", c, txt.join(" | "))
     }
 
+    /// Make `g` active: index its literals and queue its inferences with
+    /// the active clauses (the partners are those active now, `g` included
+    /// where it may be its own partner).
     fn given(&mut self, st: &mut Store, g: u32) {
         if std::env::var_os("EPIC_RES_DEBUG").is_some() {
             eprintln!("% given {}", self.show(st, g));
@@ -901,49 +981,38 @@ impl Prover {
         let sel = self.clauses[g as usize].sel;
         let lits = self.clauses[g as usize].lits.clone();
         if self.hyper {
-            self.given_hyper(st, g, &lits);
+            // as a satellite of every nucleus literal it may unify with
+            for (i, &(a, _)) in lits.iter().enumerate() {
+                self.index_lit(st, g, i as u32, a, true);
+            }
+            self.queue_factors(st, g, &lits);
+            for (i, &(a, _)) in lits.iter().enumerate() {
+                let pred = st.atoms[a as usize].pred;
+                let Some(idx) = self.nuc.get(&pred) else { continue };
+                self.cand.clear();
+                idx.unifiable(&fingerprint(st, &st.atoms[a as usize].args), &mut self.cand);
+                for &s in &self.cand {
+                    let (n, k) = self.nslots[s as usize];
+                    self.tasks.push_back(Task::Hyper(g, i as u32, n, k));
+                }
+            }
         } else if self.sos {
             // any literal, the clause itself included
             for (i, &(a, s)) in lits.iter().enumerate() {
                 self.index_lit(st, g, i as u32, a, s);
             }
-            for i in 0..lits.len() {
-                for j in i + 1..lits.len() {
-                    if lits[i].1 == lits[j].1 && st.atoms[lits[i].0 as usize].pred == st.atoms[lits[j].0 as usize].pred {
-                        self.factor(st, g, i, j);
-                        if self.empty.is_some() {
-                            return;
-                        }
-                    }
-                }
-            }
+            self.queue_factors(st, g, &lits);
             for (i, &(a, s)) in lits.iter().enumerate() {
                 for (c, j) in self.partners(st, a, !s) {
-                    self.resolve(st, g, i, c, j as usize);
-                    if self.empty.is_some() {
-                        return;
-                    }
+                    self.tasks.push_back(Task::Resolve(g, i as u32, c, j));
                 }
             }
         } else if sel == NONE {
-            // factors
-            for i in 0..lits.len() {
-                for j in i + 1..lits.len() {
-                    if st.atoms[lits[i].0 as usize].pred == st.atoms[lits[j].0 as usize].pred {
-                        self.factor(st, g, i, j);
-                        if self.empty.is_some() {
-                            return;
-                        }
-                    }
-                }
-            }
             // against the selected literals of active clauses
+            self.queue_factors(st, g, &lits);
             for (i, &(a, _)) in lits.iter().enumerate() {
                 for (c, j) in self.partners(st, a, false) {
-                    self.resolve(st, g, i, c, j as usize);
-                    if self.empty.is_some() {
-                        return;
-                    }
+                    self.tasks.push_back(Task::Resolve(g, i as u32, c, j));
                 }
             }
             for (i, &(a, _)) in lits.iter().enumerate() {
@@ -952,87 +1021,128 @@ impl Prover {
         } else {
             let (a, _) = lits[sel as usize];
             for (c, j) in self.partners(st, a, true) {
-                self.resolve(st, g, sel as usize, c, j as usize);
-                if self.empty.is_some() {
-                    return;
-                }
+                self.tasks.push_back(Task::Resolve(g, sel, c, j));
             }
             self.index_lit(st, g, sel, a, false);
         }
     }
 
-    /// A given positive clause: as a satellite of every nucleus literal it
-    /// unifies with, the other negative literals of the nucleus resolved
-    /// with processed positive clauses, the given one included.
-    fn given_hyper(&mut self, st: &mut Store, g: u32, lits: &[Lit]) {
-        for (i, &(a, _)) in lits.iter().enumerate() {
-            self.index_lit(st, g, i as u32, a, true);
-        }
+    /// Queue the factors of `g`: pairs of literals of the same sign and
+    /// predicate.
+    fn queue_factors(&mut self, st: &Store, g: u32, lits: &[Lit]) {
         for i in 0..lits.len() {
             for j in i + 1..lits.len() {
-                if st.atoms[lits[i].0 as usize].pred == st.atoms[lits[j].0 as usize].pred {
-                    self.factor(st, g, i, j);
-                    if self.empty.is_some() {
-                        return;
-                    }
-                }
-            }
-        }
-        for (i, &(a, _)) in lits.iter().enumerate() {
-            let pred = st.atoms[a as usize].pred;
-            let Some(idx) = self.nuc.get(&pred) else { continue };
-            self.cand.clear();
-            idx.unifiable(&fingerprint(st, &st.atoms[a as usize].args), &mut self.cand);
-            let nucs: Vec<(u32, u32)> = self.cand.iter().map(|&s| self.nslots[s as usize]).collect();
-            for (n, k) in nucs {
-                let nl = self.clauses[n as usize].lits.clone();
-                let (nn, gn) = (self.clauses[n as usize].nvars as usize, self.clauses[g as usize].nvars as usize);
-                self.u.reset_banks(&[nn, gn]);
-                self.stats.res_tries += 1;
-                let (x, y) = (st.atoms[nl[k as usize].0 as usize].args.clone(), st.atoms[a as usize].args.clone());
-                if !x.iter().zip(y.iter()).all(|(&x, &y)| self.u.unify(st, x, 0, y, 1)) {
-                    continue;
-                }
-                let todo: Vec<usize> = (0..nl.len()).filter(|&j| j != k as usize && !nl[j].1).collect();
-                let mut sats = vec![(g, i as u32, 1u8)];
-                self.hyper_rec(st, n, &nl, &todo, 0, &mut sats);
-                if self.empty.is_some() {
-                    return;
+                if lits[i].1 == lits[j].1 && st.atoms[lits[i].0 as usize].pred == st.atoms[lits[j].0 as usize].pred {
+                    self.tasks.push_back(Task::Factor(g, i as u32, j as u32));
                 }
             }
         }
     }
 
-    /// Resolve negative literals `todo[d..]` of nucleus `n` (bank 0) with
-    /// processed positive clauses, each in its own bank.
-    fn hyper_rec(&mut self, st: &mut Store, n: u32, nl: &[Lit], todo: &[usize], d: usize, sats: &mut Vec<(u32, u32, u8)>) {
-        if d == todo.len() {
-            self.stats.res_unified += 1;
-            self.emit_hyper(st, n, nl, sats);
+    /// Hyperresolution with literal `i` of given positive clause `g` as the
+    /// satellite of literal `k` of nucleus `n`: the other negative literals
+    /// of the nucleus are resolved with processed positive clauses, the
+    /// given one included. The search for those satellites is `job`.
+    fn hyper_start(&mut self, st: &mut Store, g: u32, i: u32, n: u32, k: u32) {
+        self.stats.res_tries += 1;
+        if !self.hyper_nucleus(st, g, i, n, k) {
             return;
         }
-        let a = nl[todo[d]].0;
+        let nl = self.clauses[n as usize].lits.clone();
+        let todo: Box<[u32]> = (0..nl.len() as u32).filter(|&j| j != k && !nl[j as usize].1).collect();
+        if todo.is_empty() {
+            self.stats.res_unified += 1;
+            self.emit_hyper(st, n, &nl, &[(g, i, 1)]);
+            return;
+        }
+        let cands = self.hyper_cands(st, nl[todo[0] as usize].0);
+        self.job = Some(HyperJob { g, i, n, k, nl, todo, frames: vec![(cands, 0)] });
+    }
+
+    /// Bind banks 0 (nucleus `n`) and 1 (clause `g`) by unifying literal
+    /// `k` of the nucleus with literal `i` of `g`.
+    fn hyper_nucleus(&mut self, st: &Store, g: u32, i: u32, n: u32, k: u32) -> bool {
+        let (nn, gn) = (self.clauses[n as usize].nvars as usize, self.clauses[g as usize].nvars as usize);
+        self.u.reset_banks(&[nn, gn]);
+        let a = self.clauses[n as usize].lits[k as usize].0;
+        let b = self.clauses[g as usize].lits[i as usize].0;
+        let (x, y) = (&st.atoms[a as usize].args, &st.atoms[b as usize].args);
+        x.iter().zip(y.iter()).all(|(&x, &y)| self.u.unify(st, x, 0, y, 1))
+    }
+
+    /// Processed positive literals that may unify with nucleus atom `a`
+    /// (bank 0) under the current bindings.
+    fn hyper_cands(&mut self, st: &Store, a: AtomId) -> Vec<(u32, u32)> {
         let pred = st.atoms[a as usize].pred;
-        let Some(idx) = self.act.get(&(pred, true)) else { return };
-        let args = st.atoms[a as usize].args.clone();
+        let Some(idx) = self.act.get(&(pred, true)) else { return Vec::new() };
         let u = &self.u;
-        let fp = fingerprint_by(st, &args, 0, &|t, b| u.deref(st, t, b));
+        let fp = fingerprint_by(st, &st.atoms[a as usize].args, 0, &|t, b| u.deref(st, t, b));
         self.cand.clear();
         idx.unifiable(&fp, &mut self.cand);
-        let sat: Vec<(u32, u32)> = self.cand.iter().map(|&s| self.slots[s as usize]).collect();
-        let bank = (d + 2) as u8;
-        for (c, ci) in sat {
-            let mark = self.u.mark();
-            self.u.set_bank(bank, self.clauses[c as usize].nvars as usize);
-            let b = self.clauses[c as usize].lits[ci as usize].0;
-            let bargs = st.atoms[b as usize].args.clone();
-            if args.iter().zip(bargs.iter()).all(|(&x, &y)| self.u.unify(st, x, 0, y, bank)) {
-                sats.push((c, ci, bank));
-                self.hyper_rec(st, n, nl, todo, d + 1, sats);
-                sats.pop();
+        self.cand.iter().map(|&s| self.slots[s as usize]).collect()
+    }
+
+    /// Unify nucleus atom `a` (bank 0) with literal `ci` of satellite `c`
+    /// in bank `bank`.
+    fn hyper_sat(&mut self, st: &Store, a: AtomId, bank: u8, c: u32, ci: u32) -> bool {
+        self.u.set_bank(bank, self.clauses[c as usize].nvars as usize);
+        let b = self.clauses[c as usize].lits[ci as usize].0;
+        let (x, y) = (&st.atoms[a as usize].args, &st.atoms[b as usize].args);
+        x.iter().zip(y.iter()).all(|(&x, &y)| self.u.unify(st, x, 0, y, bank))
+    }
+
+    /// Go on with the satellite search of `job`, depth first, until it
+    /// ends, a refutation, or the work or time is up: then it stays in
+    /// `job`, and its bindings are made again when it goes on.
+    fn hyper_job(&mut self, st: &mut Store) {
+        let mut job = self.job.take().unwrap();
+        // the bindings of the nucleus and of the satellites chosen below
+        // the top frame; the satellite of depth `d` is in bank `d + 2`
+        let ok = self.hyper_nucleus(st, job.g, job.i, job.n, job.k);
+        debug_assert!(ok);
+        let mut marks = Vec::with_capacity(job.frames.len());
+        for d in 0..job.frames.len() - 1 {
+            let (c, ci) = job.chosen(d);
+            marks.push(self.u.mark());
+            let ok = self.hyper_sat(st, job.nl[job.todo[d] as usize].0, d as u8 + 2, c, ci);
+            debug_assert!(ok);
+        }
+        loop {
+            let d = job.frames.len() - 1;
+            let top = &mut job.frames[d];
+            if top.1 == top.0.len() {
+                job.frames.pop();
+                let Some(m) = marks.pop() else { return }; // done
+                self.u.undo(m);
+                continue;
             }
-            self.u.undo(mark);
+            let (c, ci) = top.0[top.1];
+            top.1 += 1;
+            self.stats.res_tries += 1;
+            let mark = self.u.mark();
+            if self.hyper_sat(st, job.nl[job.todo[d] as usize].0, d as u8 + 2, c, ci) {
+                if d + 1 == job.todo.len() {
+                    self.stats.res_unified += 1;
+                    let mut sats = vec![(job.g, job.i, 1u8)];
+                    sats.extend((0..=d).map(|e| {
+                        let (c, ci) = job.chosen(e);
+                        (c, ci, e as u8 + 2)
+                    }));
+                    self.emit_hyper(st, job.n, &job.nl, &sats);
+                    self.u.undo(mark);
+                } else {
+                    marks.push(mark);
+                    let cands = self.hyper_cands(st, job.nl[job.todo[d + 1] as usize].0);
+                    job.frames.push((cands, 0));
+                }
+            } else {
+                self.u.undo(mark);
+            }
             if self.empty.is_some() {
+                return;
+            }
+            if self.out_of_time() {
+                self.job = Some(job);
                 return;
             }
         }

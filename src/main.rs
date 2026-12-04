@@ -382,9 +382,9 @@ impl Finish {
 
 /// Runs a group of strategies on this thread, each on its own store: the
 /// strategy furthest behind its share of the time takes the next step.
-/// Prints the answer of the first one that ends and returns the exit code;
-/// None if every strategy stopped without an answer, or if someone else
-/// (another thread, the watchdog) prints the answer.
+/// Prints the answer of the first one that ends and exits the process with
+/// its code. None if every strategy stopped without an answer, or if
+/// someone else (another thread, the watchdog) prints the answer.
 fn run_group(
     ctx: &Ctx,
     members: &[usize],
@@ -392,7 +392,7 @@ fn run_group(
     mut lifted: Vec<Option<Vec<translate::Lifted>>>,
 ) -> Option<u8> {
     let share = |k: usize| ctx.args.shares.get(k).copied().filter(|&x| x > 0.0).unwrap_or(1.0);
-    let (i, fin) = {
+    let code = {
         let mut searches: Vec<Search> =
             stores.iter_mut().zip(members).map(|(st, &k)| Search::new(&mut **st, ctx.inputs, &ctx.opts[k])).collect();
         let mut alive = vec![true; searches.len()];
@@ -429,9 +429,17 @@ fn run_group(
             .res_stats()
             .or_else(|| searches.iter().find_map(|s| s.res_stats()))
             .map(|r| format!("{:?}", r));
-        (i, Finish::of(&mut searches[i], outcome, res_stats))
+        let fin = Finish::of(&mut searches[i], outcome, res_stats);
+        // print first, then end the process at once: freeing the searches
+        // (their indexes, clauses and solvers) can take longer than the
+        // margin left before the time limit
+        let code = report(ctx, members[i], searches[i].st, fin);
+        if let Some(code) = code {
+            std::process::exit(code as i32);
+        }
+        code
     };
-    report(ctx, members[i], stores[i], fin)
+    code
 }
 
 /// Prints the answer and returns the exit code, unless someone else
