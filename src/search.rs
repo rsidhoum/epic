@@ -114,6 +114,14 @@ pub struct Stats {
     pub lemmas: usize,
     pub lemma_insts: usize,
     pub res_ms: u128,
+    /// `mix`: work done by resolution and by the model-guided search, in
+    /// counted operations.
+    pub res_work: u64,
+    pub model_work: u64,
+    /// Items `gather` visits (instances, activities, inputs), and SAT
+    /// variables summed over the solver calls.
+    pub visited: usize,
+    pub sat_vars: usize,
 }
 
 pub struct Proof {
@@ -432,7 +440,7 @@ pub struct Search<'a> {
     gvars: Vec<Vec<(u32, TermId)>>,
     /// `mix`: resolution no longer runs (saturated, or its refutation did
     /// not carry over); the lemmas, the clauses scanned for them, the
-    /// lemma instances added, and the duration of the last model round.
+    /// lemma instances added, and the work of the last model round.
     res_stopped: bool,
     lemmas: Vec<u32>,
     lemma_scan: usize,
@@ -440,7 +448,7 @@ pub struct Search<'a> {
     /// The non-unit lemmas, scanned round-robin from `lemma_cursor`.
     long_lemmas: Vec<u32>,
     lemma_cursor: usize,
-    last_round: std::time::Duration,
+    last_round_work: u64,
 }
 
 impl<'a> Search<'a> {
@@ -507,7 +515,7 @@ impl<'a> Search<'a> {
             lemma_done: FxHashSet::default(),
             long_lemmas: Vec::new(),
             lemma_cursor: 0,
-            last_round: std::time::Duration::ZERO,
+            last_round_work: 0,
         }
     }
 
@@ -1068,6 +1076,7 @@ impl<'a> Search<'a> {
         }
         // the variant of each instance that fits the model
         let n = self.insts.len();
+        self.stats.visited += n + self.acts.len() + self.inputs.len();
         let before = self.stats.instances;
         let mut variant: Vec<usize> = vec![usize::MAX; n];
         let mut covered: FxHashSet<TermId> = FxHashSet::default();
@@ -1326,21 +1335,35 @@ impl<'a> Search<'a> {
                 return done;
             }
         }
-        let round_start = Instant::now();
+        let w0 = self.model_work();
         let r = self.model_round();
-        self.last_round = round_start.elapsed();
+        self.last_round_work = self.model_work() - w0;
+        self.stats.model_work += self.last_round_work;
         r
     }
 
-    /// `mix`: resolution for about as long as the last model round took.
+    /// Work done so far by the model-guided search, in counted operations,
+    /// weighted to follow its time: items `gather` visits, SAT variables per
+    /// solver call, and a quarter of the scans, unifications and instances.
+    /// (Fitted on 165 problems: the work per millisecond then varies by a
+    /// factor of 1.9 between quartiles, against 15 unweighted.)
+    fn model_work(&self) -> u64 {
+        let s = &self.stats;
+        (s.visited + s.sat_vars + (s.scanned + s.specialized + s.unifications + s.instances + s.insts) / 4) as u64
+    }
+
+    /// `mix`: resolution for about as long as the last model round took,
+    /// measured in counted work, not time, so that a run does not depend
+    /// on the machine's load: 3/2 units of resolution work per unit of
+    /// model work (both do about as many per millisecond then, on the
+    /// median problem), and at least 10000 (about 10 ms).
     fn mix_res_slice(&mut self) -> Option<Step> {
         let t0 = Instant::now();
-        let mut until = t0 + self.last_round.max(std::time::Duration::from_millis(10));
-        if let Some(d) = self.opts.deadline {
-            until = until.min(d);
-        }
+        let budget = (self.last_round_work * 3 / 2).max(10_000);
         let prover = self.res.as_mut().unwrap();
-        let status = prover.run(self.st, until);
+        let w0 = prover.work();
+        let status = prover.run_work(self.st, budget, self.opts.deadline);
+        self.stats.res_work += prover.work() - w0;
         self.stats.res_ms += t0.elapsed().as_millis();
         match status {
             Status::Running => None,
@@ -1507,6 +1530,7 @@ impl<'a> Search<'a> {
     /// its model asks for.
     fn model_round(&mut self) -> Step {
         self.stats.rounds += 1;
+        self.stats.sat_vars += self.enc.nvars as usize;
         let t0 = Instant::now();
         let r = self.sat.solve();
         self.stats.sat_ms += t0.elapsed().as_millis();

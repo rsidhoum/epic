@@ -460,7 +460,10 @@ fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
             st.terms.len()
         );
         if stats.lemmas > 0 || stats.res_ms > 0 {
-            println!("% stats: lemmas {} lemma instances {} resolution ms {}", stats.lemmas, stats.lemma_insts, stats.res_ms);
+            println!(
+                "% stats: lemmas {} lemma instances {} resolution ms {} work resolution {} model {} visited {} satvars {}",
+                stats.lemmas, stats.lemma_insts, stats.res_ms, stats.res_work, stats.model_work, stats.visited, stats.sat_vars
+            );
         }
         println!(
             "% stats: conflicts {} scanned {} specialized {} pool {} unifications {} checked {}",

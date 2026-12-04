@@ -78,8 +78,17 @@ strategies work this way:
   descends from the goal. It works backward, and is skipped when there is
   no conjecture.
 - `mix` (not in the default list): `fifo` and `res` in one search that share
-  the SAT solver. The two alternate. A resolution slice lasts as long as the
-  last model round, and at least 10 ms. A unit clause that `res` derives is a
+  the SAT solver. The two alternate. Each resolution slice gets as much work
+  as the last model round did, measured in counted operations and not in
+  time, so a run does not depend on the machine's load: up to the time
+  limit, the same problem gives the same search. (Resolution work: generated
+  clauses, subsumption and unit tests, unification attempts. Model work:
+  items visited when the literals are selected, SAT variables per solver
+  call, and a quarter of the scans, unifications and instances. These
+  weights make work per millisecond the most even across 165 sample
+  problems. 3/2 units of resolution per unit of model work give the two
+  about equal time on the median problem; a slice is at least 10000 units,
+  about 10 ms.) A unit clause that `res` derives is a
   lemma. When a ground atom of the SAT problem matches a lemma and the model
   makes the lemma false there, the lemma's critical formulas at that instance
   go to the solver, at most 256 a round. So resolution's lemmas correct the
@@ -89,9 +98,11 @@ strategies work this way:
   the model, is found by a join over the literals. Unit lemmas are scanned
   first; the longer ones only when the units give nothing, and their
   instances do not replace the round's batch. On a sample of 387 problems
-  (5 s), N = 2, 3 and 5 solved between 259 and 264 problems across three
-  variants of the scan, against 264 for units alone. That is within `mix`'s own run-to-run variation: its slices follow
-  measured times, so results depend on machine load. The default is 1.
+  (5 s), with the slices still timed, N = 2, 3 and 5 solved between 259 and
+  264, against 264 for units alone. With work slices, N = 3 changes the
+  search on about 100 of them and gains PLA031-1.004 and SYN457-1, both
+  near the limit, with no loss. Too little to change the default, which is
+  1.
 
 Both keep Prover9's given-clause discipline: the input clauses first, then
 in every nine picks the oldest clause once, the lightest negative clause
@@ -457,8 +468,9 @@ as all the terms of a quantifier occurrence have the same type.
 - Only `mix` couples resolution and the SAT model, through lemmas. Non-unit
   lemmas showed no gain. `res` and `sos` hand the solver just their final
   refutation. A model that chooses resolution's given clause (as iProver
-  does) is untried. `mix` is not deterministic: its time slices follow
-  measured durations, so a problem near the limit can go either way.
+  does) is untried. The time limit is the one part of a `mix` run that
+  depends on the machine's load: on a loaded machine, a problem solved
+  just inside the limit can time out.
 - Condensed detachment problems (`LCL`) are left to hyperresolution,
   which builds clauses about half as fast as Prover9 (LCL370+2: 240,000
   against 460,000 per second).

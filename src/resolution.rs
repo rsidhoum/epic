@@ -816,6 +816,32 @@ impl Prover {
     }
 
     /// Process given clauses until `until`, a refutation, or saturation.
+    /// Work done so far, in counted operations: unlike time, the same on
+    /// every run (`mix` shares its time by it).
+    pub fn work(&self) -> u64 {
+        let s = &self.stats;
+        (s.generated + s.sub_tests + s.unit_tests + s.res_tries) as u64
+    }
+
+    /// As `run`, until `work` has grown by `budget` (checked between given
+    /// clauses) or the deadline.
+    pub fn run_work(&mut self, st: &mut Store, budget: u64, deadline: Option<Instant>) -> Status {
+        if self.empty.is_some() {
+            return Status::Refuted;
+        }
+        let end = self.work() + budget;
+        loop {
+            if self.work() >= end || deadline.map_or(false, |d| Instant::now() >= d) {
+                return Status::Running;
+            }
+            let Some(g) = self.pick() else { return Status::Saturated };
+            self.given(st, g);
+            if self.empty.is_some() {
+                return Status::Refuted;
+            }
+        }
+    }
+
     pub fn run(&mut self, st: &mut Store, until: Instant) -> Status {
         if self.empty.is_some() {
             return Status::Refuted;
