@@ -122,12 +122,23 @@ discrimination trees (`src/dtree.rs`). Parent substitutions are kept as the
 unifier's bindings and turned into terms only for clauses of the final
 refutation.
 
-All four strategies run side by side in one process, each on its own copy
-of the problem. The strategy furthest behind its share of the time takes
-the next step (`--shares`, equal by default), and the first proof wins.
-With `--cores N` they run on N threads instead: strategy k runs on thread
-k mod N, so `--cores 4` gives each strategy a core of its own. CASC lets a
-system use all the cores of its CPU (eight in CASC-J13).
+The strategies run side by side in one process, each on its own copy of
+the problem, and the first proof wins. By default they are `mix`, `sos`
+and `res`, plus `cost` and then `fifo` when there are cores to spare (at
+most five), each on a thread of its own, up to the number of cores. That
+is the order of what each adds on TPTP (5 s, each strategy alone): `mix`
+solves 2277 problems, `sos` adds 102, `res` 56, `cost` 7 and `fifo` 2.
+(`fifo` and `res` are both inside `mix`, so on their own they add little.
+`sos` is the one that works backward from the goal.) With `--cores N`,
+strategy k runs on thread k mod N; strategies that share a thread take
+turns, the one furthest behind its share of the time taking the next step
+(`--shares`, equal by default). CASC lets a system use all the cores of its
+CPU (eight in CASC-J13). A spot check on the random 300 equality-free
+problems of the samples (5 s): the defaults on this 16-thread laptop (five
+threads) solve 242, the earlier four strategies on four threads 240, with
+no loss. On one core, `mix`, `sos` and `res` interleaved solve 233 and the
+earlier four 230 (SYN616-1 lost: `fifo` alone proves it in 0.2 s, `mix`
+does not).
 
 If the SAT problem becomes unsatisfiable, the input is refuted. If the
 search runs out of conflicts, it stops with **GaveUp**. epic never claims
@@ -152,10 +163,13 @@ epic [options] FILE
   --age-ratio N         cheapest candidates taken per oldest one (default 1)
   --max-weight N        largest witness term considered (default 400)
   --strategies LIST     strategies run side by side, among fifo, cost, res,
-                        sos and mix (default fifo,cost,res,sos)
+                        sos and mix (default mix,sos,res, then cost and
+                        fifo when there are cores to spare: one per core,
+                        at most 5)
   --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)
   --cores N             threads; strategy k runs on thread k mod N and the
-                        strategies of a thread share it (default 1)
+                        strategies of a thread share it (default: one per
+                        strategy, at most the cores available)
   --res-max-weight N    heaviest clause kept by res and sos (default 100)
   --lemma-lits N        mix: longest derived clause used as a lemma (default 1)
   --mix-hints N         mix: one given clause in N is one the SAT model
@@ -254,6 +268,10 @@ which FOF provers do not read).
 ## Results
 
 ### TPTP, equality-free problems
+
+The benchmarks below ran before the current defaults, with the
+earlier portfolio given explicitly: `--strategies fifo,cost,res,sos`, on
+one core unless `--cores 4` says otherwise.
 
 All 3004 problems of TPTP v10.0.0 that are equality-free FOF or CNF with
 status Theorem, Unsatisfiable or ContradictoryAxioms. Each problem got 5 s on

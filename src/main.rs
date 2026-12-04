@@ -85,10 +85,13 @@ fn usage() -> ! {
          \x20 --age-ratio N         cheapest candidates taken per oldest one (default 1)\n\
          \x20 --max-weight N        largest witness term considered (default 400)\n\
          \x20 --strategies LIST     strategies run side by side, among fifo, cost, res,\n\
-         \x20                       sos and mix (default fifo,cost,res,sos)\n\
+         \x20                       sos and mix (default mix,sos,res, then cost and\n\
+         \x20                       fifo when there are cores to spare: one per core,\n\
+         \x20                       at most 5)\n\
          \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)\n\
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
-         \x20                       strategies of a thread share it (default 1)\n\
+         \x20                       strategies of a thread share it (default: one per\n\
+         \x20                       strategy, at most the cores available)\n\
          \x20 --res-max-weight N    heaviest clause kept by res and sos (default 100)\n\
          \x20 --lemma-lits N        mix: longest derived clause used as a lemma (default 1)\n\
          \x20 --mix-hints N         mix: one given clause in N is one the SAT model\n\
@@ -116,9 +119,9 @@ fn parse_args() -> Args {
         max_weight: 400,
         trace: false,
         age_ratio: 1,
-        strategies: vec![Strategy::Fifo, Strategy::Cost, Strategy::Res, Strategy::Sos],
+        strategies: Vec::new(),
         shares: Vec::new(),
-        cores: 1,
+        cores: 0,
         res_max_weight: 100,
         lemma_lits: 1,
         mix_hints: 0,
@@ -174,6 +177,18 @@ fn parse_args() -> Args {
     }
     a.file = file.unwrap_or_else(|| usage());
     a.batch = a.batch.max(1);
+    // the default portfolio, in order of the problems each adds (TPTP, 5 s,
+    // each strategy alone: mix 2277, then sos +102, res +56, cost +7, fifo
+    // +2): the first three always, the other two on cores to spare
+    let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    if a.strategies.is_empty() {
+        const PORTFOLIO: [Strategy; 5] = [Strategy::Mix, Strategy::Sos, Strategy::Res, Strategy::Cost, Strategy::Fifo];
+        let n = if a.cores > 0 { a.cores } else { avail }.clamp(3, PORTFOLIO.len());
+        a.strategies = PORTFOLIO[..n].to_vec();
+    }
+    if a.cores == 0 {
+        a.cores = avail.min(a.strategies.len());
+    }
     a
 }
 
