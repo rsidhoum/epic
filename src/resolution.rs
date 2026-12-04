@@ -42,7 +42,7 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::time::Instant;
 
 /// A literal: an atom and its sign (`true` is positive).
-type Lit = (AtomId, bool);
+pub type Lit = (AtomId, bool);
 
 const NONE: u32 = u32::MAX;
 
@@ -215,6 +215,51 @@ impl HyperJob {
         let f = &self.frames[d];
         f.0[f.1 - 1]
     }
+}
+
+/// A clause of the clausal form of a lifted input formula, its variables
+/// numbered `0..nvars` in order of occurrence: variable `k` is the lifted
+/// variable `vmap[k]` of input formula `input`.
+pub struct InputClause {
+    pub lits: Vec<Lit>,
+    pub nvars: u32,
+    pub input: u32,
+    pub vmap: Box<[u32]>,
+    pub goal: bool,
+}
+
+/// The clauses of the lifted input formulas.
+pub fn clausify(st: &mut Store, inputs: &[Lifted]) -> Vec<InputClause> {
+    let mut defs = 0;
+    let mut all = Vec::new();
+    for (i, l) in inputs.iter().enumerate() {
+        let mut cnf = Cnf { st, defs, extra: Vec::new() };
+        let mut cs = cnf.clauses(l.lifted, true);
+        cs.extend(std::mem::take(&mut cnf.extra));
+        defs = cnf.defs;
+        for c in cs {
+            // number the variables in order of occurrence
+            let mut vars = Vec::new();
+            let mut seen = FxHashSet::default();
+            for &(a, _) in &c {
+                for &t in st.atoms[a as usize].args.clone().iter() {
+                    collect_vars(st, t, &mut vars, &mut seen);
+                }
+            }
+            // (substitution is simultaneous: no capture)
+            let targets: Vec<TermId> = (0..vars.len() as u32).map(|k| st.var(k)).collect();
+            let map: FxHashMap<u32, TermId> = vars.iter().zip(targets.iter()).map(|(&v, &t)| (v, t)).collect();
+            let env = |v: u32| map.get(&v).copied();
+            let mut memo = FxHashMap::default();
+            let lits: Vec<Lit> = c.into_iter().map(|(a, s)| (st.subst_atom(a, &env, &mut memo), s)).collect();
+            if std::env::var_os("EPIC_RES_DEBUG").is_some() {
+                let txt: Vec<String> = lits.iter().map(|&(a, s)| format!("{}{}", if s { "" } else { "~" }, st.show_atom(a))).collect();
+                eprintln!("% input clause from {}: {}", i, txt.join(" | "));
+            }
+            all.push(InputClause { lits, nvars: vars.len() as u32, input: i as u32, vmap: vars.into_boxed_slice(), goal: l.goal });
+        }
+    }
+    all
 }
 
 // ---- clausal normal form
@@ -551,36 +596,11 @@ impl Prover {
             stop_at: None,
             ticks: 0,
         };
-        let mut defs = 0;
-        let mut all = Vec::new();
-        for (i, l) in inputs.iter().enumerate() {
-            let mut cnf = Cnf { st, defs, extra: Vec::new() };
-            let mut cs = cnf.clauses(l.lifted, true);
-            cs.extend(std::mem::take(&mut cnf.extra));
-            defs = cnf.defs;
-            for c in cs {
-                // number the variables in order of occurrence
-                let mut vars = Vec::new();
-                let mut seen = FxHashSet::default();
-                for &(a, _) in &c {
-                    for &t in st.atoms[a as usize].args.clone().iter() {
-                        collect_vars(st, t, &mut vars, &mut seen);
-                    }
-                }
-                // (substitution is simultaneous: no capture)
-                let targets: Vec<TermId> = (0..vars.len() as u32).map(|k| st.var(k)).collect();
-                let map: FxHashMap<u32, TermId> = vars.iter().zip(targets.iter()).map(|(&v, &t)| (v, t)).collect();
-                let env = |v: u32| map.get(&v).copied();
-                let mut memo = FxHashMap::default();
-                let lits: Vec<Lit> = c.into_iter().map(|(a, s)| (st.subst_atom(a, &env, &mut memo), s)).collect();
-                p.stats.input += 1;
-                if std::env::var_os("EPIC_RES_DEBUG").is_some() {
-                    let txt: Vec<String> = lits.iter().map(|&(a, s)| format!("{}{}", if s { "" } else { "~" }, st.show_atom(a))).collect();
-                    eprintln!("% input clause from {}: {}", i, txt.join(" | "));
-                }
-                all.push((lits, vars.len() as u32, From::Input { input: i as u32, vmap: vars.into_boxed_slice() }, l.goal));
-            }
-        }
+        let all: Vec<(Vec<Lit>, u32, From, bool)> = clausify(st, inputs)
+            .into_iter()
+            .map(|c| (c.lits, c.nvars, From::Input { input: c.input, vmap: c.vmap }, c.goal))
+            .collect();
+        p.stats.input = all.len();
         let horn = all.iter().all(|(lits, ..)| {
             let tautology = lits.iter().any(|&(a, s)| s && lits.contains(&(a, false)));
             tautology || lits.iter().filter(|l| l.1).count() <= 1

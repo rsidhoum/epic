@@ -38,6 +38,7 @@
 //! changes nothing is the search saturated.
 
 use crate::cnf::Encoder;
+use crate::ground::{GStatus, Ground};
 use crate::store::{AtomId, FId, FNode, Store, SymKind, TermId, TermNode};
 use crate::translate::Input;
 use crate::resolution::{Prover, ResStats, Status};
@@ -72,6 +73,8 @@ pub struct Options {
     /// `mix`: one given clause in every `mix_hints` is one the SAT model
     /// makes false (0: none).
     pub mix_hints: u64,
+    /// Inst-Gen on the clauses of a function-free problem (`epr`, see `ground`).
+    pub ground: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +446,8 @@ pub struct Search<'a> {
     /// variables with the epsilon terms they stand for.
     res: Option<Box<Prover>>,
     gvars: Vec<Vec<(u32, TermId)>>,
+    /// `epr`: Inst-Gen on the clauses.
+    ground: Option<Box<Ground>>,
     /// `mix`: resolution no longer runs (saturated, or its refutation did
     /// not carry over); the lemmas, the clauses scanned for them, the
     /// lemma instances added, and the work of the last model round.
@@ -515,6 +520,7 @@ impl<'a> Search<'a> {
             instances: Vec::new(),
             res: None,
             gvars: Vec::new(),
+            ground: None,
             stats: Stats::default(),
             res_stopped: false,
             lemmas: Vec::new(),
@@ -537,14 +543,23 @@ impl<'a> Search<'a> {
             self.sat.add_clause(c);
         }
         let atoms: Vec<AtomId> = self.enc.new_atoms.drain(..).collect();
+        let register = self.model_guided();
         for a in atoms {
             let pred = self.st.atoms[a as usize].pred;
             self.atoms_by_pred.entry(pred).or_default().push(a);
-            let args = self.st.atoms[a as usize].args.clone();
-            for &t in args.iter() {
-                self.register_term(t);
+            if register {
+                let args = self.st.atoms[a as usize].args.clone();
+                for &t in args.iter() {
+                    self.register_term(t);
+                }
             }
         }
+    }
+
+    /// Does this strategy run model rounds? Only those need the activity
+    /// records and schemas of the terms (`register_term`).
+    fn model_guided(&self) -> bool {
+        !self.opts.ground && (self.opts.mix || !self.opts.resolution)
     }
 
     fn register_term(&mut self, t: TermId) {
@@ -1226,7 +1241,7 @@ impl<'a> Search<'a> {
         let nt = self.st.types.len();
         let (mut lifted, mut opaque) = (vec![false; nt], vec![false; nt]);
         for k in 0..nt as u32 {
-            if !self.st.types[k as usize].gamma {
+            if !self.model_guided() || !self.st.types[k as usize].gamma {
                 continue;
             }
             self.type_info(k);
@@ -1265,6 +1280,63 @@ impl<'a> Search<'a> {
         self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
         self.res = Some(Box::new(p));
         true
+    }
+
+    /// Run Inst-Gen on the clauses (`epr`). Refused if the lifted formulas do
+    /// not match the input formulas or their clauses have function symbols.
+    pub fn set_ground(&mut self, lifted: Vec<Lifted>) -> bool {
+        if lifted.len() != self.inputs.len() || lifted.iter().zip(self.inputs.iter()).any(|(l, i)| l.orig != i.form) {
+            return false;
+        }
+        let clauses = crate::resolution::clausify(self.st, &lifted);
+        let Some(g) = Ground::new(self.st, clauses, self.bot, self.opts.deadline) else { return false };
+        self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
+        self.ground = Some(Box::new(g));
+        true
+    }
+
+    pub fn ground_stats(&self) -> Option<String> {
+        self.ground.as_ref().map(|g| format!("{:?}", g.stats))
+    }
+
+    /// A round of `epr`; on a refutation, the instances of
+    /// its core become critical formulas for the main solver.
+    fn ground_step(&mut self) -> Step {
+        if self.expired() {
+            return Step::Done(Outcome::Timeout);
+        }
+        self.stats.rounds += 1;
+        let g = self.ground.as_mut().unwrap();
+        match g.round(self.st, self.opts.batch) {
+            GStatus::Running => Step::Continue,
+            GStatus::Satisfiable => Step::Stopped,
+            GStatus::Refuted => {
+                let core = g.core(self.st);
+                let chains: Vec<(u32, Vec<(u32, TermId)>)> = core
+                    .iter()
+                    .map(|(c, sigma)| {
+                        let cl = g.clause(*c);
+                        (cl.input, cl.vmap.iter().copied().zip(sigma.iter().copied()).collect())
+                    })
+                    .collect();
+                for (input, vals) in chains {
+                    self.add_chain(input, &vals);
+                }
+                let t0 = Instant::now();
+                let r = self.sat.solve();
+                self.stats.sat_ms += t0.elapsed().as_millis();
+                match r {
+                    Some(false) => Step::Done(Outcome::Proved),
+                    None => Step::Done(Outcome::Timeout),
+                    Some(true) => {
+                        if self.opts.trace {
+                            eprintln!("% ground refutation, but its critical instances are satisfiable");
+                        }
+                        Step::Stopped
+                    }
+                }
+            }
+        }
     }
 
     pub fn res_stats(&self) -> Option<&ResStats> {
@@ -1335,6 +1407,9 @@ impl<'a> Search<'a> {
 
     /// One round: a SAT call, then the instances its model asks for.
     pub fn step(&mut self) -> Step {
+        if self.ground.is_some() {
+            return self.ground_step();
+        }
         if self.res.is_some() && !self.opts.mix {
             return self.res_step();
         }

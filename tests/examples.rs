@@ -1,5 +1,5 @@
 //! Runs the prover on every problem of `examples/` and compares the SZS
-//! status with `tests/expected.txt`. A proof must be a TSTP derivation
+//! status with `tests/expected.txt` (further columns there are options). A proof must be a TSTP derivation
 //! whose refutation the RUP checker accepted.
 
 use std::path::Path;
@@ -16,6 +16,7 @@ fn examples_have_the_expected_status() {
         let (file, want) = (cols.next().unwrap(), cols.next().unwrap());
         let out = Command::new(env!("CARGO_BIN_EXE_epic"))
             .args(["-t", "20"])
+            .args(cols)
             .arg(root.join("examples").join(file))
             .output()
             .expect("cannot run epic");

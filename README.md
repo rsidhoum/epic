@@ -122,10 +122,40 @@ discrimination trees (`src/dtree.rs`). Parent substitutions are kept as the
 unifier's bindings and turned into terms only for clauses of the final
 refutation.
 
+**Inst-Gen on the clauses** (`src/ground.rs`, strategy `epr`). When every
+argument of every atom of the lifted clauses is a variable or a ground term
+(the problem is in EPR, or near it: ground terms act as constants), epic
+also runs Inst-Gen (Ganzinger and Korovin) on the clauses themselves. An
+instance is an input clause under a substitution, and the SAT solver gets
+its ground instance with every variable replaced by one constant, the first
+of the problem. Each instance selects a literal that the model makes true;
+two selected literals of opposite signs that unify are a conflict, and
+their most general unifier gives the two instances to add. When the
+instances become unsatisfiable, those of the unsatisfiable core, grounded
+the same way, turn into critical formulas exactly as a resolution
+refutation's ground instances do, and the main solver and the checker take
+them from there. When no conflict is left, the clauses are satisfiable and
+`epr` stops (epic still gives no answer). The solver prefers false
+(CaDiCaL's `phase` 0), so models are near-minimal and clauses mostly
+select negative literals: on the 100 EPU problems of CASC-30 (30 s, `epr`
+alone) that gives 29 proofs, against 18 with the default. Conflicts are found when a
+literal becomes selected: a fingerprint index (sampling, per predicate, the
+argument positions where the input clauses have constants, as
+`MSC015-1.025`'s are in the last of 25) gives the selected literals it may
+unify with, and the new instances wait in a queue, oldest first, with
+duplicates dropped. If the queue overflows (a million instances), every
+selected literal is looked at again before saturation is claimed. The
+model-guided strategies do not do this well: they instantiate the epsilon
+formulas, whose witnesses nest, where `epr` keeps every instance flat. A
+first try that enumerated ground instances over all the constants blew up
+(1.7 million ground atoms on SYN837-1 in 30 s, without a proof).
+
 The strategies run side by side in one process, each on its own copy of
 the problem, and the first proof wins. By default they are `mix`, `sos`
 and `res`, plus `cost` and then `fifo` when there are cores to spare (at
-most five), each on a thread of its own, up to the number of cores. That
+most five), each on a thread of its own, up to the number of cores. On a
+problem whose clauses are function-free, `epr` comes first, on a thread of
+its own as well (the check clausifies the problem once more). That
 is the order of what each adds on TPTP (5 s, each strategy alone): `mix`
 solves 2277 problems, `sos` adds 102, `res` 56, `cost` 7 and `fifo` 2.
 (`fifo` and `res` are both inside `mix`, so on their own they add little.
@@ -181,9 +211,10 @@ epic [options] FILE
   --age-ratio N         cheapest candidates taken per oldest one (default 1)
   --max-weight N        largest witness term considered (default 400)
   --strategies LIST     strategies run side by side, among fifo, cost, res,
-                        sos and mix (default mix,sos,res, then cost and
-                        fifo when there are cores to spare: one per core,
-                        at most 5)
+                        sos, mix and epr (default mix,sos,res, then cost
+                        and fifo when there are cores to spare: one per
+                        core, at most 5; epr first on function-free
+                        problems)
   --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)
   --cores N             threads; strategy k runs on thread k mod N and the
                         strategies of a thread share it (default: one per
@@ -278,10 +309,11 @@ TPTP problems (234 proved in 5 s on one core) all pass `--structure`.
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 48
+terms) and every problem in `examples/` against `tests/expected.txt`: 51
 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
-non-theorems that must give up, raw epsilon inputs, and inputs that must be
-rejected. Every proof must be a well-formed derivation with a re-checked
+non-theorems that must give up, raw epsilon inputs, inputs that must be
+rejected, and two function-free clause sets that `epr` alone must refute
+or saturate (a third column of `expected.txt` holds options). Every proof must be a well-formed derivation with a re-checked
 refutation. The 36 proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1 (the other six use `@+`,
 which FOF provers do not read).
@@ -377,6 +409,11 @@ one core.
 | iProver 3.9.3, one core | | 51 | 45 |
 | Vampire 5.1.2, one core | | 65 | 55 |
 | VIP 1.718, one core | 13 | 9 | 6 |
+
+The epic rows predate `epr`. Alone, `epr` proves 29 of the 100 EPU
+problems in 30 s on one core (25 of the 57 without equality, 4 of the
+43 with): 16 of them SWV418-423, bounded model checking, where iProver is
+strong. It still misses MSC015 and PLA031 (Vampire only) and SYN8xx.
 
 At CASC-J13 itself (180 s, eight cores), FNE problems solved, with the
 solutions (TSTP proofs) in brackets where they differ: Vampire 5.0.1 94,

@@ -11,6 +11,8 @@ mod index;
 mod dtree;
 mod proof;
 mod resolution;
+mod ground;
+mod rawsat;
 mod search;
 mod store;
 mod tptp;
@@ -63,6 +65,8 @@ enum Strategy {
     /// Inst-Gen and positive resolution together: the model meets the
     /// unit clauses that resolution derives
     Mix,
+    /// Inst-Gen on the clauses themselves, for function-free problems (EPR)
+    Epr,
 }
 
 impl Strategy {
@@ -73,6 +77,7 @@ impl Strategy {
             Strategy::Res => "res",
             Strategy::Sos => "sos",
             Strategy::Mix => "mix",
+            Strategy::Epr => "epr",
         }
     }
 }
@@ -85,9 +90,10 @@ fn usage() -> ! {
          \x20 --age-ratio N         cheapest candidates taken per oldest one (default 1)\n\
          \x20 --max-weight N        largest witness term considered (default 400)\n\
          \x20 --strategies LIST     strategies run side by side, among fifo, cost, res,\n\
-         \x20                       sos and mix (default mix,sos,res, then cost and\n\
-         \x20                       fifo when there are cores to spare: one per core,\n\
-         \x20                       at most 5)\n\
+         \x20                       sos, mix and epr (default mix,sos,res, then cost\n\
+         \x20                       and fifo when there are cores to spare: one per\n\
+         \x20                       core, at most 5; epr first on function-free\n\
+         \x20                       problems)\n\
          \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)\n\
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
          \x20                       strategies of a thread share it (default: one per\n\
@@ -154,6 +160,7 @@ fn parse_args() -> Args {
                         "res" => Strategy::Res,
                         "sos" => Strategy::Sos,
                         "mix" => Strategy::Mix,
+                        "epr" => Strategy::Epr,
                         _ => usage(),
                     })
                     .collect()
@@ -177,19 +184,41 @@ fn parse_args() -> Args {
     }
     a.file = file.unwrap_or_else(|| usage());
     a.batch = a.batch.max(1);
+    a
+}
+
+/// The default strategies (when `--strategies` is not given) and the
+/// threads, once it is known whether the problem is function-free.
+fn portfolio(a: &mut Args, flat: bool) {
     // the default portfolio, in order of the problems each adds (TPTP, 5 s,
     // each strategy alone: mix 2277, then sos +102, res +56, cost +7, fifo
-    // +2): the first three always, the other two on cores to spare
+    // +2): the first three always, the other two on cores to spare; on
+    // function-free problems epr as well, first
     let avail = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     if a.strategies.is_empty() {
         const PORTFOLIO: [Strategy; 5] = [Strategy::Mix, Strategy::Sos, Strategy::Res, Strategy::Cost, Strategy::Fifo];
         let n = if a.cores > 0 { a.cores } else { avail }.clamp(3, PORTFOLIO.len());
-        a.strategies = PORTFOLIO[..n].to_vec();
+        if flat {
+            a.strategies.push(Strategy::Epr);
+        }
+        a.strategies.extend_from_slice(&PORTFOLIO[..n]);
     }
     if a.cores == 0 {
         a.cores = avail.min(a.strategies.len());
     }
-    a
+}
+
+/// Is the clausified problem function-free (as `epr` wants)? On a copy of
+/// the store, which the clausification fills.
+fn flat_problem(st: &Store, statements: &[tptp::Statement]) -> bool {
+    let mut st = st.clone();
+    match translate::lift(&mut st, statements) {
+        Ok(lifted) => {
+            let clauses = resolution::clausify(&mut st, &lifted);
+            ground::flat(&st, &clauses)
+        }
+        Err(_) => false,
+    }
 }
 
 /// Set once a final status is being printed.
@@ -210,7 +239,7 @@ fn watchdog(name: String, limit: Duration) {
 }
 
 fn main() -> ExitCode {
-    let args = parse_args();
+    let mut args = parse_args();
     let start = Instant::now();
     let name = args.file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "problem".into());
     // the search aims to stop at 95% of the limit; the watchdog enforces it
@@ -247,6 +276,9 @@ fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    let flat = args.strategies.is_empty() && flat_problem(&st, &loader.statements);
+    portfolio(&mut args, flat);
+    let args = args;
     let translate_ms = start.elapsed().as_millis();
 
     // every strategy works on its own copy of the store
@@ -267,6 +299,7 @@ fn main() -> ExitCode {
             res_max_weight: args.res_max_weight,
             lemma_lits: args.lemma_lits,
             mix_hints: args.mix_hints,
+            ground: s == Strategy::Epr,
         })
         .collect();
     let mut stores = vec![st];
@@ -277,7 +310,7 @@ fn main() -> ExitCode {
     // the resolution strategies clausify their own copy of the input
     let mut lifted: Vec<Option<Vec<translate::Lifted>>> = Vec::new();
     for (k, st) in stores.iter_mut().enumerate() {
-        lifted.push(if opts[k].resolution { translate::lift(st, &loader.statements).ok() } else { None });
+        lifted.push(if opts[k].resolution || opts[k].ground { translate::lift(st, &loader.statements).ok() } else { None });
     }
     let ctx = Ctx {
         args: &args,
@@ -403,6 +436,12 @@ fn run_group(
                     None => false,
                 };
             }
+            if ctx.opts[members[i]].ground {
+                alive[i] = match lifted[i].take() {
+                    Some(l) => s.set_ground(l),
+                    None => false,
+                };
+            }
             if alive[i] {
                 s.start();
             }
@@ -427,8 +466,9 @@ fn run_group(
         // resolution strategy of the group
         let res_stats = searches[i]
             .res_stats()
-            .or_else(|| searches.iter().find_map(|s| s.res_stats()))
-            .map(|r| format!("{:?}", r));
+            .map(|r| format!("{:?}", r))
+            .or_else(|| searches[i].ground_stats())
+            .or_else(|| searches.iter().find_map(|s| s.res_stats()).map(|r| format!("{:?}", r)));
         let fin = Finish::of(&mut searches[i], outcome, res_stats);
         // print first, then end the process at once: freeing the searches
         // (their indexes, clauses and solvers) can take longer than the

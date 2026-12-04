@@ -61,6 +61,17 @@ fn feature(st: &Store, args: &[TermId], path: &[usize]) -> u32 {
     }
 }
 
+/// The fingerprint of the arguments of a function-free atom at the given
+/// argument positions (at most `LEN`), for atoms too wide for `fingerprint`,
+/// which only looks at the first three arguments.
+pub fn fingerprint_flat(st: &Store, args: &[TermId], positions: &[u32]) -> Fingerprint {
+    let mut fp = [NONE; LEN];
+    for (k, &p) in positions.iter().take(LEN).enumerate() {
+        fp[k] = feature(st, args, &[p as usize]);
+    }
+    fp
+}
+
 /// The fingerprint of `args` (variables of bank `bank`) under a
 /// substitution, given as `deref`, which follows bound variables.
 pub fn fingerprint_by(st: &Store, args: &[TermId], bank: u8, deref: &dyn Fn(TermId, u8) -> (TermId, u8)) -> Fingerprint {
