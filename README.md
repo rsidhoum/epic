@@ -153,7 +153,13 @@ epsilon terms of existential force, so epic answers **Satisfiable**
 model. Not on raw epsilon input, where the clauses do not carry all that
 the input's own epsilon terms ask of a model, nor on a problem with
 numbers and equality (TPTP interprets numbers, so `1 != 2` is implicit,
-and arithmetic is out of scope here). The solver prefers false
+and arithmetic is out of scope here). `epr` alone, 5 s, one core: of
+TPTP's 2560 Satisfiable and CounterSatisfiable FOF and CNF problems it
+runs on the 429 that are function-free and answers 354 (304 in under 0.1
+s); on the 894 unsatisfiable problems of TPTP's EPR and propositional
+classes it runs on 664, refutes 484 and never answers Satisfiable (a first
+version did, on SYO561+1, for lack of the distinct-object axioms). On the
+100 EPS problems of CASC-30 (30 s) it answers 58, all within 4.3 s. The solver prefers false
 (CaDiCaL's `phase` 0), so models are near-minimal and clauses mostly
 select negative literals: on the 100 EPU problems of CASC-30 (30 s, `epr`
 alone) that gives 29 proofs, against 18 with the default. Conflicts are found when a
