@@ -72,3 +72,8 @@ eps-equality-nested.p        Theorem              --strategies mix --proof-form 
 lemma.p                      Theorem
 lemma.p                      Theorem              --strategies res --proof-form lemmas
 lemma.p                      Theorem              --strategies res --proof-form compact
+# mix with lemma terms: a derived unit clause with epsilon terms of its own.
+lattice-lemma.p Unsatisfiable
+lattice-lemma.p Unsatisfiable --strategies mix --lemma-terms
+lattice-lemma.p Unsatisfiable --strategies mix --lemma-terms --lemma-lits 3
+pelletier/p34.p Theorem --strategies mix --lemma-terms

@@ -41,7 +41,7 @@ use crate::cnf::Encoder;
 use crate::ground::{GStatus, Ground};
 use crate::store::{AtomId, FId, FNode, Store, SymKind, TermId, TermNode};
 use crate::translate::Input;
-use crate::resolution::{DagParent, Prover, ResStats, Status};
+use crate::resolution::{DagParent, LemmaParent, Prover, ResStats, Status};
 use crate::translate::Lifted;
 use crate::unify::Unifier;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -70,6 +70,10 @@ pub struct Options {
     pub mix: bool,
     /// `mix`: the longest derived clause used as a lemma.
     pub lemma_lits: usize,
+    /// `mix`: a lemma gets epsilon terms of its own (see `lemma_terms_of`),
+    /// so that an instance of it costs one chain of critical formulas from
+    /// those terms, instead of the expansion of its derivation.
+    pub lemma_terms: bool,
     /// `mix`: one given clause in every `mix_hints` is one the SAT model
     /// makes false (0: none).
     pub mix_hints: u64,
@@ -145,6 +149,14 @@ pub struct Stats {
     /// `mix`: lemmas derived, lemma instances added, time in resolution.
     pub lemmas: usize,
     pub lemma_insts: usize,
+    /// `mix` with `lemma_terms`: derived clauses given epsilon terms, and
+    /// the critical formulas added for them (their justifications and the
+    /// chains of their instances).
+    pub lemma_terms: usize,
+    pub lemma_crit: usize,
+    /// The critical formulas of the certificate that are of lemma terms
+    /// (of types made after `start`).
+    pub core_lemma: usize,
     pub res_ms: u128,
     /// `mix`: work done by resolution and by the model-guided search, in
     /// counted operations.
@@ -511,6 +523,9 @@ pub struct Search<'a> {
     /// `mix`: where the scan for hinted given clauses goes on.
     hint_cursor: usize,
     lemma_cursor: usize,
+    /// `mix` with `lemma_terms`: the epsilon terms of each derived clause
+    /// that has some, outer variables first (see `lemma_terms_of`).
+    lemma_gv: FxHashMap<u32, Vec<(u32, TermId)>>,
     last_round_work: u64,
     /// The proof with lemmas, once resolution has refuted the clauses.
     lemma_result: Option<Proof>,
@@ -582,6 +597,7 @@ impl<'a> Search<'a> {
             long_lemmas: Vec::new(),
             hint_cursor: 0,
             lemma_cursor: 0,
+            lemma_gv: FxHashMap::default(),
             last_round_work: 0,
             lemma_result: None,
         }
@@ -632,7 +648,9 @@ impl<'a> Search<'a> {
                 if self.initial || self.all_tracked {
                     self.ensure_act(t);
                 }
-                if !self.default_chain.contains(&t) && (self.initial || self.root_type[k as usize]) {
+                // types made after `start` (the lemmas' of `mix`) are no roots
+                let root = self.root_type.get(k as usize).copied().unwrap_or(false);
+                if !self.default_chain.contains(&t) && (self.initial || root) {
                     let act = self.ensure_act(t);
                     let t0 = Instant::now();
                     self.add_schema(t, k, act);
@@ -1928,6 +1946,18 @@ impl<'a> Search<'a> {
         }
         self.stats.join_steps += STEPS - steps;
         for (c, sigma) in found {
+            if self.opts.lemma_terms {
+                if self.lemma_terms_of(c) {
+                    let gv = self.lemma_gv[&c].clone();
+                    let vals: FxHashMap<u32, TermId> = (0..sigma.len() as u32).zip(sigma.iter().copied()).collect();
+                    for (e, t) in chain(self.st, &gv, &vals) {
+                        self.add_instance(e, t);
+                        self.stats.lemma_crit += 1;
+                    }
+                    self.stats.lemma_insts += 1;
+                }
+                continue;
+            }
             let bot = self.bot;
             let inst = self.res.as_ref().unwrap().instances_of(self.st, c, sigma, bot, 10_000);
             if let Some(inst) = inst {
@@ -1938,6 +1968,89 @@ impl<'a> Search<'a> {
             }
         }
         from_units
+    }
+
+    /// `mix` with `lemma_terms`: give derived clause `c`, and the derived
+    /// clauses behind it that have none yet, epsilon terms of their own, as
+    /// `lemma_proof` does for a step: those of `! [x1..xn] : C`, outer
+    /// variables first. For each, add the critical formulas from which it
+    /// follows at its terms: a chain per parent, from the parent's own terms
+    /// (an input formula's, or a lemma's) to the instance the inference
+    /// uses. An instance of `c` then costs one chain from its terms.
+    /// False if a clause cannot be given terms (it should not happen).
+    fn lemma_terms_of(&mut self, c: u32) -> bool {
+        if self.lemma_gv.contains_key(&c) {
+            return true;
+        }
+        let bot = self.bot;
+        let (nodes, clauses) = {
+            let p = self.res.as_ref().unwrap();
+            let known = &self.lemma_gv;
+            let nodes = p.derivation(self.st, c, &|x| known.contains_key(&x));
+            let clauses: Vec<FId> = nodes.iter().map(|n| p.clause_formula(self.st, &n.lits)).collect();
+            (nodes, clauses)
+        };
+        for (node, clause) in nodes.into_iter().zip(clauses) {
+            // its variables, those that occur in it
+            let mut vs = Vec::new();
+            for &(a, _) in &node.lits {
+                for &t in self.st.atoms[a as usize].args.iter() {
+                    vars_in(self.st, t, &mut vs);
+                }
+            }
+            vs.sort_unstable();
+            vs.dedup();
+            // its epsilon terms, inner ones first
+            let mut form = clause;
+            let mut gv = Vec::with_capacity(vs.len());
+            for &v in vs.iter().rev() {
+                let neg = self.st.f_not(form);
+                let e = self.st.epsilon(v, neg, true);
+                form = self.st.subst1(form, v, e);
+                gv.push((v, e));
+            }
+            gv.reverse();
+            if !self.st.form_is_ground(form) {
+                return false;
+            }
+            // the values of its variables
+            let mut val: FxHashMap<u32, TermId> = FxHashMap::default();
+            for &(v, e) in &gv {
+                let x = {
+                    let env = |w: u32| val.get(&w).copied();
+                    self.st.subst_term(e, &env, &mut FxHashMap::default())
+                };
+                val.insert(v, x);
+            }
+            // its parents at the instances the inference uses there
+            let mut pairs = Vec::new();
+            for (src, img) in &node.parents {
+                let theta: Vec<TermId> = {
+                    let env = |w: u32| Some(val.get(&w).copied().unwrap_or(bot));
+                    let mut memo = FxHashMap::default();
+                    img.iter().map(|&t| self.st.subst_term(t, &env, &mut memo)).collect()
+                };
+                match src {
+                    LemmaParent::Input { input, vmap } => {
+                        let vals: FxHashMap<u32, TermId> = vmap.iter().copied().zip(theta.iter().copied()).collect();
+                        pairs.extend(chain(self.st, &self.gvars[*input as usize], &vals));
+                    }
+                    LemmaParent::Clause(q) => {
+                        let Some(gq) = self.lemma_gv.get(q) else { return false };
+                        let gq = gq.clone();
+                        let vals: FxHashMap<u32, TermId> = (0..theta.len() as u32).zip(theta.iter().copied()).collect();
+                        pairs.extend(chain(self.st, &gq, &vals));
+                    }
+                }
+            }
+            for (e, t) in pairs {
+                self.add_instance(e, t);
+                self.stats.lemma_crit += 1;
+            }
+            self.stats.lemma_terms += 1;
+            self.lemma_gv.insert(node.id, gv);
+        }
+        self.lemma_gv.contains_key(&c)
     }
 
     /// `mix`: the waiting derived clauses of resolution that the model
@@ -2224,6 +2337,8 @@ impl<'a> Search<'a> {
             }
         }
         let core_inst: Vec<(TermId, TermId, FId)> = core.iter().map(|&i| self.instances[i]).collect();
+        self.stats.core_lemma =
+            core_inst.iter().filter(|&&(e, _, _)| self.st.eps_type(e).map_or(false, |k| k as usize >= self.root_type.len())).count();
         let mut proof = Proof { inputs, core: core_inst, total_instances: total, checked: None, clauses: 0, lemmas: Vec::new(), derived: 0 };
         if !self.opts.certify {
             return proof;

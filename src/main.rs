@@ -49,6 +49,7 @@ struct Args {
     cores: usize,
     res_max_weight: u32,
     lemma_lits: usize,
+    lemma_terms: bool,
     mix_hints: u64,
     /// Only print the problem back, includes expanded and fully parenthesized.
     print_tptp: bool,
@@ -103,6 +104,10 @@ fn usage() -> ! {
          \x20                       strategy, at most the cores available)\n\
          \x20 --res-max-weight N    heaviest clause kept by res and sos (default 100)\n\
          \x20 --lemma-lits N        mix: longest derived clause used as a lemma (default 1)\n\
+         \x20 --lemma-terms         mix: a lemma gets epsilon terms of its own, and an\n\
+         \x20                       instance of it costs one chain of critical\n\
+         \x20                       formulas from them (default: the expansion of its\n\
+         \x20                       derivation down to the input formulas)\n\
          \x20 --mix-hints N         mix: one given clause in N is one the SAT model\n\
          \x20                       makes false (default 0: none)\n\
          \x20 --print-tptp          print the problem, includes expanded and fully\n\
@@ -141,6 +146,7 @@ fn parse_args() -> Args {
         cores: 0,
         res_max_weight: 100,
         lemma_lits: 1,
+        lemma_terms: false,
         mix_hints: 0,
         print_tptp: false,
     };
@@ -191,6 +197,7 @@ fn parse_args() -> Args {
             "--print-tptp" => a.print_tptp = true,
             "--res-max-weight" => a.res_max_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--lemma-lits" => a.lemma_lits = val(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--lemma-terms" => a.lemma_terms = true,
             "--mix-hints" => a.mix_hints = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "-h" | "--help" => usage(),
             s if s.starts_with('-') => {
@@ -329,6 +336,7 @@ fn main() -> ExitCode {
             res_sos: s == Strategy::Sos,
             res_max_weight: args.res_max_weight,
             lemma_lits: args.lemma_lits,
+            lemma_terms: args.lemma_terms,
             mix_hints: args.mix_hints,
             ground: s == Strategy::Epr,
             proof_form: args.proof_form,
@@ -565,8 +573,8 @@ fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
         );
         if stats.lemmas > 0 || stats.res_ms > 0 {
             println!(
-                "% stats: lemmas {} lemma instances {} resolution ms {} work resolution {} model {} visited {} satvars {}",
-                stats.lemmas, stats.lemma_insts, stats.res_ms, stats.res_work, stats.model_work, stats.visited, stats.sat_vars
+                "% stats: lemmas {} lemma instances {} lemma terms {} lemma critical {} in core {} resolution ms {} work resolution {} model {} visited {} satvars {}",
+                stats.lemmas, stats.lemma_insts, stats.lemma_terms, stats.lemma_crit, stats.core_lemma, stats.res_ms, stats.res_work, stats.model_work, stats.visited, stats.sat_vars
             );
         }
         println!(

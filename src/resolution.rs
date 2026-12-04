@@ -83,6 +83,22 @@ pub enum DagParent {
     Derived(usize),
 }
 
+/// A derived clause behind a lemma of `mix` (see `derivation`).
+pub struct LemmaNode {
+    pub id: u32,
+    pub lits: Vec<Lit>,
+    /// Its parents, each with the images of its variables as terms over the
+    /// variables of this clause (and others, left open).
+    pub parents: Vec<(LemmaParent, Vec<TermId>)>,
+}
+
+pub enum LemmaParent {
+    /// A clause of input formula `input` (as in `DagParent`).
+    Input { input: u32, vmap: Box<[u32]> },
+    /// A derived clause, by its number.
+    Clause(u32),
+}
+
 /// The substitution of an inference: the bindings of its banks, and the
 /// names given to the variables of the derived clause.
 struct Subst {
@@ -1507,6 +1523,70 @@ impl Prover {
             out.push(DagNode { lits: cl.lits.to_vec(), nvars: cl.nvars, parents: ps });
         }
         Some(out)
+    }
+
+    /// The parents of derived clause `c`, each with the images of its
+    /// variables as terms over the variables of `c` (and others, left open).
+    fn parent_images(&self, st: &mut Store, c: u32) -> Vec<(u32, Vec<TermId>)> {
+        let From::Infer { parents, subst } = &self.clauses[c as usize].from else { return Vec::new() };
+        let u = subst.as_ref().map(|s| Unifier::from_snapshot(&s.banks));
+        let mut names: FxHashMap<(u32, u8), u32> = subst.as_ref().map(|s| s.names.iter().copied().collect()).unwrap_or_default();
+        parents
+            .iter()
+            .map(|(p, img)| {
+                let img: Vec<TermId> = match img {
+                    Img::Terms(ts) => ts.to_vec(),
+                    Img::Bank(b) => {
+                        let u = u.as_ref().expect("a bank image needs the substitution");
+                        (0..self.clauses[*p as usize].nvars)
+                            .map(|v| {
+                                let t = st.var(v);
+                                u.resolve(st, t, *b, &mut names)
+                            })
+                            .collect()
+                    }
+                };
+                (*p, img)
+            })
+            .collect()
+    }
+
+    /// The derived clauses behind derived clause `root`, itself included,
+    /// that `known` does not hold, each after its derived parents (`mix`
+    /// with lemma terms: those that need epsilon terms of their own).
+    pub fn derivation(&self, st: &mut Store, root: u32, known: &dyn Fn(u32) -> bool) -> Vec<LemmaNode> {
+        let mut out: Vec<LemmaNode> = Vec::new();
+        let mut done: FxHashSet<u32> = FxHashSet::default();
+        let mut stack = vec![(root, false)];
+        while let Some((c, expanded)) = stack.pop() {
+            if done.contains(&c) || known(c) || !matches!(self.clauses[c as usize].from, From::Infer { .. }) {
+                continue;
+            }
+            if !expanded {
+                stack.push((c, true));
+                if let From::Infer { parents, .. } = &self.clauses[c as usize].from {
+                    for (p, _) in parents {
+                        stack.push((*p, false));
+                    }
+                }
+                continue;
+            }
+            let parents = self
+                .parent_images(st, c)
+                .into_iter()
+                .map(|(p, img)| {
+                    let src = match &self.clauses[p as usize].from {
+                        From::Input { input, vmap } => LemmaParent::Input { input: *input, vmap: vmap.clone() },
+                        From::Infer { .. } => LemmaParent::Clause(p),
+                    };
+                    (src, img)
+                })
+                .collect();
+            let cl = &self.clauses[c as usize];
+            done.insert(c);
+            out.push(LemmaNode { id: c, lits: cl.lits.to_vec(), parents });
+        }
+        out
     }
 
     /// The formula of a clause: the disjunction of its literals, the atoms

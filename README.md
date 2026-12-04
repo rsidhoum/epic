@@ -123,6 +123,28 @@ strategies work this way:
   hints, they solved the same 61, with a median time ratio of 0.99. The
   scan itself cost 5 problems. Default 0 (off).
 
+  With `--lemma-terms`, a lemma's instance costs one chain instead of the
+  expansion of its derivation. The lemma, and each derived clause behind
+  it that has none yet, gets epsilon terms of its own, as a step of a
+  proof with lemmas does (`! [X1..Xn] : C`, outer variables first). Once,
+  the critical formulas from which it follows at those terms go to the
+  solver: a chain per parent, from the parent's own terms (an input
+  formula's or a lemma's) to the instance the inference used. Then each
+  instance of the lemma is one chain from its terms. These critical
+  formulas are of terms that are not in the input; a certificate that
+  needs them prints and checks them like the others (each from the choice
+  axiom of its symbol). Measured by work, which does not depend on the
+  load: on LCL017-1 the model needs half the work (13 lemma instances
+  against 42 expansions, which also stop at 10,000 input instances), but
+  the proof still comes from resolution; on LCL3xx+2 nothing changes; with
+  `--lemma-lits 3` it costs much more work on NLP011+1 (74.5M units of
+  resolution against 2.7M, with 1321 lemma critical formulas in the
+  certificate) and much less on PUZ035-7 (1.1M against 13.2M). On the
+  300-problem sample (5 s) `mix` proves 88 without and 90 with (units
+  only), 88 and 86 with `--lemma-lits 3`, but the two gains take the same
+  work either way: the machine was loaded. No gain, so it is off by
+  default; `examples/lattice-lemma.p` uses it.
+
 Both keep Prover9's given-clause discipline: the input clauses first, then
 in every nine picks the oldest clause once, the lightest negative clause
 four times and the lightest other clause four times. Derived clauses
@@ -263,6 +285,10 @@ epic [options] FILE
                         strategy, at most the cores available)
   --res-max-weight N    heaviest clause kept by res and sos (default 100)
   --lemma-lits N        mix: longest derived clause used as a lemma (default 1)
+  --lemma-terms         mix: a lemma gets epsilon terms of its own, and an
+                        instance of it costs one chain of critical
+                        formulas from them (default: the expansion of its
+                        derivation down to the input formulas)
   --mix-hints N         mix: one given clause in N is one the SAT model
                         makes false (default 0: none)
   --print-tptp          print the problem, includes expanded and fully
@@ -473,8 +499,8 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 69
-runs of 60 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
+terms) and every problem in `examples/` against `tests/expected.txt`: 73
+runs of 61 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
 inputs that must be
@@ -483,7 +509,9 @@ satisfiable, one of them with equality, a distinct-object theorem, and a
 problem with numbers on which `epr` must not answer (a third column of `expected.txt` holds options), and
 nine runs in the other proof forms, among them `lemma.p` (a derived
 clause used at two instances) and `empty-clause.p` (whose empty clause is
-an input clause). Every proof must be a well-formed derivation with a re-checked
+an input clause), and four runs of `mix` with lemma terms, among them
+`lattice-lemma.p`, whose certificate holds critical formulas of a
+lemma's own terms. Every proof must be a well-formed derivation with a re-checked
 refutation. The proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
 portfolio in each of the three forms (the model-guided search proves these
