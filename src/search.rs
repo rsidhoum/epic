@@ -1430,12 +1430,15 @@ impl<'a> Search<'a> {
 
     /// Work done so far by the model-guided search, in counted operations,
     /// weighted to follow its time: items `gather` visits, SAT variables per
-    /// solver call, and a quarter of the scans, unifications and instances.
-    /// (Fitted on 165 problems: the work per millisecond then varies by a
-    /// factor of 1.9 between quartiles, against 15 unweighted.)
+    /// solver call, a quarter of the scans, unifications and instances, and
+    /// a sixteenth of the match steps of the lemma (and hint) joins. (Fitted
+    /// on 165 problems: the work per millisecond then varies by a factor of
+    /// 1.9 between quartiles, against 15 unweighted; the joins on 183 more,
+    /// where counting each step whole bought 150000 units of resolution per
+    /// round with steps that take a few milliseconds.)
     fn model_work(&self) -> u64 {
         let s = &self.stats;
-        (s.visited + s.sat_vars + s.join_steps + (s.scanned + s.specialized + s.unifications + s.instances + s.insts) / 4) as u64
+        (s.visited + s.sat_vars + s.join_steps / 16 + (s.scanned + s.specialized + s.unifications + s.instances + s.insts) / 4) as u64
     }
 
     /// `mix`: resolution for about as long as the last model round took,

@@ -83,14 +83,23 @@ strategies work this way:
   as the last model round did, measured in counted operations and not in
   time, so a run does not depend on the machine's load: up to the time
   limit, the same problem gives the same search. (Resolution work: generated
-  clauses, subsumption and unit tests, unification attempts. Model work:
+  clauses, subsumption and unit tests, unification attempts, and one per
+  128 literal matches a subsumption test backtracks through. Model work:
   items visited when the literals are selected, SAT variables per solver
-  call, and a quarter of the scans, unifications and instances. These
-  weights make work per millisecond the most even across 165 sample
-  problems. 3/2 units of resolution per unit of model work give the two
-  about equal time on the median problem; a slice is at least 10000 units,
-  about 10 ms.) A unit clause that `res` derives is a
-  lemma. When a ground atom of the SAT problem matches a lemma and the model
+  call, a quarter of the scans, unifications and instances, and a
+  sixteenth of the match steps of the lemma joins. These weights make work
+  per millisecond the most even across 165 sample problems, and 195 and
+  183 more for the two step counts. 3/2 units of resolution per unit of
+  model work give the two about equal time on the median problem; a slice
+  is at least 10000 units, about 10 ms.) Without the step counts, a
+  subsumption test on SYN917+1 (423 matches) counted as little as one that
+  fails at once, and every lemma scan bought up to 150000 units of
+  resolution: `mix` took 1.5–3 s on problems `fifo` alone proves in 10–300
+  ms, and the default portfolio on one core lost 19 problems at 5 s that
+  it had proved before. With them it proves 12 of the 19 (4 without), and
+  the same number as without on two other samples (236 of 300, 213 of
+  268); `mix` alone, 5 s, is even (+5 −4 of 629). A unit clause that
+  `res` derives is a lemma. When a ground atom of the SAT problem matches a lemma and the model
   makes the lemma false there, the lemma's critical formulas at that instance
   go to the solver, at most 256 a round. So resolution's lemmas correct the
   model, and the model chooses which instances of them matter. With

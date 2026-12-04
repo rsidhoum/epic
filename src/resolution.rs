@@ -98,8 +98,11 @@ pub struct ResStats {
     /// Dropped because the waiting set was full, and displaced from it.
     pub limit_deleted: usize,
     pub displaced: usize,
-    /// Subsumption and unit deletion candidates tested.
+    /// Subsumption and unit deletion candidates tested, and the literal
+    /// matches the subsumption tests tried (one test can backtrack through
+    /// thousands).
     pub sub_tests: usize,
+    pub sub_steps: usize,
     pub unit_tests: usize,
     /// Resolution partners tried, and unified.
     pub res_tries: usize,
@@ -478,10 +481,12 @@ fn subsumes(
     bind: &mut Vec<Option<TermId>>,
     trail: &mut Vec<u32>,
     used: &mut Vec<bool>,
+    steps: &mut usize,
 ) -> bool {
     if d.len() > c.len() {
         return false;
     }
+    #[allow(clippy::too_many_arguments)]
     fn go(
         st: &Store,
         d: &[Lit],
@@ -490,6 +495,7 @@ fn subsumes(
         used: &mut [bool],
         bind: &mut [Option<TermId>],
         trail: &mut Vec<u32>,
+        steps: &mut usize,
     ) -> bool {
         if k == d.len() {
             return true;
@@ -500,9 +506,10 @@ fn subsumes(
                 continue;
             }
             let mark = trail.len();
+            *steps += 1;
             if match_atom(st, da, ca, bind, trail) {
                 used[i] = true;
-                if go(st, d, c, k + 1, used, bind, trail) {
+                if go(st, d, c, k + 1, used, bind, trail, steps) {
                     return true;
                 }
                 used[i] = false;
@@ -516,7 +523,7 @@ fn subsumes(
     trail.clear();
     used.clear();
     used.resize(c.len(), false);
-    go(st, d, c, 0, used, bind, trail)
+    go(st, d, c, 0, used, bind, trail, steps)
 }
 
 fn term_mask(st: &Store, t: TermId, m: &mut u64) {
@@ -736,7 +743,7 @@ impl Prover {
                         continue;
                     }
                     self.stats.sub_tests += 1;
-                    if subsumes(st, &dc.lits, dc.nvars, &lits, &mut self.mbind, &mut self.mtrail, &mut self.mused) {
+                    if subsumes(st, &dc.lits, dc.nvars, &lits, &mut self.mbind, &mut self.mtrail, &mut self.mused, &mut self.stats.sub_steps) {
                         self.stats.subsumed += 1;
                         return None;
                     }
@@ -905,10 +912,13 @@ impl Prover {
     }
 
     /// Work done so far, in counted operations: unlike time, the same on
-    /// every run (`mix` shares its time by it).
+    /// every run (`mix` shares its time by it). A subsumption test counts
+    /// one, plus one per 128 literal matches it backtracks through (fitted
+    /// on 195 problems as `Search::model_work` was: the spread of work per
+    /// millisecond is least then; SYN917+1 makes 423 matches per test).
     pub fn work(&self) -> u64 {
         let s = &self.stats;
-        (s.generated + s.sub_tests + s.unit_tests + s.res_tries) as u64
+        (s.generated + s.sub_tests + s.sub_steps / 128 + s.unit_tests + s.res_tries) as u64
     }
 
     /// As `run`, until `work` has grown by `budget` or the deadline.
