@@ -221,30 +221,32 @@ which FOF provers do not read).
 
 All 3004 problems of TPTP v10.0.0 that are equality-free FOF or CNF with
 status Theorem, Unsatisfiable or ContradictoryAxioms. Each problem got 5 s on
-one core, with 14 problems at a time on a 16-thread laptop CPU. Vampire 5.1.2
-(upstream master `ace336e`, `--mode casc`, one core) ran under the same
-conditions. This table is for the two Inst-Gen strategies alone, before
-`res` and `sos` were added; see the sample below for the current version.
+one core (the four strategies interleaved) and at most 3 GB of memory, with
+14 problems at a time on a 16-thread laptop CPU. Vampire 5.1.2 (upstream
+master `ace336e`, `--mode casc`, one core) ran under the same conditions.
 
-| Class | Problems | epic | Vampire | both | epic only |
-|---|---|---|---|---|---|
-| FOF_THM_RFO_NEQ | 1305 | 786 | 1133 | 780 | 6 |
-| CNF_UNS_RFO_NEQ | 1131 | 645 | 928 | 641 | 4 |
-| CNF_UNS_EPR_NEQ | 535 | 383 | 459 | 376 | 7 |
-| FOF_UNS_RFO_NEQ | 27 | 25 | 25 | 25 | 0 |
-| FOF_CAX_RFO_NEQ, FOF_THM_EPR_NEQ | 6 | 5 | 6 | 5 | 0 |
-| **Total** | **3004** | **1844** | **2551** | **1827** | **17** |
+| Class | Problems | epic | Vampire | both | epic only | Vampire only |
+|---|---|---|---|---|---|---|
+| FOF_THM_RFO_NEQ | 1305 | 1060 | 1133 | 1043 | 17 | 90 |
+| CNF_UNS_RFO_NEQ | 1131 | 848 | 928 | 836 | 12 | 92 |
+| CNF_UNS_EPR_NEQ | 535 | 397 | 459 | 390 | 7 | 69 |
+| FOF_UNS_RFO_NEQ | 27 | 25 | 25 | 25 | 0 | 0 |
+| FOF_CAX_RFO_NEQ, FOF_THM_EPR_NEQ | 6 | 5 | 6 | 5 | 0 | 1 |
+| **Total** | **3004** | **2335** | **2551** | **2299** | **36** | **252** |
 
-- Every answer was Theorem, Unsatisfiable or Timeout: no GaveUp, no crash.
-- Most proofs are quick: 1435 of the 1844 took under 0.1 s, 1747 under 1 s.
-- The two Inst-Gen strategies side by side solve 1844 problems; alone,
-  they solve 1839 and 1832, and 1866 between them at 5 s each.
-- With all four strategies (the current default, still on one core), a
-  random sample of 300 of these problems went from 188 solved to 233, for
-  one lost (SYO665-1). Vampire solves 253 of the sample. A full run with
-  the current version is still to be done.
-- The problems only epic solves include SYN121-1, SYN250-1, PUZ031+2,
-  MED005+1, COM005-1 and SWV420-1.005.
+- Every answer was Theorem, Unsatisfiable or Timeout: no GaveUp, no crash,
+  no memory-out.
+- Most proofs are quick: 1579 of the 2335 took under 0.1 s, 2036 under 1 s.
+- Before `res` and `sos` were added, the two Inst-Gen strategies solved
+  1844 of these problems under the same conditions. The four strategies
+  solve 511 problems more and lose 15, among them COM005-1, SYO665-1 and
+  GEO222+1, which the Inst-Gen strategies solve when they have the 5 s to
+  themselves.
+- The gap to Vampire went from 707 problems to 216: 73 in FOF_THM_RFO_NEQ,
+  80 in CNF_UNS_RFO_NEQ and 62 in CNF_UNS_EPR_NEQ, so two thirds of it in
+  the CNF classes.
+- The 36 problems only epic solves include SYN121-1, SYN250-1, PUZ031+2,
+  MED005+1, SWV420-1.005, LCL656+1.015 and four CSR115 problems.
 - Vampire's one CounterSatisfiable answer, KRS180+1, is right: its TPTP
   status (Theorem) is wrong in v10.0.0, because the predicate `status` is
   unconstrained in `Axioms/KRS001+1.ax`.
