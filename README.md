@@ -238,15 +238,32 @@ master `ace336e`, `--mode casc`, one core) ran under the same conditions.
   no memory-out.
 - Most proofs are quick: 1579 of the 2335 took under 0.1 s, 2036 under 1 s.
 - Before `res` and `sos` were added, the two Inst-Gen strategies solved
-  1844 of these problems under the same conditions. The four strategies
-  solve 511 problems more and lose 15, among them COM005-1, SYO665-1 and
-  GEO222+1, which the Inst-Gen strategies solve when they have the 5 s to
-  themselves.
+  1839 and 1844 of these problems in two runs under the same conditions
+  (runs at 5 s vary by a few problems). Against the run with 1839, the four
+  strategies solve 511 problems more and lose 15, among them COM005-1,
+  SYO665-1 and GEO222+1, which the Inst-Gen strategies solve when they have
+  the 5 s to themselves.
 - The gap to Vampire went from 707 problems to 216: 73 in FOF_THM_RFO_NEQ,
   80 in CNF_UNS_RFO_NEQ and 62 in CNF_UNS_EPR_NEQ, so two thirds of it in
   the CNF classes.
 - The 36 problems only epic solves include SYN121-1, SYN250-1, PUZ031+2,
   MED005+1, SWV420-1.005, LCL656+1.015 and four CSR115 problems.
+- Each strategy alone, with the whole 5 s (`--strategies`):
+
+  | Strategy | solved | solved by no other |
+  |---|---|---|
+  | `fifo` | 1841 | 7 |
+  | `cost` | 1831 | 4 |
+  | `res` | 2007 | 302 |
+  | `sos` | 1747 | 76 |
+  | union of the four | 2440 | |
+
+  The model-guided pair solves 251 problems that neither resolution
+  strategy solves, and the resolution pair 565 that neither model-guided
+  one solves. The union beats the interleaved run by 105: on one core the
+  time split costs that much. `res` and `sos` gave up on 36 and 99 problems
+  (they drop clauses). The SAT solver takes 12% of the time of `fifo` and
+  11% of `cost`; selecting literals and unifying them, 57% and 54%.
 - Vampire's one CounterSatisfiable answer, KRS180+1, is right: its TPTP
   status (Theorem) is wrong in v10.0.0, because the predicate `status` is
   unconstrained in `Axioms/KRS001+1.ax`.
@@ -257,7 +274,7 @@ master `ace336e`, `--mode casc`, one core) ran under the same conditions.
 
 The problems of the last two CASCs that are in epic's scope: FNE (FOF
 theorems without equality, 100 problems) of CASC-J13 (2026) and of CASC-30
-(2025), and EPU (unsatisfiable EPR, 100 problems, 42 of them with
+(2025), and EPU (unsatisfiable EPR, 100 problems, 43 of them with
 equality) of CASC-30. Each problem got 30 s on the same laptop, several
 problems at a time (up to 14); the competitions gave 180 s (J13, on an
 8-core CPU per problem) and 240 s (CASC-30).
@@ -282,7 +299,12 @@ one core.
 At CASC-J13 itself (180 s, eight cores), FNE problems solved, with the
 solutions (TSTP proofs) in brackets where they differ: Vampire 5.0.1 94,
 E 3.5.1 75, iProver 3.9.4 64 (63), Prover9 2026-6A 50, Prover9 1109a 23
-(0), VIP 1.718 14.
+(0), VIP 1.718 14. Under the same limits (180 s, `--cores 4`, two problems at
+a time and at most 4.5 GB each, the laptop's share), epic proves 61, against
+58 in 30 s; 31 other problems reach the memory cap, after 77 s on average,
+so 61 is a lower bound. (On LCL646+1.015 the cap shows as a crash: an
+allocation failure inside CaDiCaL aborts the process instead of giving
+MemoryOut.)
 
 - epic proves twice as many FNE problems as Prover9 1109a. On one core it
   misses 3 J13 and 9 CASC-30 problems that Prover9 proves; all but two are
@@ -358,14 +380,23 @@ and a propositional refutation.
 
 It does not add expressive power over first-order logic: with the choice
 axioms, every such problem is equisatisfiable with a FOF one (that is the
-first epsilon theorem at work). The semantics is that of the intensional
-epsilon calculus: alpha-equivalent terms are the same term
+first epsilon theorem at work). The semantics is that of the epsilon
+calculus, substitutive but not extensional (in the terms of Giese and
+Ahrendt, TABLEAUX 1999): alpha-equivalent terms are the same term
 (`eps-alpha.p`), but `@+[X] : (p(X) & q(X))` and `@+[X] : (q(X) & p(X))`
 are different terms, so `r(e1) <=> r(e2)` is not valid and epic gives up
 (`eps-intensional.p`). The extensional calculus, where terms with
 equivalent bodies are equal, needs equality, which epic does not have. The
 choice operator of higher-order logic (TPTP `@+` in THF) is extensional,
 so a higher-order prover that reads it answers a different question.
+
+One gap remains on epsilon input: canonical types share a parameter among
+repeated subterms (see `src/store.rs`), so `@+[X] : p(X, a, a)` written
+directly and `@+[X] : p(X, a, Y)` with `a` for `Y` are different terms.
+From `! [Y] : q(@+[X] : p(X, a, Y))`, epic does not derive
+`q(@+[X] : p(X, a, a))`, which takes one critical formula in the epsilon
+calculus; it gives up. This is sound, and it does not affect first-order
+input, where all the terms of a quantifier occurrence have the same type.
 
 ## Limitations and next steps
 
