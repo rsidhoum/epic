@@ -63,6 +63,10 @@ pub struct Options {
     pub res_max_weight: u32,
     /// Resolution from the goal (set of support).
     pub res_sos: bool,
+    /// Model-guided search and resolution together (`mix`): the unit
+    /// clauses that resolution derives are lemmas, whose instances the
+    /// model contradicts are added as critical formulas.
+    pub mix: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +108,10 @@ pub struct Stats {
     pub lit_ms: u128,
     pub unify_ms: u128,
     pub certify_ms: u128,
+    /// `mix`: lemmas derived, lemma instances added, time in resolution.
+    pub lemmas: usize,
+    pub lemma_insts: usize,
+    pub res_ms: u128,
 }
 
 pub struct Proof {
@@ -420,6 +428,14 @@ pub struct Search<'a> {
     /// variables with the epsilon terms they stand for.
     res: Option<Box<Prover>>,
     gvars: Vec<Vec<(u32, TermId)>>,
+    /// `mix`: resolution no longer runs (saturated, or its refutation did
+    /// not carry over); the lemmas, the clauses scanned for them, the
+    /// lemma instances added, and the duration of the last model round.
+    res_stopped: bool,
+    lemmas: Vec<u32>,
+    lemma_scan: usize,
+    lemma_done: FxHashSet<(u32, Vec<TermId>)>,
+    last_round: std::time::Duration,
 }
 
 impl<'a> Search<'a> {
@@ -480,6 +496,11 @@ impl<'a> Search<'a> {
             res: None,
             gvars: Vec::new(),
             stats: Stats::default(),
+            res_stopped: false,
+            lemmas: Vec::new(),
+            lemma_scan: 0,
+            lemma_done: FxHashSet::default(),
+            last_round: std::time::Duration::ZERO,
         }
     }
 
@@ -760,8 +781,9 @@ impl<'a> Search<'a> {
     }
 
     fn atom_value(&self, a: AtomId) -> bool {
-        // atoms outside the SAT problem are unconstrained: read them as false
-        self.enc.atom_var(a).map_or(false, |v| self.model[v as usize])
+        // atoms outside the SAT problem, or encoded since the last solve (mix
+        // adds lemma instances between rounds), are unconstrained: read them as false
+        self.enc.atom_var(a).map_or(false, |v| self.model.get(v as usize).copied().unwrap_or(false))
     }
 
     /// The instance `theta . u` of variant `k` of instance `i` (in bank
@@ -1286,12 +1308,102 @@ impl<'a> Search<'a> {
 
     /// One round: a SAT call, then the instances its model asks for.
     pub fn step(&mut self) -> Step {
-        if self.res.is_some() {
+        if self.res.is_some() && !self.opts.mix {
             return self.res_step();
         }
         if self.expired() {
             return Step::Done(Outcome::Timeout);
         }
+        if self.res.is_some() && !self.res_stopped {
+            if let Some(done) = self.mix_res_slice() {
+                return done;
+            }
+        }
+        let round_start = Instant::now();
+        let r = self.model_round();
+        self.last_round = round_start.elapsed();
+        r
+    }
+
+    /// `mix`: resolution for about as long as the last model round took.
+    fn mix_res_slice(&mut self) -> Option<Step> {
+        let t0 = Instant::now();
+        let mut until = t0 + self.last_round.max(std::time::Duration::from_millis(10));
+        if let Some(d) = self.opts.deadline {
+            until = until.min(d);
+        }
+        let prover = self.res.as_mut().unwrap();
+        let status = prover.run(self.st, until);
+        self.stats.res_ms += t0.elapsed().as_millis();
+        match status {
+            Status::Running => None,
+            Status::Saturated => {
+                self.res_stopped = true;
+                None
+            }
+            Status::Refuted => {
+                self.res_stopped = true;
+                let inst = self.res.as_ref().unwrap().instances(self.st, self.bot, 200_000)?;
+                for (input, vals) in inst {
+                    self.add_chain(input, &vals);
+                }
+                None // the next SAT call decides
+            }
+        }
+    }
+
+    /// `mix`: for each lemma, the ground atoms of the SAT problem that are
+    /// instances of it and false in the model (as the lemma reads them):
+    /// the input instances behind that instance of the lemma are added, as
+    /// critical formulas, which the model must then satisfy.
+    fn lemma_conflicts(&mut self) {
+        let Some(p) = self.res.as_ref() else { return };
+        let new = p.derived_units(self.lemma_scan);
+        self.lemma_scan = p.nclauses();
+        self.stats.lemmas += new.len();
+        self.lemmas.extend(new);
+        const BUDGET: usize = 256;
+        let mut found: Vec<(u32, Vec<TermId>)> = Vec::new();
+        let mut bind: Vec<Option<TermId>> = Vec::new();
+        let mut trail: Vec<u32> = Vec::new();
+        'lemmas: for &c in &self.lemmas {
+            let (pat, sign, nvars) = p.unit(c);
+            let pred = self.st.atoms[pat as usize].pred;
+            let Some(atoms) = self.atoms_by_pred.get(&pred) else { continue };
+            for &a in atoms {
+                if !self.st.atoms[a as usize].ground || self.atom_value(a) == sign {
+                    continue;
+                }
+                let Some(_) = self.enc.atom_var(a) else { continue };
+                bind.clear();
+                bind.resize(nvars as usize, None);
+                trail.clear();
+                if crate::resolution::match_atom(self.st, pat, a, &mut bind, &mut trail) {
+                    let sigma: Vec<TermId> = bind.iter().map(|b| b.unwrap_or(self.bot)).collect();
+                    if self.lemma_done.insert((c, sigma.clone())) {
+                        found.push((c, sigma));
+                        if found.len() >= BUDGET {
+                            break 'lemmas;
+                        }
+                    }
+                }
+            }
+        }
+        for (c, sigma) in found {
+            let bot = self.bot;
+            let inst = self.res.as_ref().unwrap().instances_of(self.st, c, sigma, bot, 10_000);
+            if let Some(inst) = inst {
+                for (input, vals) in inst {
+                    self.add_chain(input, &vals);
+                }
+                self.stats.lemma_insts += 1;
+            }
+        }
+    }
+
+    /// A round of the model-guided search: a SAT call, then the instances
+    /// its model asks for.
+    fn model_round(&mut self) -> Step {
         self.stats.rounds += 1;
         let t0 = Instant::now();
         let r = self.sat.solve();
@@ -1312,6 +1424,13 @@ impl<'a> Search<'a> {
         self.stats.select_ms += t0.elapsed().as_millis();
         if changed {
             return Step::Continue;
+        }
+        if self.opts.mix {
+            let n = self.stats.lemma_insts;
+            self.lemma_conflicts();
+            if self.stats.lemma_insts != n {
+                return Step::Continue;
+            }
         }
         let t0 = Instant::now();
         // the batch starts small and doubles every round up to its limit
@@ -1358,6 +1477,9 @@ impl<'a> Search<'a> {
                 if self.acts.len() != n {
                     return Step::Continue;
                 }
+            }
+            if self.res.is_some() && !self.res_stopped {
+                return Step::Continue; // `mix`: resolution goes on
             }
             return Step::Done(Outcome::Saturated);
         }

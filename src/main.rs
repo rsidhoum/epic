@@ -58,6 +58,9 @@ enum Strategy {
     Res,
     /// the same with set-of-support resolution, from the goal
     Sos,
+    /// Inst-Gen and positive resolution together: the model meets the
+    /// unit clauses that resolution derives
+    Mix,
 }
 
 impl Strategy {
@@ -67,6 +70,7 @@ impl Strategy {
             Strategy::Cost => "cost",
             Strategy::Res => "res",
             Strategy::Sos => "sos",
+            Strategy::Mix => "mix",
         }
     }
 }
@@ -78,8 +82,8 @@ fn usage() -> ! {
          \x20 --batch N             most instances added between two SAT calls (default 2048)\n\
          \x20 --age-ratio N         cheapest candidates taken per oldest one (default 1)\n\
          \x20 --max-weight N        largest witness term considered (default 400)\n\
-         \x20 --strategies LIST     strategies run side by side, among fifo, cost, res\n\
-         \x20                       and sos (default fifo,cost,res,sos)\n\
+         \x20 --strategies LIST     strategies run side by side, among fifo, cost, res,\n\
+         \x20                       sos and mix (default fifo,cost,res,sos)\n\
          \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)\n\
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
          \x20                       strategies of a thread share it (default 1)\n\
@@ -139,6 +143,7 @@ fn parse_args() -> Args {
                         "cost" => Strategy::Cost,
                         "res" => Strategy::Res,
                         "sos" => Strategy::Sos,
+                        "mix" => Strategy::Mix,
                         _ => usage(),
                     })
                     .collect()
@@ -226,7 +231,8 @@ fn main() -> ExitCode {
             trace: args.trace,
             age_ratio: args.age_ratio,
             cost_queue: s == Strategy::Cost,
-            resolution: s == Strategy::Res || s == Strategy::Sos,
+            resolution: s == Strategy::Res || s == Strategy::Sos || s == Strategy::Mix,
+            mix: s == Strategy::Mix,
             res_sos: s == Strategy::Sos,
             res_max_weight: args.res_max_weight,
         })
@@ -448,6 +454,9 @@ fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
             f.nclauses,
             st.terms.len()
         );
+        if stats.lemmas > 0 || stats.res_ms > 0 {
+            println!("% stats: lemmas {} lemma instances {} resolution ms {}", stats.lemmas, stats.lemma_insts, stats.res_ms);
+        }
         println!(
             "% stats: conflicts {} scanned {} specialized {} pool {} unifications {} checked {}",
             stats.conflicts,

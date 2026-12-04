@@ -325,7 +325,7 @@ fn match_term(st: &Store, p: TermId, t: TermId, bind: &mut [Option<TermId>], tra
     }
 }
 
-fn match_atom(st: &Store, p: AtomId, t: AtomId, bind: &mut [Option<TermId>], trail: &mut Vec<u32>) -> bool {
+pub(crate) fn match_atom(st: &Store, p: AtomId, t: AtomId, bind: &mut [Option<TermId>], trail: &mut Vec<u32>) -> bool {
     let (pa, ta) = (&st.atoms[p as usize], &st.atoms[t as usize]);
     pa.pred == ta.pred && pa.args.iter().zip(ta.args.iter()).all(|(&a, &b)| match_term(st, a, b, bind, trail))
 }
@@ -1082,9 +1082,43 @@ impl Prover {
     /// Variables the refutation leaves open take the value `bot`.
     pub fn instances(&self, st: &mut Store, bot: TermId, limit: usize) -> Option<Vec<(u32, Vec<(u32, TermId)>)>> {
         let root = self.empty?;
+        let sigma = vec![bot; self.clauses[root as usize].nvars as usize];
+        self.instances_of(st, root, sigma, bot, limit)
+    }
+
+    /// Derived unit clauses from clause `from` on: the lemmas that the
+    /// model-guided search can use (`search`, strategy `mix`).
+    pub fn derived_units(&self, from: usize) -> Vec<u32> {
+        (from..self.clauses.len())
+            .filter(|&c| self.clauses[c].lits.len() == 1 && matches!(self.clauses[c].from, From::Infer { .. }))
+            .map(|c| c as u32)
+            .collect()
+    }
+
+    pub fn nclauses(&self) -> usize {
+        self.clauses.len()
+    }
+
+    /// The literal of unit clause `c`, and its number of variables.
+    pub fn unit(&self, c: u32) -> (AtomId, bool, u32) {
+        let cl = &self.clauses[c as usize];
+        (cl.lits[0].0, cl.lits[0].1, cl.nvars)
+    }
+
+    /// The input instances from which clause `root`, with its variables
+    /// replaced by `sigma`, follows: for each, the input formula and the
+    /// values of its lifted variables. Variables left open become `bot`.
+    pub fn instances_of(
+        &self,
+        st: &mut Store,
+        root: u32,
+        sigma: Vec<TermId>,
+        bot: TermId,
+        limit: usize,
+    ) -> Option<Vec<(u32, Vec<(u32, TermId)>)>> {
         let mut out = Vec::new();
         let mut seen: FxHashSet<(u32, Vec<TermId>)> = FxHashSet::default();
-        let mut todo = vec![(root, vec![bot; self.clauses[root as usize].nvars as usize])];
+        let mut todo = vec![(root, sigma)];
         while let Some((c, sigma)) = todo.pop() {
             if !seen.insert((c, sigma.clone())) {
                 continue;

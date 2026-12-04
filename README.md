@@ -77,6 +77,13 @@ strategies work this way:
   clauses of the negated conjecture: every inference has a parent that
   descends from the goal. It works backward, and is skipped when there is
   no conjecture.
+- `mix` (not in the default list): `fifo` and `res` in one search that share
+  the SAT solver. The two alternate. A resolution slice lasts as long as the
+  last model round, and at least 10 ms. A unit clause that `res` derives is a
+  lemma. When a ground atom of the SAT problem matches a lemma and the model
+  makes the lemma false there, the lemma's critical formulas at that instance
+  go to the solver, at most 256 a round. So resolution's lemmas correct the
+  model, and the model chooses which instances of them matter.
 
 Both keep Prover9's given-clause discipline: the input clauses first, then
 in every nine picks the oldest clause once, the lightest negative clause
@@ -118,8 +125,8 @@ epic [options] FILE
   --batch N             most instances added between two SAT calls (default 2048)
   --age-ratio N         cheapest candidates taken per oldest one (default 1)
   --max-weight N        largest witness term considered (default 400)
-  --strategies LIST     strategies run side by side, among fifo, cost, res
-                        and sos (default fifo,cost,res,sos)
+  --strategies LIST     strategies run side by side, among fifo, cost, res,
+                        sos and mix (default fifo,cost,res,sos)
   --shares LIST         relative time of each strategy, as 2,1,1,1 (default equal)
   --cores N             threads; strategy k runs on thread k mod N and the
                         strategies of a thread share it (default 1)
@@ -257,6 +264,7 @@ master `ace336e`, `--mode casc`, one core) ran under the same conditions.
   | `res` | 2007 | 302 |
   | `sos` | 1747 | 76 |
   | union of the four | 2440 | |
+  | `mix` | 2277 | |
 
   The model-guided pair solves 251 problems that neither resolution
   strategy solves, and the resolution pair 565 that neither model-guided
@@ -264,6 +272,12 @@ master `ace336e`, `--mode casc`, one core) ran under the same conditions.
   time split costs that much. `res` and `sos` gave up on 36 and 99 problems
   (they drop clauses). The SAT solver takes 12% of the time of `fifo` and
   11% of `cost`; selecting literals and unifying them, 57% and 54%.
+- `mix` alone (2277) is far ahead of `res` alone (2007), but behind `fifo`
+  and `res` side by side as separate strategies (2355). It solves 9
+  problems that neither of them solves, among them 4 that none of the four
+  strategies solves (ANA002-2, LCL223-1, LCL682+1.005, SET863-2). It loses
+  87 that `fifo` or `res` solves: the time split goes to the lemma
+  instances as well as to the two engines.
 - Vampire's one CounterSatisfiable answer, KRS180+1, is right: its TPTP
   status (Theorem) is wrong in v10.0.0, because the predicate `status` is
   unconstrained in `Axioms/KRS001+1.ax`.
@@ -431,11 +445,10 @@ as all the terms of a quantifier occurrence have the same type.
   epsilon terms of the rest of the block. They make large proofs too: the
   54-variable clauses of PUZ037-2 nest 54 epsilon types, and its proof
   (162 critical instances) takes 11.5 MB, 8067 term definitions among them.
-- The resolution strategies ignore the SAT model: they hand the solver
-  only their final refutation. Feeding it the groundings of their clauses
-  as they are derived, the way iProver couples resolution and
-  instantiation, would let the model-guided and the resolution strategies
-  guide each other.
+- Only `mix` couples resolution and the SAT model, and only through unit
+  lemmas. `res` and `sos` hand the solver just their final refutation.
+  Non-unit lemmas, and a model that chooses resolution's given clause (as
+  iProver does), are untried.
 - Condensed detachment problems (`LCL`) are left to hyperresolution,
   which builds clauses about half as fast as Prover9 (LCL370+2: 240,000
   against 460,000 per second).
