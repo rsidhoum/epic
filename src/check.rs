@@ -179,9 +179,17 @@ struct Cdcl {
     act: Vec<f64>,
     inc: f64,
     seen: Vec<bool>,
+    /// Variables by activity, the most active first (ties: the smallest),
+    /// as a binary heap; `pos[v]` is the place of `v` in it, or `NOT_IN`.
+    /// Assigned variables may stay in it, and are skipped when popped.
+    heap: Vec<u32>,
+    pos: Vec<u32>,
+    /// The last value of each variable (phase saving): 1 or -1.
+    phase: Vec<i8>,
 }
 
 const NO_REASON: u32 = u32::MAX;
+const NOT_IN: u32 = u32::MAX;
 
 impl Cdcl {
     fn value(&self, l: i32) -> i8 {
@@ -199,6 +207,73 @@ impl Cdcl {
         self.level[v] = self.lim.len() as u32;
         self.reason[v] = reason;
         self.trail.push(l);
+    }
+
+    /// Does `a` come before `b` in the decision order?
+    fn before(&self, a: u32, b: u32) -> bool {
+        let (x, y) = (self.act[a as usize], self.act[b as usize]);
+        x > y || (x == y && a < b)
+    }
+
+    fn sift_up(&mut self, mut i: usize) {
+        let v = self.heap[i];
+        while i > 0 {
+            let up = (i - 1) / 2;
+            if !self.before(v, self.heap[up]) {
+                break;
+            }
+            self.heap[i] = self.heap[up];
+            self.pos[self.heap[i] as usize] = i as u32;
+            i = up;
+        }
+        self.heap[i] = v;
+        self.pos[v as usize] = i as u32;
+    }
+
+    fn sift_down(&mut self, mut i: usize) {
+        let v = self.heap[i];
+        let n = self.heap.len();
+        loop {
+            let mut c = 2 * i + 1;
+            if c >= n {
+                break;
+            }
+            if c + 1 < n && self.before(self.heap[c + 1], self.heap[c]) {
+                c += 1;
+            }
+            if !self.before(self.heap[c], v) {
+                break;
+            }
+            self.heap[i] = self.heap[c];
+            self.pos[self.heap[i] as usize] = i as u32;
+            i = c;
+        }
+        self.heap[i] = v;
+        self.pos[v as usize] = i as u32;
+    }
+
+    fn heap_insert(&mut self, v: u32) {
+        if self.pos[v as usize] == NOT_IN {
+            self.heap.push(v);
+            self.sift_up(self.heap.len() - 1);
+        }
+    }
+
+    /// The most active unassigned variable, or 0 if all are assigned.
+    fn pick(&mut self) -> u32 {
+        while let Some(&v) = self.heap.first() {
+            let last = self.heap.pop().unwrap();
+            self.pos[v as usize] = NOT_IN;
+            if !self.heap.is_empty() {
+                self.heap[0] = last;
+                self.pos[last as usize] = 0;
+                self.sift_down(0);
+            }
+            if self.val[v as usize] == 0 {
+                return v;
+            }
+        }
+        0
     }
 
     fn attach(&mut self, c: Vec<i32>) -> u32 {
@@ -263,6 +338,8 @@ impl Cdcl {
         while self.trail.len() > to {
             let l = self.trail.pop().unwrap();
             self.val[l.unsigned_abs() as usize] = 0;
+            self.phase[l.unsigned_abs() as usize] = if l < 0 { -1 } else { 1 };
+            self.heap_insert(l.unsigned_abs());
         }
         self.qhead = to;
         self.lim.truncate(level);
@@ -284,6 +361,9 @@ impl Cdcl {
                 }
                 self.seen[v] = true;
                 self.act[v] += self.inc;
+                if self.pos[v] != NOT_IN {
+                    self.sift_up(self.pos[v] as usize);
+                }
                 if self.level[v] >= cur {
                     counter += 1;
                 } else {
@@ -340,6 +420,12 @@ pub fn propose_lemmas(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn(
         act: vec![0.0; nvars + 1],
         inc: 1.0,
         seen: vec![false; nvars + 1],
+        // all activities are 0: in variable order, already a heap
+        heap: (1..=nvars as u32).collect(),
+        pos: (0..=nvars as u32).map(|v| if v == 0 { NOT_IN } else { v - 1 }).collect(),
+        // positive first: about 3 times faster than negative on the
+        // largest cores of a sample (SYN883-1, SYN885-1)
+        phase: vec![1; nvars + 1],
     };
     let mut lemmas = Vec::new();
     for c in clauses {
@@ -362,8 +448,7 @@ pub fn propose_lemmas(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn(
         }
     }
     let mut conflicts = 0;
-    // the clock, every few conflicts and decisions: a decision scans every
-    // variable, so a few hundred of them can already take a second
+    // the clock, every few conflicts and decisions
     let mut ticks = 0u32;
     loop {
         ticks = ticks.wrapping_add(1);
@@ -389,18 +474,13 @@ pub fn propose_lemmas(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn(
                 s.enqueue(l, ci);
             }
         } else {
-            // decide: the most active unassigned variable, negatively
-            let mut best = 0;
-            for v in 1..=nvars {
-                if s.val[v] == 0 && (best == 0 || s.act[v] > s.act[best]) {
-                    best = v;
-                }
-            }
+            // decide: the most active unassigned variable, in its last phase
+            let best = s.pick();
             if best == 0 {
                 return None; // satisfiable
             }
             s.lim.push(s.trail.len());
-            s.enqueue(-(best as i32), NO_REASON);
+            s.enqueue(s.phase[best as usize] as i32 * best as i32, NO_REASON);
         }
     }
 }

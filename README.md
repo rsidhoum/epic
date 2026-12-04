@@ -164,9 +164,13 @@ re-encoded from scratch. A small CDCL solver proposes lemmas, and a
 reverse-unit-propagation checker accepts the refutation only if every lemma
 it uses follows by unit propagation. The proof reports whether it was
 checked. Certification stops at the deadline, and the proof is then reported
-unchecked rather than lost. The CDCL solver is simple (its decisions scan
-every variable): on large cores it is far slower than CaDiCaL, for example
-94 s against 0.2 s on the 127000 clauses of SYN885-1.
+unchecked rather than lost. The lemma solver keeps its variables in a heap
+by activity and decides each in its last phase, positive at first: on the
+59000 clauses of SYN885-1 it proposes its lemmas in 0.2 s (94 s when each
+decision scanned every variable). It is still far slower than CaDiCaL on
+cores that need many conflicts over many variables: MSC015-1.015 (131000
+clauses, 46000 conflicts) takes 26 s, against 0.3 s for CaDiCaL. With
+`--no-certify` the core is still extracted, and the proof is the same.
 
 ## Usage
 
