@@ -59,8 +59,11 @@ seems, and no order wins everywhere. So there are two Inst-Gen strategies:
 `fifo` expands literals in the order they were selected, `cost` alternates
 the cheapest and the oldest.
 
-**Resolution as a guide** (`src/resolution.rs`). Resolution can find the
-critical instances too. The refutation set is clausified a second time with
+**Resolution refutations as critical formulas** (`src/resolution.rs`).
+Resolution can find the critical instances too. `res` and `sos` are
+ordinary resolution provers: the SAT solver takes no part until resolution
+finds the empty clause, and the whole refutation is then read back at once
+(only `mix` couples the two searches, below). The refutation set is clausified a second time with
 the variables of universal force left free (`translate::lift`): a clause
 variable stands for an epsilon term `eps x. ~A`, and the epsilon terms of
 existential force play the part of Skolem terms. A resolution refutation of
