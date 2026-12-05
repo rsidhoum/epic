@@ -2,25 +2,48 @@
 //! lists that may match onto a query. Terms are flattened in preorder and
 //! every variable is the same key `*`, so a candidate is exact except for
 //! repeated variables, which the caller checks by matching.
+//!
+//! Paths are compressed: the keys below a node down to its next branching
+//! point are kept in the node (`tail`), not as a chain of nodes with one
+//! child each. The stored lists of one tree have the same number of terms,
+//! so none is a prefix of another, and items sit at branching points.
 
 use crate::store::{Store, TermId, TermNode};
 
 const STAR: u32 = u32::MAX;
 const NONE: u32 = u32::MAX;
 
-#[derive(Default)]
 struct Node {
+    /// The keys after the edge into this node, before its children.
+    tail: Vec<u32>,
     /// The child for a variable, or `NONE`.
     star: u32,
-    /// Children for function symbols, sorted by symbol.
-    keys: Vec<u32>,
-    kids: Vec<u32>,
+    /// Children for function symbols, sorted by symbol: (symbol, child).
+    kids: Vec<(u32, u32)>,
     items: Vec<u32>,
 }
 
 impl Node {
     fn new() -> Self {
-        Node { star: NONE, ..Default::default() }
+        Node { tail: Vec::new(), star: NONE, kids: Vec::new(), items: Vec::new() }
+    }
+
+    /// The child for `key` at the branching point, or `NONE`.
+    fn child(&self, key: u32) -> u32 {
+        if key == STAR {
+            self.star
+        } else {
+            self.kids.binary_search_by_key(&key, |&(f, _)| f).map_or(NONE, |i| self.kids[i].1)
+        }
+    }
+
+    fn add_child(&mut self, key: u32, c: u32) {
+        if key == STAR {
+            self.star = c;
+        } else {
+            let i = self.kids.binary_search_by_key(&key, |&(f, _)| f).unwrap_err();
+            self.kids.insert(i, (key, c));
+        }
     }
 }
 
@@ -28,7 +51,8 @@ pub struct DTree {
     nodes: Vec<Node>,
     flat: Vec<u32>,
     skip: Vec<u32>,
-    stack: Vec<(u32, u32)>,
+    /// Positions to visit: node, offset into its tail, query position.
+    stack: Vec<(u32, u32, u32)>,
 }
 
 fn walk(st: &Store, t: TermId, flat: &mut Vec<u32>, skip: &mut Vec<u32>) {
@@ -59,34 +83,50 @@ impl DTree {
 
     pub fn insert(&mut self, st: &Store, args: &[TermId], item: u32) {
         self.flatten(st, args);
-        let mut n = 0usize;
-        for k in 0..self.flat.len() {
-            let key = self.flat[k];
-            let next = if key == STAR {
-                self.nodes[n].star
-            } else {
-                match self.nodes[n].keys.binary_search(&key) {
-                    Ok(i) => self.nodes[n].kids[i],
-                    Err(_) => NONE,
-                }
-            };
-            n = if next != NONE {
-                next as usize
-            } else {
-                let id = self.nodes.len() as u32;
-                self.nodes.push(Node::new());
+        let keys = &self.flat;
+        let (mut n, mut i) = (0usize, 0usize);
+        loop {
+            let tail = &self.nodes[n].tail;
+            let mut o = 0;
+            while o < tail.len() && i < keys.len() && tail[o] == keys[i] {
+                o += 1;
+                i += 1;
+            }
+            if o < self.nodes[n].tail.len() {
+                // split: the rest of the tail, the children and the items
+                // go to a new node below its first key
+                let m = self.nodes.len() as u32;
                 let node = &mut self.nodes[n];
-                if key == STAR {
-                    node.star = id;
-                } else {
-                    let i = node.keys.binary_search(&key).unwrap_err();
-                    node.keys.insert(i, key);
-                    node.kids.insert(i, id);
-                }
-                id as usize
-            };
+                let rest = node.tail.split_off(o + 1);
+                let key = node.tail.pop().unwrap();
+                let moved = Node {
+                    tail: rest,
+                    star: std::mem::replace(&mut node.star, NONE),
+                    kids: std::mem::take(&mut node.kids),
+                    items: std::mem::take(&mut node.items),
+                };
+                node.add_child(key, m);
+                self.nodes.push(moved);
+            }
+            if i == keys.len() {
+                self.nodes[n].items.push(item);
+                return;
+            }
+            let c = self.nodes[n].child(keys[i]);
+            if c != NONE {
+                n = c as usize;
+                i += 1;
+            } else {
+                let c = self.nodes.len() as u32;
+                let mut leaf = Node::new();
+                leaf.tail = keys[i + 1..].to_vec();
+                leaf.items.push(item);
+                self.nodes.push(leaf);
+                let key = keys[i];
+                self.nodes[n].add_child(key, c);
+                return;
+            }
         }
-        self.nodes[n].items.push(item);
     }
 
     /// The items stored under argument lists that may be more general than
@@ -98,21 +138,34 @@ impl DTree {
 
     fn retrieve(&mut self, out: &mut Vec<u32>) {
         self.stack.clear();
-        self.stack.push((0, 0));
+        self.stack.push((0, 0, 0));
         let len = self.flat.len() as u32;
-        while let Some((n, i)) = self.stack.pop() {
+        while let Some((n, o, i)) = self.stack.pop() {
             let node = &self.nodes[n as usize];
+            if (o as usize) < node.tail.len() {
+                if i == len {
+                    continue;
+                }
+                let key = node.tail[o as usize];
+                if key == STAR {
+                    self.stack.push((n, o + 1, self.skip[i as usize]));
+                } else if self.flat[i as usize] == key {
+                    self.stack.push((n, o + 1, i + 1));
+                }
+                continue;
+            }
             if i == len {
                 out.extend_from_slice(&node.items);
                 continue;
             }
             if node.star != NONE {
-                self.stack.push((node.star, self.skip[i as usize]));
+                self.stack.push((node.star, 0, self.skip[i as usize]));
             }
             let q = self.flat[i as usize];
             if q != STAR {
-                if let Ok(k) = node.keys.binary_search(&q) {
-                    self.stack.push((node.kids[k], i + 1));
+                let c = node.child(q);
+                if c != NONE {
+                    self.stack.push((c, 0, i + 1));
                 }
             }
         }
@@ -152,5 +205,74 @@ mod tests {
         t.generalizations(&st, &[fxy], &mut out);
         out.sort();
         assert_eq!(out, vec![1, 3]);
+    }
+
+    /// Random terms over f/2, g/1, a, b and three variables: the
+    /// candidates are the stored lists that match the query with every
+    /// variable occurrence taken apart, while inserts split the compressed
+    /// tails.
+    #[test]
+    fn agrees_with_linear_matching() {
+        let mut st = Store::new();
+        let f = st.sym("f", 2, false);
+        let g = st.sym("g", 1, false);
+        let a0 = st.sym("a", 0, false);
+        let b0 = st.sym("b", 0, false);
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        fn random_term(st: &mut Store, next: &mut dyn FnMut(u64) -> u64, syms: (u32, u32, u32, u32), d: u32) -> TermId {
+            let (f, g, a0, b0) = syms;
+            match if d == 0 { 3 + next(3) } else { next(6) } {
+                0 | 1 => {
+                    let (x, y) = (random_term(st, next, syms, d - 1), random_term(st, next, syms, d - 1));
+                    st.app(f, vec![x, y])
+                }
+                2 => {
+                    let x = random_term(st, next, syms, d - 1);
+                    st.app(g, vec![x])
+                }
+                3 => st.app(a0, vec![]),
+                4 => st.app(b0, vec![]),
+                _ => {
+                    let v = next(3) as u32;
+                    st.var(v)
+                }
+            }
+        }
+        fn linear(st: &Store, p: TermId, t: TermId) -> bool {
+            match (&st.terms[p as usize].node, &st.terms[t as usize].node) {
+                (TermNode::Var(_), _) => true,
+                (TermNode::App(pf, ps), TermNode::App(tf, ts)) => {
+                    pf == tf && ps.iter().zip(ts.iter()).all(|(&x, &y)| linear(st, x, y))
+                }
+                _ => false,
+            }
+        }
+        let syms = (f, g, a0, b0);
+        let stored: Vec<Vec<TermId>> =
+            (0..300).map(|_| (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect()).collect();
+        let mut t = DTree::new();
+        for (i, s) in stored.iter().enumerate() {
+            t.insert(&st, s, i as u32);
+        }
+        let mut found = 0;
+        for _ in 0..300 {
+            let q: Vec<TermId> = (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect();
+            let mut want: Vec<u32> = (0..stored.len() as u32)
+                .filter(|&i| stored[i as usize].iter().zip(q.iter()).all(|(&p, &x)| linear(&st, p, x)))
+                .collect();
+            let mut got = Vec::new();
+            t.generalizations(&st, &q, &mut got);
+            got.sort();
+            want.sort();
+            assert_eq!(got, want);
+            found += got.len();
+        }
+        assert!(found >= 50, "too few matches to test: {found}");
     }
 }

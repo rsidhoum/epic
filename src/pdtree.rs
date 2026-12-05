@@ -6,6 +6,12 @@
 //! query, with no matching left to the caller. Instances are retrieved
 //! too: a variable of the query skips one stored term, and a repeated one
 //! must meet the same keys again.
+//!
+//! Paths are compressed: the keys below a node down to its next branching
+//! point are kept in the node (`tail`), not as a chain of nodes with one
+//! child each. A position in the tree is a node and an offset into its
+//! tail; the stored lists of one tree have the same number of terms, so
+//! none is a prefix of another, and items sit at branching points.
 
 use crate::store::{Store, TermId, TermNode};
 
@@ -16,13 +22,18 @@ const VAR: u32 = 1 << 31;
 
 #[derive(Default)]
 struct Node {
+    /// The keys after the edge into this node, before its children.
+    tail: Vec<u32>,
     /// Children for variables: (variable number, child).
     vars: Vec<(u32, u32)>,
-    /// Children for function symbols, sorted by symbol.
-    keys: Vec<u32>,
-    kids: Vec<u32>,
+    /// Children for function symbols, sorted by symbol: (symbol, child).
+    kids: Vec<(u32, u32)>,
     items: Vec<u32>,
 }
+
+/// A node and an offset into its tail; at the tail's end, the node's
+/// branching point.
+type Pos = (u32, u32);
 
 pub struct PDTree {
     nodes: Vec<Node>,
@@ -89,6 +100,26 @@ fn walk_by(
     skip[i] = flat.len() as u32;
 }
 
+impl Node {
+    /// The child for `key` at the branching point.
+    fn child(&self, key: u32) -> Option<u32> {
+        if key & VAR != 0 {
+            self.vars.iter().find(|&&(k, _)| k == key & !VAR).map(|&(_, c)| c)
+        } else {
+            self.kids.binary_search_by_key(&key, |&(f, _)| f).ok().map(|i| self.kids[i].1)
+        }
+    }
+
+    fn add_child(&mut self, key: u32, c: u32) {
+        if key & VAR != 0 {
+            self.vars.push((key & !VAR, c));
+        } else {
+            let i = self.kids.binary_search_by_key(&key, |&(f, _)| f).unwrap_err();
+            self.kids.insert(i, (key, c));
+        }
+    }
+}
+
 impl PDTree {
     pub fn new() -> Self {
         PDTree { nodes: vec![Node::default()], flat: Vec::new(), vid: Vec::new(), skip: Vec::new(), bind: Vec::new() }
@@ -100,31 +131,57 @@ impl PDTree {
         for &a in args {
             pattern(st, a, &mut keys, &mut vmap);
         }
-        let mut n = 0usize;
-        for &key in &keys {
-            let next = if key & VAR != 0 {
-                self.nodes[n].vars.iter().find(|&&(k, _)| k == key & !VAR).map(|&(_, c)| c)
-            } else {
-                self.nodes[n].keys.binary_search(&key).ok().map(|i| self.nodes[n].kids[i])
-            };
-            n = match next {
-                Some(c) => c as usize,
-                None => {
-                    let id = self.nodes.len() as u32;
-                    self.nodes.push(Node::default());
-                    let node = &mut self.nodes[n];
-                    if key & VAR != 0 {
-                        node.vars.push((key & !VAR, id));
-                    } else {
-                        let i = node.keys.binary_search(&key).unwrap_err();
-                        node.keys.insert(i, key);
-                        node.kids.insert(i, id);
-                    }
-                    id as usize
+        let (mut n, mut i) = (0usize, 0usize);
+        loop {
+            let tail = &self.nodes[n].tail;
+            let mut o = 0;
+            while o < tail.len() && i < keys.len() && tail[o] == keys[i] {
+                o += 1;
+                i += 1;
+            }
+            if o < self.nodes[n].tail.len() {
+                // split: the rest of the tail, the children and the items
+                // go to a new node below its first key
+                let m = self.nodes.len() as u32;
+                let node = &mut self.nodes[n];
+                let rest = node.tail.split_off(o + 1);
+                let key = node.tail.pop().unwrap();
+                let moved = Node {
+                    tail: rest,
+                    vars: std::mem::take(&mut node.vars),
+                    kids: std::mem::take(&mut node.kids),
+                    items: std::mem::take(&mut node.items),
+                };
+                node.add_child(key, m);
+                self.nodes.push(moved);
+            }
+            if i == keys.len() {
+                self.nodes[n].items.push(item);
+                return;
+            }
+            match self.nodes[n].child(keys[i]) {
+                Some(c) => {
+                    n = c as usize;
+                    i += 1;
                 }
-            };
+                None => {
+                    let c = self.nodes.len() as u32;
+                    self.nodes.push(Node { tail: keys[i + 1..].to_vec(), items: vec![item], ..Default::default() });
+                    self.nodes[n].add_child(keys[i], c);
+                    return;
+                }
+            }
         }
-        self.nodes[n].items.push(item);
+    }
+
+    /// The position after `key` from `p`, if any.
+    fn step(&self, (n, o): Pos, key: u32) -> Option<Pos> {
+        let node = &self.nodes[n as usize];
+        if (o as usize) < node.tail.len() {
+            (node.tail[o as usize] == key).then_some((n, o + 1))
+        } else {
+            node.child(key).map(|c| (c, 0))
+        }
     }
 
     /// Does `found` hold for some item stored under a generalization of
@@ -144,7 +201,7 @@ impl PDTree {
         for &a in args {
             walk_by(st, a, bank, deref, &mut self.flat, &mut self.vid, &mut self.skip);
         }
-        self.go(0, 0, found)
+        self.go((0, 0), 0, found)
     }
 
     /// `any_generalization_by` of `args` as they are.
@@ -161,59 +218,61 @@ impl PDTree {
             pattern(st, a, &mut q, &mut vmap);
         }
         let mut qbind: Vec<Option<(u32, u32)>> = vec![None; vmap.len()];
-        self.inst(st, 0, &q, 0, &mut qbind, &mut Vec::new(), out);
+        self.inst(st, (0, 0), &q, 0, &mut qbind, &mut Vec::new(), out);
     }
 
-    /// The query from position `i` on, at node `n`. A query variable is
+    /// The query from position `i` on, at position `p`. A query variable is
     /// bound to the keys of a stored term, kept in `buf` (start, length):
     /// the keys of the terms skipped so far, a stack.
     #[allow(clippy::too_many_arguments)]
     fn inst(
         &self,
         st: &Store,
-        n: u32,
+        p: Pos,
         q: &[u32],
         i: usize,
         qbind: &mut Vec<Option<(u32, u32)>>,
         buf: &mut Vec<u32>,
         out: &mut Vec<u32>,
     ) {
-        let node = &self.nodes[n as usize];
+        let node = &self.nodes[p.0 as usize];
         if i == q.len() {
-            out.extend_from_slice(&node.items);
+            if p.1 as usize == node.tail.len() {
+                out.extend_from_slice(&node.items);
+            }
             return;
         }
         let key = q[i];
         if key & VAR == 0 {
             // a symbol of the query: the same symbol stored (a stored
             // variable here would be more general)
-            if let Ok(x) = node.keys.binary_search(&key) {
-                self.inst(st, node.kids[x], q, i + 1, qbind, buf, out);
+            if let Some(m) = self.step(p, key) {
+                self.inst(st, m, q, i + 1, qbind, buf, out);
             }
             return;
         }
         let k = (key & !VAR) as usize;
         if let Some((s, l)) = qbind[k] {
             // a repeated variable: the keys of its first term again
-            if let Some(m) = self.follow(n, &buf[s as usize..(s + l) as usize]) {
+            if let Some(m) = self.follow(p, &buf[s as usize..(s + l) as usize]) {
                 self.inst(st, m, q, i + 1, qbind, buf, out);
             }
         } else {
             // its first occurrence: any one stored term
             let start = buf.len() as u32;
-            self.skip(st, n, 1, (start, k), q, i, qbind, buf, out);
+            self.skip(st, p, 1, (start, k), q, i, qbind, buf, out);
             qbind[k] = None;
         }
     }
 
-    /// `need` stored terms below `n`, their keys pushed on `buf`; then
-    /// query variable `var.1` stands for the keys from `var.0` on, and the
-    /// query goes on after position `i`.
+    /// `need` stored terms from `p`, their keys pushed on `buf`; then query
+    /// variable `var.1` stands for the keys from `var.0` on, and the query
+    /// goes on after position `i`.
     #[allow(clippy::too_many_arguments)]
     fn skip(
         &self,
         st: &Store,
-        n: u32,
+        p: Pos,
         need: usize,
         var: (u32, usize),
         q: &[u32],
@@ -224,33 +283,36 @@ impl PDTree {
     ) {
         if need == 0 {
             qbind[var.1] = Some((var.0, buf.len() as u32 - var.0));
-            self.inst(st, n, q, i + 1, qbind, buf, out);
+            self.inst(st, p, q, i + 1, qbind, buf, out);
             return;
         }
-        let node = &self.nodes[n as usize];
+        let arity = |key: u32| if key & VAR != 0 { 0 } else { st.syms[key as usize].arity as usize };
+        let node = &self.nodes[p.0 as usize];
+        if (p.1 as usize) < node.tail.len() {
+            let key = node.tail[p.1 as usize];
+            buf.push(key);
+            self.skip(st, (p.0, p.1 + 1), need - 1 + arity(key), var, q, i, qbind, buf, out);
+            buf.pop();
+            return;
+        }
         for &(k, child) in &node.vars {
             buf.push(VAR | k);
-            self.skip(st, child, need - 1, var, q, i, qbind, buf, out);
+            self.skip(st, (child, 0), need - 1, var, q, i, qbind, buf, out);
             buf.pop();
         }
-        for (x, &f) in node.keys.iter().enumerate() {
+        for &(f, child) in &node.kids {
             buf.push(f);
-            self.skip(st, node.kids[x], need - 1 + st.syms[f as usize].arity as usize, var, q, i, qbind, buf, out);
+            self.skip(st, (child, 0), need - 1 + arity(f), var, q, i, qbind, buf, out);
             buf.pop();
         }
     }
 
-    /// The node reached from `n` by the keys `seq`, if any.
-    fn follow(&self, mut n: u32, seq: &[u32]) -> Option<u32> {
+    /// The position reached from `p` by the keys `seq`, if any.
+    fn follow(&self, mut p: Pos, seq: &[u32]) -> Option<Pos> {
         for &key in seq {
-            let node = &self.nodes[n as usize];
-            n = if key & VAR != 0 {
-                node.vars.iter().find(|&&(k, _)| k == key & !VAR).map(|&(_, c)| c)?
-            } else {
-                node.kids[node.keys.binary_search(&key).ok()?]
-            };
+            p = self.step(p, key)?;
         }
-        Some(n)
+        Some(p)
     }
 
     /// Are the query subterms at positions `i` and `j` equal?
@@ -260,40 +322,48 @@ impl PDTree {
         ei - i == ej - j && self.flat[i..ei] == self.flat[j..ej] && self.vid[i..ei] == self.vid[j..ej]
     }
 
-    fn go(&mut self, n: u32, i: u32, found: &mut dyn FnMut(u32) -> bool) -> bool {
+    fn go(&mut self, (n, o): Pos, i: u32, found: &mut dyn FnMut(u32) -> bool) -> bool {
         let node = &self.nodes[n as usize];
+        if (o as usize) < node.tail.len() {
+            if i as usize == self.flat.len() {
+                return false;
+            }
+            let key = node.tail[o as usize];
+            return self.go_key(key, (n, o + 1), i, found);
+        }
         if i as usize == self.flat.len() {
             return node.items.iter().any(|&it| found(it));
         }
         for vi in 0..self.nodes[n as usize].vars.len() {
             let (k, child) = self.nodes[n as usize].vars[vi];
-            let k = k as usize;
-            if self.bind.len() <= k {
-                self.bind.resize(k + 1, NONE);
-            }
-            let next = self.skip[i as usize];
-            if self.bind[k] == NONE {
-                self.bind[k] = i;
-                let hit = self.go(child, next, found);
-                self.bind[k] = NONE;
-                if hit {
-                    return true;
-                }
-            } else if self.same(self.bind[k], i) && self.go(child, next, found) {
+            if self.go_key(VAR | k, (child, 0), i, found) {
                 return true;
             }
         }
         let q = self.flat[i as usize];
-        if q != STAR {
-            let node = &self.nodes[n as usize];
-            if let Ok(x) = node.keys.binary_search(&q) {
-                let child = node.kids[x];
-                if self.go(child, i + 1, found) {
-                    return true;
-                }
-            }
+        let c = if q == STAR { None } else { self.nodes[n as usize].child(q) };
+        c.is_some_and(|c| self.go((c, 0), i + 1, found))
+    }
+
+    /// The stored key `key` against the query at position `i`, then on
+    /// from `next`.
+    fn go_key(&mut self, key: u32, next: Pos, i: u32, found: &mut dyn FnMut(u32) -> bool) -> bool {
+        if key & VAR == 0 {
+            return self.flat[i as usize] == key && self.go(next, i + 1, found);
         }
-        false
+        let k = (key & !VAR) as usize;
+        if self.bind.len() <= k {
+            self.bind.resize(k + 1, NONE);
+        }
+        let after = self.skip[i as usize];
+        if self.bind[k] == NONE {
+            self.bind[k] = i;
+            let hit = self.go(next, after, found);
+            self.bind[k] = NONE;
+            hit
+        } else {
+            self.same(self.bind[k], i) && self.go(next, after, found)
+        }
     }
 }
 
@@ -365,5 +435,90 @@ mod tests {
         w.insert(&st, &[haab], 1);
         w.insert(&st, &[haaa], 2);
         assert_eq!(inst(&w, hxxx), vec![2]);
+    }
+
+    /// Random terms over f/2, g/1, a, b and three variables: both
+    /// retrievals agree with matching term by term, while inserts split
+    /// the compressed tails.
+    #[test]
+    fn agrees_with_matching() {
+        use std::collections::HashMap;
+        let mut st = Store::new();
+        let f = st.sym("f", 2, false);
+        let g = st.sym("g", 1, false);
+        let a0 = st.sym("a", 0, false);
+        let b0 = st.sym("b", 0, false);
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        fn random_term(st: &mut Store, next: &mut dyn FnMut(u64) -> u64, syms: (u32, u32, u32, u32), d: u32) -> TermId {
+            let (f, g, a0, b0) = syms;
+            match if d == 0 { 3 + next(3) } else { next(6) } {
+                0 | 1 => {
+                    let (x, y) = (random_term(st, next, syms, d - 1), random_term(st, next, syms, d - 1));
+                    st.app(f, vec![x, y])
+                }
+                2 => {
+                    let x = random_term(st, next, syms, d - 1);
+                    st.app(g, vec![x])
+                }
+                3 => st.app(a0, vec![]),
+                4 => st.app(b0, vec![]),
+                _ => {
+                    let v = next(3) as u32;
+                    st.var(v)
+                }
+            }
+        }
+        // does `p` (its variables bound in `b`) match onto `t` (whose
+        // variables are constants)?
+        fn mat(st: &Store, p: TermId, t: TermId, b: &mut HashMap<u32, TermId>) -> bool {
+            match &st.terms[p as usize].node {
+                TermNode::Var(v) => *b.entry(*v).or_insert(t) == t,
+                TermNode::App(pf, ps) => match &st.terms[t as usize].node {
+                    TermNode::App(tf, ts) if tf == pf => ps.iter().zip(ts.iter()).all(|(&x, &y)| mat(st, x, y, b)),
+                    _ => false,
+                },
+            }
+        }
+        let lists = |st: &Store, p: &[TermId], t: &[TermId]| {
+            let mut b = HashMap::new();
+            p.iter().zip(t.iter()).all(|(&x, &y)| mat(st, x, y, &mut b))
+        };
+        let syms = (f, g, a0, b0);
+        let stored: Vec<Vec<TermId>> =
+            (0..300).map(|_| (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect()).collect();
+        let mut t = PDTree::new();
+        for (i, s) in stored.iter().enumerate() {
+            t.insert(&st, s, i as u32);
+        }
+        let (mut gens, mut insts) = (0, 0);
+        for _ in 0..300 {
+            let q: Vec<TermId> = (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect();
+            let mut want: Vec<u32> =
+                (0..stored.len() as u32).filter(|&i| lists(&st, &stored[i as usize], &q)).collect();
+            let mut got = Vec::new();
+            t.any_generalization(&st, &q, &mut |it| {
+                got.push(it);
+                false
+            });
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "generalizations");
+            gens += got.len();
+            let mut want: Vec<u32> =
+                (0..stored.len() as u32).filter(|&i| lists(&st, &q, &stored[i as usize])).collect();
+            let mut got = Vec::new();
+            t.instances(&st, &q, &mut got);
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "instances");
+            insts += got.len();
+        }
+        assert!(gens >= 50 && insts >= 50, "too few matches to test: {gens}, {insts}");
     }
 }

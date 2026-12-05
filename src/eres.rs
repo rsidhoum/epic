@@ -29,11 +29,18 @@
 //! the weight bound. Given-clause loop as in `res`: the input clauses
 //! first, then in every nine picks the oldest clause once, the lightest
 //! negative clause four times, the lightest other clause four times.
-//! Forward subsumption against every kept clause; unit deletion by the
+//! Forward subsumption against every kept clause, the last subsumers
+//! first. A new clause of at most six literals asks perfect discrimination
+//! trees of the kept clauses by two literals at once (one for a unit
+//! clause), so a two-literal or unit clause found subsumes it outright and
+//! a longer one has two literals matching at once before it is matched
+//! whole; a longer new clause asks a discrimination tree by one literal,
+//! as the pairs grow as the square of its length. Unit deletion by the
 //! active unit clauses (a literal whose complement is an instance of one
 //! goes, and the unit counts as a premise).
 
 use crate::dtree::DTree;
+use crate::pdtree::PDTree;
 use crate::index::{fingerprint, Index};
 use crate::resolution::{clause_form, clause_mask, clausify_defs_from, expand_defs, match_atom, Defs};
 use crate::store::{AtomId, FId, Store, SymId, TermId, TermNode};
@@ -54,6 +61,10 @@ const NONE: u32 = u32::MAX;
 const MAX_CLAUSES: usize = 256;
 /// How many recent subsumers are tested first.
 const RECENT: usize = 8;
+/// New clauses of at most this many literals look for subsumers by pairs
+/// of their literals, longer ones by single literals: the pairs grow as the
+/// square of the length.
+const PAIR_MAX: usize = 6;
 
 enum Origin {
     /// A clause of an input formula: it stands at the input's terms.
@@ -109,6 +120,9 @@ pub struct EresStats {
     pub us_subsume: u64,
     /// Full subsumption tests, after the prefilters.
     pub sub_tests: u64,
+    /// New clauses of at most `PAIR_MAX` literals subsumed by a unit or
+    /// two-literal clause, found exactly.
+    pub sub_short: u64,
     /// Clauses the refutation depends on, and its pairs.
     pub proof_clauses: usize,
     pub proof_pairs: usize,
@@ -145,10 +159,23 @@ pub struct Eres {
     /// `slots`: (clause, literal).
     act: FxHashMap<(SymId, bool), Index>,
     slots: Vec<(u32, u32)>,
-    /// Every kept clause by one literal, for forward subsumption: its
-    /// heaviest, and of those the one whose predicate and sign new clauses
-    /// had least often so far, so that it is retrieved for few of them.
-    subs: FxHashMap<(SymId, bool), DTree>,
+    /// Every kept clause by one literal, for forward subsumption of long
+    /// new clauses: its heaviest, and of those the one whose predicate and
+    /// sign new clauses had least often so far, so that it is retrieved for
+    /// few of them.
+    by_lit: FxHashMap<(SymId, bool), DTree>,
+    /// Every kept clause again, for short new clauses, in perfect
+    /// discrimination trees: unit clauses by their literal, the others by
+    /// two literals at once (their argument lists one after the other, the
+    /// two in the order of predicate and sign). A clause found in `sub1` or
+    /// `sub2` (two literals) subsumes the query, with no matching left; one
+    /// found in `subs` (three literals or more, by its two heaviest, chosen
+    /// as for `by_lit`) has two literals that match two of the query's at
+    /// once, and is then matched whole.
+    sub1: FxHashMap<(SymId, bool), PDTree>,
+    sub2: FxHashMap<(SymId, bool, SymId, bool), PDTree>,
+    subs: FxHashMap<(SymId, bool, SymId, bool), PDTree>,
+    pbuf: Vec<TermId>,
     /// How many literals of each predicate and sign new clauses had.
     queries: FxHashMap<(SymId, bool), u64>,
     /// Active unit clauses, for unit deletion.
@@ -200,7 +227,11 @@ impl Eres {
             clauses: Vec::new(),
             act: FxHashMap::default(),
             slots: Vec::new(),
+            by_lit: FxHashMap::default(),
             subs: FxHashMap::default(),
+            sub1: FxHashMap::default(),
+            sub2: FxHashMap::default(),
+            pbuf: Vec::new(),
             queries: FxHashMap::default(),
             units: FxHashMap::default(),
             inputs_left: VecDeque::new(),
@@ -309,16 +340,28 @@ impl Eres {
         let id = self.clauses.len() as u32;
         let mask = clause_mask(st, &lits);
         let fv = features(st, &lits);
-        let key = lits
-            .iter()
-            .copied()
-            .min_by_key(|&(a, s)| {
-                let q = self.queries.get(&(st.atoms[a as usize].pred, s)).copied().unwrap_or(0);
-                (Reverse(lit_weight(st, a)), q)
-            })
-            .unwrap();
-        let pred = st.atoms[key.0 as usize].pred;
-        self.subs.entry((pred, key.1)).or_insert_with(DTree::new).insert(st, &st.atoms[key.0 as usize].args, id);
+        let mut by: Vec<Lit> = lits.clone();
+        by.sort_by_key(|&(a, s)| {
+            let q = self.queries.get(&(st.atoms[a as usize].pred, s)).copied().unwrap_or(0);
+            (Reverse(lit_weight(st, a)), q)
+        });
+        let key = st.atoms[by[0].0 as usize].pred;
+        self.by_lit.entry((key, by[0].1)).or_insert_with(DTree::new).insert(st, &st.atoms[by[0].0 as usize].args, id);
+        if lits.len() == 1 {
+            let (a, s) = lits[0];
+            let info = &st.atoms[a as usize];
+            self.sub1.entry((info.pred, s)).or_insert_with(PDTree::new).insert(st, &info.args, id);
+        } else {
+            let (mut x, mut y) = if lits.len() == 2 { (lits[0], lits[1]) } else { (by[0], by[1]) };
+            if lit_key(st, x) > lit_key(st, y) {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let (kx, ky) = (lit_key(st, x), lit_key(st, y));
+            let mut args = Vec::new();
+            pair_args(st, x.0, y.0, &mut args);
+            let trees = if lits.len() == 2 { &mut self.sub2 } else { &mut self.subs };
+            trees.entry((kx.0, kx.1, ky.0, ky.1)).or_insert_with(PDTree::new).insert(st, &args, id);
+        }
         self.clauses.push(Clause {
             lits: lits.into_boxed_slice(),
             nvars,
@@ -584,64 +627,21 @@ impl Eres {
         }
         // forward subsumption
         let t0 = Instant::now();
-        let mask = clause_mask(st, &lits);
-        let fv = features(st, &lits);
-        self.round = self.round.wrapping_add(1);
-        self.stamp.resize(self.clauses.len(), 0);
-        for r in 0..self.recent.len() {
-            let d = self.recent[r];
-            self.stamp[d as usize] = self.round;
-            let dc = &self.clauses[d as usize];
-            if dc.weight > weight
-                || dc.lits.len() > lits.len()
-                || dc.mask & !mask != 0
-                || dc.fv.iter().zip(fv.iter()).any(|(x, y)| x > y)
-            {
-                continue;
-            }
-            self.stats.sub_tests += 1;
-            if subsumes_ordered(st, dc, &lits, &mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps) {
-                self.recent[..=r].rotate_right(1);
-                self.stats.subsumed += 1;
-                self.stats.us_subsume += t0.elapsed().as_micros() as u64;
-                return;
-            }
-        }
         for &(a, s) in &lits {
-            let pred = st.atoms[a as usize].pred;
-            *self.queries.entry((pred, s)).or_insert(0) += 1;
-            let Some(idx) = self.subs.get_mut(&(pred, s)) else { continue };
-            self.cand.clear();
-            idx.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
-            for &d in &self.cand {
-                if self.stamp[d as usize] == self.round {
-                    continue;
-                }
-                self.stamp[d as usize] = self.round;
-                let dc = &self.clauses[d as usize];
-                if dc.weight > weight
-                    || dc.lits.len() > lits.len()
-                    || dc.mask & !mask != 0
-                    || dc.fv.iter().zip(fv.iter()).any(|(x, y)| x > y)
-                {
-                    continue;
-                }
-                self.stats.sub_tests += 1;
-                if subsumes_ordered(st, dc, &lits, &mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps) {
-                    if self.recent.len() < RECENT {
-                        self.recent.push(d);
-                    } else {
-                        *self.recent.last_mut().unwrap() = d;
-                    }
-                    let k = self.recent.len() - 1;
-                    self.recent[..=k].rotate_right(1);
-                    self.stats.subsumed += 1;
-                    self.stats.us_subsume += t0.elapsed().as_micros() as u64;
-                    return;
-                }
-            }
+            *self.queries.entry((st.atoms[a as usize].pred, s)).or_insert(0) += 1;
         }
+        let (mask, fv) = (clause_mask(st, &lits), features(st, &lits));
+        let subsumed = self.subsumed_recent(st, &lits, weight, mask, &fv)
+            || if lits.len() <= PAIR_MAX {
+                self.subsumed_short(st, &lits) || lits.len() >= 3 && self.subsumed_by_pairs(st, &lits, weight, mask, &fv)
+            } else {
+                self.subsumed_by_lit(st, &lits, weight, mask, &fv)
+            };
         self.stats.us_subsume += t0.elapsed().as_micros() as u64;
+        if subsumed {
+            self.stats.subsumed += 1;
+            return;
+        }
         let negative = lits.iter().all(|l| !l.1);
         let id = self.push(st, lits, n, Origin::Derived { prem: pv.into_boxed_slice() }, Box::new([]), Box::new([]), None);
         let w = self.clauses[id as usize].weight;
@@ -652,6 +652,157 @@ impl Eres {
             self.other.push(Reverse((w, id)));
         }
         self.stats.kept += 1;
+    }
+
+    /// Is `lits` subsumed by a kept unit clause or two-literal clause?
+    fn subsumed_short(&mut self, st: &Store, lits: &[Lit]) -> bool {
+        for &(a, s) in lits {
+            let info = &st.atoms[a as usize];
+            if let Some(t) = self.sub1.get_mut(&(info.pred, s)) {
+                let mut hit = NONE;
+                if t.any_generalization(st, &info.args, &mut |d| {
+                    hit = d;
+                    true
+                }) {
+                    self.stats.sub_short += 1;
+                    self.note_subsumer(hit);
+                    return true;
+                }
+            }
+        }
+        if self.sub2.is_empty() {
+            return false;
+        }
+        for &x in lits {
+            let kx = lit_key(st, x);
+            for &y in lits {
+                let ky = lit_key(st, y);
+                if x == y || kx > ky {
+                    continue;
+                }
+                let Some(t) = self.sub2.get_mut(&(kx.0, kx.1, ky.0, ky.1)) else { continue };
+                pair_args(st, x.0, y.0, &mut self.pbuf);
+                let mut hit = NONE;
+                if t.any_generalization(st, &self.pbuf, &mut |d| {
+                    hit = d;
+                    true
+                }) {
+                    self.stats.sub_short += 1;
+                    self.note_subsumer(hit);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Is `lits` (three to `PAIR_MAX` literals, weight `weight`, mask `mask`,
+    /// features `fv`) subsumed by a kept clause of three literals or more,
+    /// one of `subs` found under two of its literals? Each is tested once
+    /// (after `subsumed_recent`).
+    fn subsumed_by_pairs(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+        for &x in lits {
+            let kx = lit_key(st, x);
+            for &y in lits {
+                let ky = lit_key(st, y);
+                if x == y || kx > ky {
+                    continue;
+                }
+                let Some(t) = self.subs.get_mut(&(kx.0, kx.1, ky.0, ky.1)) else { continue };
+                pair_args(st, x.0, y.0, &mut self.pbuf);
+                let (stamp, round, clauses) = (&mut self.stamp, self.round, &self.clauses);
+                let (mbind, mtrail, mcands, steps, stats) =
+                    (&mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps, &mut self.stats);
+                let mut hit = NONE;
+                t.any_generalization(st, &self.pbuf, &mut |d| {
+                    if stamp[d as usize] == round {
+                        return false;
+                    }
+                    stamp[d as usize] = round;
+                    let dc = &clauses[d as usize];
+                    if !may_subsume(dc, lits.len(), weight, mask, fv) {
+                        return false;
+                    }
+                    stats.sub_tests += 1;
+                    if subsumes_ordered(st, dc, lits, mbind, mtrail, mcands, steps) {
+                        hit = d;
+                        return true;
+                    }
+                    false
+                });
+                if hit != NONE {
+                    self.note_subsumer(hit);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Is `lits` (weight `weight`, mask `mask`, features `fv`) subsumed by a
+    /// kept clause, a candidate of `by_lit` under one of its literals? Each
+    /// is tested once (after `subsumed_recent`).
+    fn subsumed_by_lit(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+        let mut hit = NONE;
+        'lits: for &(a, s) in lits {
+            let pred = st.atoms[a as usize].pred;
+            let Some(idx) = self.by_lit.get_mut(&(pred, s)) else { continue };
+            self.cand.clear();
+            idx.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
+            for &d in &self.cand {
+                if self.stamp[d as usize] == self.round {
+                    continue;
+                }
+                self.stamp[d as usize] = self.round;
+                let dc = &self.clauses[d as usize];
+                if !may_subsume(dc, lits.len(), weight, mask, fv) {
+                    continue;
+                }
+                self.stats.sub_tests += 1;
+                if subsumes_ordered(st, dc, lits, &mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps) {
+                    hit = d;
+                    break 'lits;
+                }
+            }
+        }
+        if hit != NONE {
+            self.note_subsumer(hit);
+            return true;
+        }
+        false
+    }
+
+    /// Is `lits` subsumed by one of the recent subsumers? Starts a round of
+    /// stamps: each candidate is tested once per new clause.
+    fn subsumed_recent(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+        self.round = self.round.wrapping_add(1);
+        self.stamp.resize(self.clauses.len(), 0);
+        for r in 0..self.recent.len() {
+            let d = self.recent[r];
+            self.stamp[d as usize] = self.round;
+            let dc = &self.clauses[d as usize];
+            if !may_subsume(dc, lits.len(), weight, mask, fv) {
+                continue;
+            }
+            self.stats.sub_tests += 1;
+            if subsumes_ordered(st, dc, lits, &mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps) {
+                self.recent[..=r].rotate_right(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clause `d` subsumed a new clause: it goes first among the recent
+    /// subsumers.
+    fn note_subsumer(&mut self, d: u32) {
+        if self.recent.len() < RECENT {
+            self.recent.push(d);
+        } else {
+            *self.recent.last_mut().unwrap() = d;
+        }
+        let k = self.recent.len() - 1;
+        self.recent[..=k].rotate_right(1);
     }
 
     /// An active unit clause of sign `s` whose atom generalizes `a`, and
@@ -781,6 +932,26 @@ fn features(st: &Store, lits: &[Lit]) -> [u8; 32] {
         }
     }
     f
+}
+
+/// A literal's predicate and sign: the order of the two literals of a key
+/// in `sub2` and `subs`.
+fn lit_key(st: &Store, (a, s): Lit) -> (SymId, bool) {
+    (st.atoms[a as usize].pred, s)
+}
+
+/// The argument lists of atoms `a` and `b`, one after the other, into
+/// `out`: a key of `sub2` or `subs`.
+fn pair_args(st: &Store, a: AtomId, b: AtomId, out: &mut Vec<TermId>) {
+    out.clear();
+    out.extend_from_slice(&st.atoms[a as usize].args);
+    out.extend_from_slice(&st.atoms[b as usize].args);
+}
+
+/// The prefilters: can clause `d` subsume a clause of `n` literals, of
+/// weight `weight`, mask `mask` and features `fv`?
+fn may_subsume(d: &Clause, n: usize, weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+    d.weight <= weight && d.lits.len() <= n && d.mask & !mask == 0 && d.fv.iter().zip(fv.iter()).all(|(x, y)| x <= y)
 }
 
 /// Undo the bindings made since `mark`.

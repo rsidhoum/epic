@@ -190,17 +190,42 @@ clause without only on its maximal literals in a Knuth-Bendix order
 (`src/order.rs`: every symbol weighs 1, precedence by arity then symbol),
 and factors on them. Unit deletion: a literal whose complement is an
 instance of an active unit clause goes, and the unit is one more premise.
-Forward subsumption against every kept clause, indexed by its heaviest
-literal: a candidate must pass a filter of feature counts (literals by
-predicate and sign, symbol occurrences, hashed into 32 buckets; a
-subsuming clause has no more in any), then each of its literals gets the
-literals of the new clause it matches alone, and the search binds the
-most constrained first. The last eight subsumers are tried before the
-index: the new clauses of one given clause are often subsumed by the same
-clause (on LCL640+1.005, 544000 of 644000 subsumed clauses fall at the
-first test, against 18000 in index order). Against `2022e75` (`eres`
-alone, 30 s): LCL640+1.005 from 9.2 s to 3.0 s, GEO255+3 19.6 to 9.9,
-SYN849-1 2.5 to 1.2. The loop picks as `res`:
+Forward subsumption against every kept clause: a candidate must pass a
+filter of feature counts (literals by predicate and sign, symbol
+occurrences, hashed into 32 buckets; a subsuming clause has no more in
+any), then each of its literals gets the literals of the new clause it
+matches alone, and the search binds the most constrained first. The last
+eight subsumers are tried first: the new clauses of one given clause are
+often subsumed by the same clause (on LCL640+1.005, 544000 of 644000
+subsumed clauses fall at the first test, against 18000 in index order).
+Against `2022e75` (`eres` alone, 30 s): LCL640+1.005 from 9.2 s to 3.0 s,
+GEO255+3 19.6 to 9.9, SYN849-1 2.5 to 1.2. The candidates come from two
+indexes. A new clause of at most six literals asks perfect
+discrimination trees that hold every kept clause under two of its
+literals at once (their argument lists one after the other; a unit clause
+under its literal): a unit or two-literal clause found there subsumes it
+with no matching left, and a longer one, filed under its two heaviest
+literals, has two literals that match two of the new clause's under one
+substitution before it is matched whole. A longer new clause asks a
+discrimination tree of every kept clause by its heaviest literal, since
+the pairs grow as the square of the length: with pairs at every length,
+LCL640+1.005 (new clauses of five literals or more) took 5.4 s instead of
+2.7 s. Before, every new clause asked the tree by one literal. On
+LCL376-1 (`eres:nosel`), that tree gave 510 candidates per new clause of
+three literals or more, 42 million in all, of which 4.9 million matched
+literal by literal and 44773 subsumed; with pairs, 1.5 million tests in
+all, and the run takes 1.3 s instead of 2.6 s, the same search. Both
+trees keep the keys of a path down to its next branching point in one
+node, not one node per key: with that, SYN603-1 (`eres`, 932666 kept
+clauses) needs 1.0 GB instead of 1.9 GB and 2.4 s instead of 3.3 s (the
+pair trees alone, uncompressed, had taken it to 3.6 GB). On the 327
+targets that `eres` or `eres:nosel` proved first in the preset, and 12 of
+the misses, each alone (10 s, 4 runs at a time) makes the same search on
+every problem that both builds prove (316 for each), 11% and 9% faster in
+all; `eres:nosel` also proves LCL686+1.020 (5.9 s, a timeout before). In
+the preset, on the 97 hard targets: the same 82, LCL376-1 in 3.4 s
+instead of 6.8 s.
+The loop picks as `res`:
 input clauses first, then in nine picks the oldest once, the lightest
 negative clause four times and the lightest other clause four times;
 clauses heavier than `--eres-weight` (1000) are dropped. On the 96 of the
@@ -778,6 +803,7 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
+terms, both discrimination trees against matching term by term on random
 terms) and every problem in `examples/` against `tests/expected.txt`: 106
 runs of 68 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
@@ -844,6 +870,13 @@ by the RUP checker; only the core and the printed proof are skipped.
   the 13 at 20 s). Their ratings were 0.35 to 0.80 in
   v9.0.0 to v9.1.0 and are 0.00 only since v9.3.0. Vampire 5.0.1 with
   `--mode casc` (one core) proves none of them in 10 s either.
+- At 60 s (`f338b78`; only the 14 misses were run, as a proof found in
+  10 s is found again): six more, LCL032-1 in 18.4 s (`unit:r16`),
+  LCL391-1 23.9 s (`unit:w32:r8`), LCL037-1 30.9 s (`unit:v5`), LCL122-1
+  31.2 s (`unit:r16`), LCL054-1 31.6 s (`unit:v5`) and LCL099-1 41.1 s
+  (`unit:v5`): 1513 of the 1521 (99.5%). Seven (LCL061, 062, 375, 377,
+  393, 394, 395) ran out of the 4 GB after 36 to 41 s, killed, with no
+  answer; SYO745+1 timed out.
 - 1326 proofs take under 0.1 s, 1471 under 1 s (median 0.03 s). The
   slowest: LCL376-1 6.7 s (`eres:nosel`, 2.6 s alone), SWV424-1.500 4.6 s,
   LCL005-1 4.1 s, LCL640+1.005 3.8 s, SWV424-1.450 3.8 s, SYN849-1 3.8 s;
