@@ -571,10 +571,10 @@ fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
             f.nclauses,
             st.terms.len()
         );
-        if stats.lemmas > 0 || stats.res_ms > 0 {
+        if stats.lemmas > 0 || stats.res_ms > 0 || stats.res_work > 0 {
             println!(
-                "% stats: lemmas {} lemma instances {} lemma terms {} lemma critical {} in core {} resolution ms {} work resolution {} model {} visited {} satvars {}",
-                stats.lemmas, stats.lemma_insts, stats.lemma_terms, stats.lemma_crit, stats.core_lemma, stats.res_ms, stats.res_work, stats.model_work, stats.visited, stats.sat_vars
+                "% stats: refuted by resolution {} lemmas {} lemma instances {} lemma terms {} lemma critical {} in core {} resolution ms {} work resolution {} model {} visited {} satvars {}",
+                if stats.res_refuted { "yes" } else { "no" }, stats.lemmas, stats.lemma_insts, stats.lemma_terms, stats.lemma_crit, stats.core_lemma, stats.res_ms, stats.res_work, stats.model_work, stats.visited, stats.sat_vars
             );
         }
         println!(

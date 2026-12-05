@@ -581,6 +581,23 @@ master `ace336e`, `--mode casc`, one core) ran under the same conditions.
   strategies solves (ANA002-2, LCL223-1, LCL682+1.005, SET863-2). It loses
   87 that `fifo` or `res` solves: the time split goes to the lemma
   instances as well as to the two engines.
+- Which search finds the proofs. `-v` says whether resolution refuted the
+  clauses in a `mix` run (`refuted by resolution yes`); the proof then
+  comes from its refutation, read back. On the random 300 problems (5 s),
+  `mix` alone proves 85: 58 through its resolution refutation, 23 through
+  the SAT model alone (19 of them with lemma instances) and 4 with no
+  critical formula at all. Resolution takes 58% of `mix`'s counted work
+  (median; by design, 3/2 units per unit of model work). The default
+  portfolio on one core (`mix`, `sos`, `res`) proves 97: 84 are resolution
+  refutations (`mix` 38, `sos` 38, `res` 8), 10 come from the SAT side of
+  `mix` and 3 from `epr`. `fifo` or `cost` alone also proves 53 of the 84
+  (median 26 ms): resolution answers first. On this sample, then, most of
+  epic's proofs are resolution refutations read back as critical formulas;
+  the model-guided search finds about one proof in ten, and 6 of the 13
+  that do not come from resolution are problems `res` and `sos` alone do
+  not prove (SWW950+1, ALG055+1, LCL456+1, RNG040-2, GRA130-1 by `mix`'s
+  SAT side, SWV418-1.100 by `epr`). Each alone on the sample: `mix` 85,
+  `sos` 78, `res` 73, `fifo` and `cost` 63.
 - Vampire's one CounterSatisfiable answer, KRS180+1, is right: its TPTP
   status (Theorem) is wrong in v10.0.0, because the predicate `status` is
   unconstrained in `Axioms/KRS001+1.ax`.

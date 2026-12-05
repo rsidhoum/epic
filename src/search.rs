@@ -125,6 +125,8 @@ pub enum Step {
 
 #[derive(Default, Debug)]
 pub struct Stats {
+    /// `mix`: resolution refuted the clauses (its refutation was added).
+    pub res_refuted: bool,
     pub rounds: usize,
     pub instances: usize,
     pub schemas: usize,
@@ -1894,6 +1896,7 @@ impl<'a> Search<'a> {
             }
             Status::Refuted => {
                 self.res_stopped = true;
+                self.stats.res_refuted = true;
                 if self.opts.proof_form != ProofForm::Flat {
                     if let Some(p) = self.lemma_proof() {
                         self.lemma_result = Some(p);
