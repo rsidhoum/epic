@@ -23,10 +23,11 @@ use std::path::{Path, PathBuf};
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use search::{Options, Outcome, Proof, ProofForm, Search, Step};
-use store::Store;
+use store::{Store, TermId};
 
 struct Args {
     file: PathBuf,
@@ -55,6 +56,10 @@ struct Args {
     mix_hints: u64,
     /// Only print the problem back, includes expanded and fully parenthesized.
     print_tptp: bool,
+    /// Only print the clauses that `res` and `sos` start from.
+    print_clauses: bool,
+    /// Cut formulas, proved in turn before the problem (see `staged`).
+    cuts: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,6 +112,12 @@ fn usage() -> ! {
          \x20 --learn N             fifo, cost, mix: learn lemmas from conflicts, the\n\
          \x20                       resolvent of the two instances, of at most N atom\n\
          \x20                       occurrences (default 0: none)\n\
+         \x20 --cuts FILE           cut formulas (TPTP, in order, roles ignored): each\n\
+         \x20                       is proved from the axioms and the cuts before it,\n\
+         \x20                       then the problem from them all, each stage in its\n\
+         \x20                       share of the time left; the critical instances of\n\
+         \x20                       all the stages make one flat proof of the problem,\n\
+         \x20                       in which the cuts no longer occur\n\
          \x20 --res-max-weight N    heaviest clause kept by res and sos (default 100)\n\
          \x20 --lemma-lits N        mix: longest derived clause used as a lemma (default 1)\n\
          \x20 --lemma-terms         mix: a lemma gets epsilon terms of its own, and an\n\
@@ -117,6 +128,9 @@ fn usage() -> ! {
          \x20                       makes false (default 0: none)\n\
          \x20 --print-tptp          print the problem, includes expanded and fully\n\
          \x20                       parenthesized, and stop\n\
+         \x20 --print-clauses       print the lifted clauses that res and sos start\n\
+         \x20                       from, in TPTP (epsilon terms as function\n\
+         \x20                       symbols), and stop\n\
          \x20 --tptp-root DIR       where include() files are looked up (also $TPTP)\n\
          \x20 --no-certify          do not re-check the propositional refutation\n\
          \x20 --no-proof            do not print the proof\n\
@@ -155,6 +169,8 @@ fn parse_args() -> Args {
         lemma_terms: false,
         mix_hints: 0,
         print_tptp: false,
+        print_clauses: false,
+        cuts: None,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut file = None;
@@ -201,6 +217,8 @@ fn parse_args() -> Args {
             }
             "--cores" => a.cores = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--print-tptp" => a.print_tptp = true,
+            "--print-clauses" => a.print_clauses = true,
+            "--cuts" => a.cuts = Some(PathBuf::from(val(&mut i))),
             "--res-max-weight" => a.res_max_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--learn" => a.learn = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--lemma-lits" => a.lemma_lits = val(&mut i).parse().unwrap_or_else(|_| usage()),
@@ -301,14 +319,32 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    // --cuts: the cut formulas, proved in turn before the problem (see `staged`)
+    let cuts: Vec<tptp::Statement> = match &args.cuts {
+        None => Vec::new(),
+        Some(path) => {
+            let mut l = tptp::Loader::new(args.root.clone());
+            if let Err(e) = l.load(path, None) {
+                println!("% SZS status SyntaxError for {}", name);
+                println!("% {}: {}", path.display(), e);
+                return ExitCode::from(3);
+            }
+            l.statements
+        }
+    };
     // equality is an ordinary predicate with its axioms (not in --print-tptp,
-    // which prints the problem as given)
-    let uses_eq = tptp::uses_equality(&loader.statements);
+    // which prints the problem as given), for the symbols of the cuts too
+    let uses_eq = tptp::uses_equality(&loader.statements) || tptp::uses_equality(&cuts);
     // numbers are interpreted in TPTP (1 != 2), not here: no Satisfiable
     // answer when they meet equality
     let numbers = uses_eq && tptp::has_numbers(&loader.statements);
     if uses_eq {
-        let ax = tptp::equality_axioms(&loader.statements);
+        let ax = if cuts.is_empty() {
+            tptp::equality_axioms(&loader.statements)
+        } else {
+            let all: Vec<tptp::Statement> = loader.statements.iter().chain(&cuts).cloned().collect();
+            tptp::equality_axioms(&all)
+        };
         loader.statements.extend(ax);
     }
     let mut st = Store::new();
@@ -321,46 +357,38 @@ fn main() -> ExitCode {
         }
     };
     let sat_answer = !st.per_occurrence && !numbers;
+    // the stages must identify epsilon terms alike (see `store`)
+    if args.cuts.is_some() && (st.per_occurrence || cuts.iter().any(|c| translate::has_eps(&c.form))) {
+        println!("% SZS status Inappropriate for {}", name);
+        println!("% --cuts: not with epsilon terms in the input");
+        return ExitCode::from(3);
+    }
+    if args.print_clauses {
+        // the lifted clauses, in TPTP: epsilon terms are function symbols
+        // (`epsK`), the definitions of the clausal form `epic_defN`
+        let lifted = match translate::lift(&mut st, &loader.statements) {
+            Ok(l) => l,
+            Err(e) => {
+                println!("% {}", e);
+                return ExitCode::from(3);
+            }
+        };
+        let clauses = resolution::clausify(&mut st, &lifted);
+        for (i, c) in clauses.iter().enumerate() {
+            let lits: Vec<String> =
+                c.lits.iter().map(|&(a, s)| format!("{}{}", if s { "" } else { "~" }, st.show_atom(a).replace("$def", "epic_def"))).collect();
+            let lits = if lits.is_empty() { vec!["$false".to_string()] } else { lits };
+            println!("cnf(c{},{},({})).", i, if c.goal { "negated_conjecture" } else { "axiom" }, lits.join(" | "));
+        }
+        return ExitCode::SUCCESS;
+    }
     let flat = args.strategies.is_empty() && flat_problem(&st, &loader.statements);
     portfolio(&mut args, flat);
     let args = args;
     let translate_ms = start.elapsed().as_millis();
 
     // every strategy works on its own copy of the store
-    let opts: Vec<Options> = args
-        .strategies
-        .iter()
-        .map(|&s| Options {
-            batch: args.batch,
-            deadline,
-            certify: args.certify,
-            max_weight: args.max_weight,
-            trace: args.trace,
-            age_ratio: args.age_ratio,
-            cost_queue: s == Strategy::Cost,
-            learn: args.learn,
-            resolution: s == Strategy::Res || s == Strategy::Sos || s == Strategy::Mix,
-            mix: s == Strategy::Mix,
-            res_sos: s == Strategy::Sos,
-            res_max_weight: args.res_max_weight,
-            lemma_lits: args.lemma_lits,
-            lemma_terms: args.lemma_terms,
-            mix_hints: args.mix_hints,
-            ground: s == Strategy::Epr,
-            proof_form: args.proof_form,
-            sat_answer,
-        })
-        .collect();
-    let mut stores = vec![st];
-    while stores.len() < opts.len() {
-        let copy = stores[0].clone();
-        stores.push(copy);
-    }
-    // the resolution strategies clausify their own copy of the input
-    let mut lifted: Vec<Option<Vec<translate::Lifted>>> = Vec::new();
-    for (k, st) in stores.iter_mut().enumerate() {
-        lifted.push(if opts[k].resolution || opts[k].ground { translate::lift(st, &loader.statements).ok() } else { None });
-    }
+    let opts: Vec<Options> = args.strategies.iter().map(|&s| options(&args, s, deadline, sat_answer)).collect();
     let ctx = Ctx {
         args: &args,
         name: &name,
@@ -370,10 +398,65 @@ fn main() -> ExitCode {
         has_conjecture,
         start,
         translate_ms,
+        stage: None,
+        cut_note: None,
     };
+    if args.cuts.is_some() {
+        staged(&ctx, st, &cuts, deadline, sat_answer);
+    }
+    let mut stores = vec![st];
+    while stores.len() < opts.len() {
+        let copy = stores[0].clone();
+        stores.push(copy);
+    }
+    let lifted = lift_all(&mut stores, &opts, &loader.statements);
+    match run_all(&ctx, &mut stores, lifted) {
+        Some(c) => ExitCode::from(c),
+        // every strategy stopped without an answer
+        None => ExitCode::from(report(&ctx, 0, &stores[0], Finish::stopped()).unwrap_or(1)),
+    }
+}
 
-    // strategy k runs on thread k mod cores
-    let cores = args.cores.clamp(1, opts.len());
+/// The options of strategy `s`, which stops at `deadline`.
+fn options(args: &Args, s: Strategy, deadline: Option<Instant>, sat_answer: bool) -> Options {
+    Options {
+        batch: args.batch,
+        deadline,
+        certify: args.certify,
+        max_weight: args.max_weight,
+        trace: args.trace,
+        age_ratio: args.age_ratio,
+        cost_queue: s == Strategy::Cost,
+        learn: args.learn,
+        resolution: s == Strategy::Res || s == Strategy::Sos || s == Strategy::Mix,
+        mix: s == Strategy::Mix,
+        res_sos: s == Strategy::Sos,
+        res_max_weight: args.res_max_weight,
+        lemma_lits: args.lemma_lits,
+        lemma_terms: args.lemma_terms,
+        mix_hints: args.mix_hints,
+        ground: s == Strategy::Epr,
+        proof_form: args.proof_form,
+        sat_answer,
+    }
+}
+
+/// The inputs of `statements` lifted for the strategies that clausify
+/// them (resolution, `epr`), each in its own store.
+fn lift_all(stores: &mut [Store], opts: &[Options], statements: &[tptp::Statement]) -> Vec<Option<Vec<translate::Lifted>>> {
+    stores
+        .iter_mut()
+        .zip(opts)
+        .map(|(st, o)| if o.resolution || o.ground { translate::lift(st, statements).ok() } else { None })
+        .collect()
+}
+
+/// Runs the strategies, strategy k on its store `stores[k]` and on thread
+/// k mod cores. As `run_group`: the exit code if this thread printed the
+/// answer (with one thread; with several the thread that prints it ends
+/// the process), else None.
+fn run_all(ctx: &Ctx, stores: &mut [Store], lifted: Vec<Option<Vec<translate::Lifted>>>) -> Option<u8> {
+    let cores = ctx.args.cores.clamp(1, ctx.opts.len());
     let mut groups: Vec<Group> = (0..cores).map(|_| (Vec::new(), Vec::new(), Vec::new())).collect();
     for (k, (st, l)) in stores.iter_mut().zip(lifted).enumerate() {
         let g = &mut groups[k % cores];
@@ -381,13 +464,12 @@ fn main() -> ExitCode {
         g.1.push(st);
         g.2.push(l);
     }
-    let code = if cores == 1 {
+    if cores == 1 {
         let (members, mut refs, lifted) = groups.pop().unwrap();
-        run_group(&ctx, &members, &mut refs, lifted)
+        run_group(ctx, &members, &mut refs, lifted)
     } else {
         std::thread::scope(|sc| {
             for (members, mut refs, lifted) in groups {
-                let ctx = &ctx;
                 sc.spawn(move || {
                     // the first thread with an answer prints it and ends the process
                     if let Some(code) = run_group(ctx, &members, &mut refs, lifted) {
@@ -397,12 +479,153 @@ fn main() -> ExitCode {
             }
         });
         None
-    };
-    match code {
-        Some(c) => ExitCode::from(c),
-        // every strategy stopped without an answer
-        None => ExitCode::from(report(&ctx, 0, &stores[0], Finish::stopped()).unwrap_or(1)),
     }
+}
+
+/// `--cuts`: each cut in turn is proved from the axioms and the cuts proved
+/// before it, then the problem from the axioms and all the cuts proved,
+/// each stage in its share of the time left; a cut not proved is dropped.
+/// A cut is the same propositional formula in every stage (the translation
+/// is a function, and identical subformulas share their epsilon terms), so
+/// what one stage proves is what the later ones assume, and the critical
+/// instances of all the stages together refute the problem itself. They
+/// make one flat proof of it, checked as any other, in which the cuts no
+/// longer occur: in the epsilon calculus a cut on A is the tautology
+/// A -> A, whose two copies of A share their epsilon terms, so a cut only
+/// brings in its terms (Baaz and Lolić). Every stage runs on copies of one
+/// lean store, which holds the problem, the formulas of the stages, and the
+/// terms of the critical instances found so far, imported from the store
+/// of the strategy that found them: nothing else of a stage's search
+/// outlives it.
+fn staged(ctx: &Ctx, mut base: Store, cuts: &[tptp::Statement], deadline: Option<Instant>, sat_answer: bool) -> ! {
+    let args = ctx.args;
+    let n = cuts.len() + 1;
+    let mut proved: Vec<tptp::Statement> = Vec::new();
+    let mut pairs: Vec<(TermId, TermId)> = Vec::new();
+    let mut last: Option<(usize, Finish)> = None;
+    for i in 0..n {
+        let now = Instant::now();
+        let until = deadline.map(|d| now + d.saturating_duration_since(now) / (n - i) as u32);
+        // the axioms (the negated conjectures of CNF among them), the cuts
+        // proved, and the goal: the cut, or at the end the conjectures
+        let mut stmts: Vec<tptp::Statement> =
+            ctx.statements.iter().filter(|s| s.role != tptp::Role::Conjecture).cloned().collect();
+        stmts.extend(proved.iter().cloned());
+        let what = if i < cuts.len() {
+            stmts.push(tptp::Statement { role: tptp::Role::Conjecture, ..cuts[i].clone() });
+            format!("cut {}", cuts[i].name)
+        } else {
+            stmts.extend(ctx.statements.iter().filter(|s| s.role == tptp::Role::Conjecture).cloned());
+            "the problem".to_string()
+        };
+        let inputs = match translate::translate(&mut base, &stmts) {
+            Ok((inputs, _)) => inputs,
+            Err(e) => {
+                if args.verbose {
+                    println!("% cuts: {}: {}", what, e);
+                }
+                continue;
+            }
+        };
+        let mark = base.mark();
+        let end = run_stage(ctx, &base, &stmts, &inputs, until, sat_answer);
+        let ms = now.elapsed().as_millis();
+        let note = match end {
+            Some((k, fin, st)) if fin.outcome == Outcome::Proved => {
+                let core = &fin.proof.as_ref().unwrap().core;
+                let mut memo = store::Imported::default();
+                for &(e, t, _) in core {
+                    let e = base.import_term(&st, mark, e, &mut memo);
+                    let t = base.import_term(&st, mark, t, &mut memo);
+                    pairs.push((e, t));
+                }
+                drop(st);
+                let note = format!("{} proved by {} in {} ms, {} critical instances", what, args.strategies[k].name(), ms, core.len());
+                if i < cuts.len() {
+                    proved.push(tptp::Statement { role: tptp::Role::Axiom, ..cuts[i].clone() });
+                } else {
+                    last = Some((k, fin));
+                }
+                note
+            }
+            Some((k, fin, _)) => {
+                let note = format!("{} not proved ({:?}, {}) in {} ms", what, fin.outcome, args.strategies[k].name(), ms);
+                if i == cuts.len() {
+                    last = Some((k, fin));
+                }
+                note
+            }
+            None => format!("{} not proved (every strategy stopped) in {} ms", what, ms),
+        };
+        // as each stage ends: a long run shows how far it got
+        if args.verbose {
+            println!("% cuts: {}", note);
+        }
+    }
+    let (k, fin) = match last {
+        Some((k, fin)) if fin.outcome == Outcome::Proved => (k, fin),
+        // the problem is not proved: the answer of its stage (a model of
+        // the axioms and the cuts proved is one of the axioms)
+        other => {
+            let (k, fin) = other.unwrap_or((0, Finish::stopped()));
+            let note = format!("{} of {} cuts proved, not the problem", proved.len(), cuts.len());
+            let ctx = Ctx { cut_note: Some(note), ..*ctx };
+            std::process::exit(report(&ctx, k, &base, fin).unwrap_or(1) as i32);
+        }
+    };
+    // the merged proof: the instances of all the stages, against the
+    // problem's own inputs (translated in the base store at the start)
+    let opts = options(args, args.strategies[k], deadline, sat_answer);
+    let (proof, merged) = {
+        let mut s = Search::with_instances(&mut base, ctx.inputs, &opts, &pairs);
+        if s.satisfiable() == Some(true) {
+            // the stages compose: this would be a bug
+            println!("% --cuts: the critical instances of the stages do not refute the problem");
+            let ctx = Ctx { cut_note: None, ..*ctx };
+            std::process::exit(report(&ctx, k, &base, Finish::stopped()).unwrap_or(1) as i32);
+        }
+        let proof = s.proof();
+        (proof, s.stats.certify_ms)
+    };
+    let note = format!(
+        "{} of {} cuts proved; the stages' {} critical instances refute the problem, {} of them in the proof (certify {} ms)",
+        proved.len(),
+        cuts.len(),
+        proof.total_instances,
+        proof.core.len(),
+        merged
+    );
+    let fin = Finish { proof: Some(proof), ..fin };
+    let ctx = Ctx { cut_note: Some(note), ..*ctx };
+    std::process::exit(report(&ctx, k, &base, fin).unwrap_or(1) as i32)
+}
+
+/// One stage of `--cuts`: the strategies on `statements`, translated in
+/// `base` as `inputs`, each on its own copy of `base`, until one of them
+/// ends the stage. The strategy that ended it, how, and its store (None if
+/// every strategy stopped without an answer). Its proof is flat and only
+/// its core is taken: `staged` certifies the merged proof.
+fn run_stage(
+    ctx: &Ctx,
+    base: &Store,
+    statements: &[tptp::Statement],
+    inputs: &[translate::Input],
+    deadline: Option<Instant>,
+    sat_answer: bool,
+) -> Option<(usize, Finish, Store)> {
+    let args = ctx.args;
+    let opts: Vec<Options> = args
+        .strategies
+        .iter()
+        .map(|&s| Options { certify: false, proof_form: ProofForm::Flat, ..options(args, s, deadline, sat_answer) })
+        .collect();
+    let mut stores: Vec<Store> = opts.iter().map(|_| base.clone()).collect();
+    let lifted = lift_all(&mut stores, &opts, statements);
+    let stage = Stage { stop: AtomicBool::new(false), end: Mutex::new(None) };
+    let sctx = Ctx { statements, inputs, opts: &opts, has_conjecture: true, stage: Some(&stage), cut_note: None, ..*ctx };
+    run_all(&sctx, &mut stores, lifted);
+    let (k, fin) = stage.end.into_inner().unwrap()?;
+    Some((k, fin, stores.swap_remove(k)))
 }
 
 /// The strategies of one thread: their numbers, stores and lifted inputs.
@@ -418,6 +641,20 @@ struct Ctx<'a> {
     has_conjecture: bool,
     start: Instant,
     translate_ms: u128,
+    /// A stage of `--cuts`: the strategy that ends it leaves its answer
+    /// here instead of printing it.
+    stage: Option<&'a Stage>,
+    /// `--cuts`, for -v: what the stages came to (each stage's own line is
+    /// printed as it ends).
+    cut_note: Option<String>,
+}
+
+/// One stage of `--cuts` (see `run_stage`).
+struct Stage {
+    /// Set once a strategy has ended the stage: the others stop.
+    stop: AtomicBool,
+    /// That strategy and how it ended.
+    end: Mutex<Option<(usize, Finish)>>,
 }
 
 /// The state of the strategy that ended the run.
@@ -493,6 +730,9 @@ fn run_group(
         }
         let mut used = vec![Duration::ZERO; searches.len()];
         let (i, outcome) = loop {
+            if ctx.stage.map_or(false, |s| s.stop.load(Ordering::Relaxed)) {
+                return None;
+            }
             let Some(i) = (0..searches.len()).filter(|&i| alive[i]).min_by(|&i, &j| {
                 (used[i].as_secs_f64() / share(members[i])).total_cmp(&(used[j].as_secs_f64() / share(members[j])))
             }) else {
@@ -515,6 +755,15 @@ fn run_group(
             .or_else(|| searches[i].ground_stats())
             .or_else(|| searches.iter().find_map(|s| s.res_stats()).map(|r| format!("{:?}", r)));
         let fin = Finish::of(&mut searches[i], outcome, res_stats);
+        if let Some(stage) = ctx.stage {
+            // a stage of --cuts: `staged` goes on from the first answer
+            let mut end = stage.end.lock().unwrap();
+            if end.is_none() {
+                *end = Some((members[i], fin));
+            }
+            stage.stop.store(true, Ordering::SeqCst);
+            return None;
+        }
         // print first, then end the process at once: freeing the searches
         // (their indexes, clauses and solvers) can take longer than the
         // margin left before the time limit
@@ -566,6 +815,9 @@ fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
         );
         if let Some(r) = &f.res_stats {
             println!("% resolution: {}", r);
+        }
+        if let Some(note) = &ctx.cut_note {
+            println!("% cuts: {}", note);
         }
         println!(
             "% stats: rounds {} instances {} core {} schemas {} insts {} types {} atoms {} clauses {} terms {}",

@@ -290,7 +290,7 @@ fn has_eps_term(t: &PTerm) -> bool {
     }
 }
 
-fn has_eps(f: &PForm) -> bool {
+pub fn has_eps(f: &PForm) -> bool {
     match f {
         PForm::True | PForm::False => false,
         PForm::Atom(_, args) => args.iter().any(has_eps_term),

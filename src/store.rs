@@ -108,6 +108,24 @@ struct Canon {
     forms: FxHashMap<FId, FId>,
 }
 
+/// The sizes of the tables of a store at some point (see `import_term`).
+#[derive(Clone, Copy)]
+pub struct Mark {
+    syms: usize,
+    terms: usize,
+    forms: usize,
+    types: usize,
+}
+
+/// What `import_term` has rebuilt so far: old id to new id.
+#[derive(Default)]
+pub struct Imported {
+    syms: FxHashMap<SymId, SymId>,
+    terms: FxHashMap<TermId, TermId>,
+    forms: FxHashMap<FId, FId>,
+    types: FxHashMap<u32, u32>,
+}
+
 #[derive(Default, Clone)]
 pub struct Store {
     pub syms: Vec<Symbol>,
@@ -492,7 +510,14 @@ impl Store {
         let mut c = Canon { x, ..Canon::default() };
         let canon = self.canon_form(body, &mut c);
         let params = c.params;
-        let k = match self.type_map.get(&canon) {
+        let k = self.intern_type(canon, params.len() as u32, gamma);
+        let sym = self.types[k as usize].sym;
+        self.app(sym, params)
+    }
+
+    /// The type of the canonical body `canon`, made if it is new.
+    fn intern_type(&mut self, canon: FId, nparams: u32, gamma: bool) -> u32 {
+        match self.type_map.get(&canon) {
             Some(&k) => {
                 self.types[k as usize].gamma |= gamma;
                 k
@@ -500,18 +525,126 @@ impl Store {
             None => {
                 let k = self.types.len() as u32;
                 let sym = self.syms.len() as SymId;
-                self.syms.push(Symbol {
-                    name: format!("eps{}", k),
-                    arity: params.len() as u32,
-                    kind: SymKind::Eps(k),
-                });
-                self.types.push(EpsType { sym, nparams: params.len() as u32, body: canon, gamma });
+                self.syms.push(Symbol { name: format!("eps{}", k), arity: nparams, kind: SymKind::Eps(k) });
+                self.types.push(EpsType { sym, nparams, body: canon, gamma });
                 self.type_map.insert(canon, k);
                 k
             }
+        }
+    }
+
+    // ---- import from a copy
+
+    /// The sizes of the tables, for `import_term`.
+    pub fn mark(&self) -> Mark {
+        Mark { syms: self.syms.len(), terms: self.terms.len(), forms: self.forms.len(), types: self.types.len() }
+    }
+
+    /// The term `t` of `from` rebuilt in this store, where `from` began as
+    /// a copy of this store when its tables had the sizes `mark`. Tables
+    /// only grow, so an id below the mark means the same in both, and
+    /// only the newer terms, atoms, formulas, symbols and types are
+    /// rebuilt (`memo` keeps those done). Staged cuts (`--cuts`) keep the
+    /// critical instances of a stage so, without the rest of its store.
+    pub fn import_term(&mut self, from: &Store, mark: Mark, t: TermId, memo: &mut Imported) -> TermId {
+        if (t as usize) < mark.terms {
+            return t;
+        }
+        if let Some(&u) = memo.terms.get(&t) {
+            return u;
+        }
+        let u = match &from.terms[t as usize].node {
+            TermNode::Var(v) => self.var(*v),
+            TermNode::App(f, args) => {
+                let g = self.import_sym(from, mark, *f, memo);
+                let mut xs = Vec::with_capacity(args.len());
+                for &a in args.iter() {
+                    xs.push(self.import_term(from, mark, a, memo));
+                }
+                self.app(g, xs)
+            }
         };
-        let sym = self.types[k as usize].sym;
-        self.app(sym, params)
+        memo.terms.insert(t, u);
+        u
+    }
+
+    fn import_sym(&mut self, from: &Store, mark: Mark, f: SymId, memo: &mut Imported) -> SymId {
+        if (f as usize) < mark.syms {
+            return f;
+        }
+        if let Some(&g) = memo.syms.get(&f) {
+            return g;
+        }
+        let s = &from.syms[f as usize];
+        let g = match s.kind {
+            SymKind::Eps(k) => {
+                let k = self.import_type(from, mark, k, memo);
+                self.types[k as usize].sym
+            }
+            SymKind::Pred => self.sym(&s.name, s.arity, true),
+            SymKind::Func => self.sym(&s.name, s.arity, false),
+        };
+        memo.syms.insert(f, g);
+        g
+    }
+
+    fn import_type(&mut self, from: &Store, mark: Mark, k: u32, memo: &mut Imported) -> u32 {
+        if (k as usize) < mark.types {
+            return k;
+        }
+        if let Some(&j) = memo.types.get(&k) {
+            return j;
+        }
+        let ty = &from.types[k as usize];
+        let body = self.import_form(from, mark, ty.body, memo);
+        let j = self.intern_type(body, ty.nparams, ty.gamma);
+        memo.types.insert(k, j);
+        j
+    }
+
+    fn import_form(&mut self, from: &Store, mark: Mark, f: FId, memo: &mut Imported) -> FId {
+        if (f as usize) < mark.forms {
+            return f;
+        }
+        if let Some(&g) = memo.forms.get(&f) {
+            return g;
+        }
+        let node = match &from.forms[f as usize] {
+            FNode::True => FNode::True,
+            FNode::False => FNode::False,
+            FNode::Atom(a) => {
+                let a = &from.atoms[*a as usize];
+                let pred = self.import_sym(from, mark, a.pred, memo);
+                let mut xs = Vec::with_capacity(a.args.len());
+                for &x in a.args.iter() {
+                    xs.push(self.import_term(from, mark, x, memo));
+                }
+                FNode::Atom(self.atom(pred, xs))
+            }
+            FNode::Not(a) => FNode::Not(self.import_form(from, mark, *a, memo)),
+            FNode::And(xs) | FNode::Or(xs) => {
+                let mut ys = Vec::with_capacity(xs.len());
+                for &x in xs.iter() {
+                    ys.push(self.import_form(from, mark, x, memo));
+                }
+                if matches!(from.forms[f as usize], FNode::And(_)) {
+                    FNode::And(ys.into_boxed_slice())
+                } else {
+                    FNode::Or(ys.into_boxed_slice())
+                }
+            }
+            FNode::Imp(a, b) => {
+                let (a, b) = (self.import_form(from, mark, *a, memo), self.import_form(from, mark, *b, memo));
+                FNode::Imp(a, b)
+            }
+            FNode::Iff(a, b) => {
+                let (a, b) = (self.import_form(from, mark, *a, memo), self.import_form(from, mark, *b, memo));
+                FNode::Iff(a, b)
+            }
+        };
+        let g = self.form(node);
+        memo.forms.insert(f, g);
+        g
     }
 
     fn canon_term(&mut self, t: TermId, c: &mut Canon) -> TermId {

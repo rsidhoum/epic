@@ -85,3 +85,11 @@ pelletier/p36.p              Theorem              --strategies cost --learn 4
 equality-congruence.p        Theorem              --strategies fifo --learn 4
 lattice-lemma.p              Unsatisfiable        --strategies fifo --learn 4
 epr-sat.p                    GaveUp               --strategies fifo --learn 4
+# staged cuts (--cuts): each cut proved in turn, then the problem from
+# them; the proof is one flat refutation of the problem from the critical
+# instances of all the stages. One strategy alone (a stage on this thread),
+# and a false cut, whose stage times out and which is dropped.
+orevkov.p                    Theorem
+orevkov.p                    Theorem              --cuts examples/orevkov-cuts.p
+orevkov.p                    Theorem              --strategies fifo --cuts examples/orevkov-cuts.p
+orevkov.p                    Theorem              -t 6 --cuts examples/orevkov-cuts-false.p

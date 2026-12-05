@@ -621,6 +621,40 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// A search that found nothing itself, holding the critical instances
+    /// of `pairs` (epsilon term, witness) as the store's constructor makes
+    /// them: its `proof` is a proof of the inputs from them. Staged cuts
+    /// (`--cuts` in `main`) merge the instances of their stages so.
+    pub fn with_instances(st: &'a mut Store, inputs: &'a [Input], opts: &'a Options, pairs: &[(TermId, TermId)]) -> Self {
+        let mut s = Search::new(st, inputs, opts);
+        s.nstart_types = s.st.types.len();
+        for &(e, t) in pairs {
+            if s.done.insert((e, t)) {
+                let f = s.st.critical(e, t);
+                s.instances.push((e, t, f));
+            }
+        }
+        s
+    }
+
+    /// Do the inputs and the instances have a propositional model? None:
+    /// the solver stopped at the deadline.
+    pub fn satisfiable(&mut self) -> Option<bool> {
+        let mut enc = Encoder::new();
+        let mut sat: Sat = cadical::Solver::new();
+        sat.set_callbacks(Some(Callbacks { deadline: self.opts.deadline }));
+        for inp in self.inputs {
+            enc.assert(self.st, inp.form, true, None);
+        }
+        for &(_, _, f) in &self.instances {
+            enc.assert(self.st, f, true, None);
+        }
+        for c in enc.out.drain(..) {
+            sat.add_clause(c);
+        }
+        sat.solve()
+    }
+
     fn expired(&self) -> bool {
         self.opts.deadline.map_or(false, |d| Instant::now() >= d)
     }

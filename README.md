@@ -304,6 +304,48 @@ cores that need many conflicts over many variables: MSC015-1.015 (131000
 clauses, 46000 conflicts) takes 26 s, against 0.3 s for CaDiCaL. With
 `--no-certify` the core is still extracted, and the proof is the same.
 
+**Staged cuts** (`--cuts FILE`, `staged` in `src/main.rs`). Some problems
+have short proofs only with cuts: the cut-free proofs of Orevkov's formulas
+(TPTP SYN986+1, `examples/orevkov.p`) grow as a tower of exponentials. In
+the epsilon calculus a cut on `A` becomes the tautology `A -> A` (Baaz and
+Lolić, "Epsilon calculus provides shorter cut-free proofs", arXiv
+2401.09183): the translation is a function, so both copies of `A` are the
+same formula with the same epsilon terms, and the tautology only brings
+those terms in. Added to the problem as tautologies, the cut formulas gain
+nothing, with any strategy: nothing makes the search use their terms. With
+`--cuts`, the file's formulas are proved in order: each from the axioms and
+the cuts proved before it, then the problem from the axioms and all the
+cuts proved, each stage in its share of the time left; a cut that is not
+proved is dropped. A cut is the same propositional formula in every stage,
+so what a stage proves is what the later ones assume, and the critical
+instances of all the stages together refute the problem itself. They make
+one flat proof of it, certified as any other, in which the cuts no longer
+occur. Each stage runs on copies of one lean store, which keeps the
+problem, the stages' formulas and the terms of the critical instances found
+so far, imported from the store of the strategy that found them
+(`Store::import_term`). Carrying the winner's whole store from stage to
+stage instead made memory compound: on SYN986+1.006 a run reached 10 GB.
+
+With the cuts `L_0`..`L_{k-1}` of Troelstra and Schwichtenberg, where
+`L_i = D_i(zero) & ! [X] : (D_i(X) => D_i(succ(X)))`,
+`D_0(x) = ! [Y] : ? [Z] : r(Y,x,Z)` and
+`D_{i+1}(x) = ! [Y] : (D_i(Y) => ? [Z] : (D_i(Z) & r(Y,x,Z)))`, epic
+proves SYN986+1.004 in 2.4 s and SYN986+1.005, of rating 1.00, in 2.7 s,
+with 62 critical instances (5 threads, measured on the commit that added
+`--cuts`); `tools/check-proof.py` checks every step of the proof of .005
+with Vampire. Vampire 5.0.1 (`--mode casc`, 10 s), given the stages as
+problems of their own (each `L_i` from the axioms and `L_{i-1}`, each
+`C_k` from the axioms and `L_0`..`L_{k-1}`), proves `L_0`..`L_2` but none
+of `L_3`..`L_6`, and `C_k` only for k <= 4. On SYN986+1.006 (rating
+1.00) epic proves the six cuts `L_0`..`L_5` in 3.5 s, but the last stage,
+`C_6` from them, outgrows 5 GB (as a problem of its own it also times out
+at 60 s). Chain cuts that split that stage into short steps,
+`G_i = ! [X] : (D_i(X) => ? [W_i,...,W_0] : (r(zero,X,W_i) & ... &
+r(zero,W_1,W_0)))`, do not help: every stage sees all the cuts before it,
+and their large formulas crowd the search, so that `G_5`, and the last
+stage of .005 too, outgrow 5 GB. A stage that sees only the cuts it needs
+would be the next step. Finding the cuts is left to the user.
+
 ## Usage
 
 ```
@@ -325,6 +367,12 @@ epic [options] FILE
   --learn N             fifo, cost, mix: learn lemmas from conflicts, the
                         resolvent of the two instances, of at most N atom
                         occurrences (default 0: none)
+  --cuts FILE           cut formulas (TPTP, in order, roles ignored): each
+                        is proved from the axioms and the cuts before it,
+                        then the problem from them all, each stage in its
+                        share of the time left; the critical instances of
+                        all the stages make one flat proof of the problem,
+                        in which the cuts no longer occur
   --res-max-weight N    heaviest clause kept by res and sos (default 100)
   --lemma-lits N        mix: longest derived clause used as a lemma (default 1)
   --lemma-terms         mix: a lemma gets epsilon terms of its own, and an
@@ -335,6 +383,9 @@ epic [options] FILE
                         makes false (default 0: none)
   --print-tptp          print the problem, includes expanded and fully
                         parenthesized, and stop
+  --print-clauses       print the lifted clauses that res and sos start
+                        from, in TPTP (epsilon terms as function
+                        symbols), and stop
   --tptp-root DIR       where include() files are looked up (also $TPTP)
   --no-certify          do not re-check the propositional refutation
   --no-proof            do not print the proof
@@ -541,8 +592,8 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 73
-runs of 61 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
+terms) and every problem in `examples/` against `tests/expected.txt`: 82
+runs of 62 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
 inputs that must be
@@ -553,7 +604,9 @@ nine runs in the other proof forms, among them `lemma.p` (a derived
 clause used at two instances) and `empty-clause.p` (whose empty clause is
 an input clause), and four runs of `mix` with lemma terms, among them
 `lattice-lemma.p`, whose certificate holds critical formulas of a
-lemma's own terms. Every proof must be a well-formed derivation with a re-checked
+lemma's own terms, five runs that learn lemmas from conflicts (`--learn`),
+and three runs of `orevkov.p` with staged cuts (`--cuts`), one with a
+false cut that must be dropped. Every proof must be a well-formed derivation with a re-checked
 refutation. The proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
 portfolio in each of the three forms (the model-guided search proves these
@@ -857,6 +910,12 @@ as all the terms of a quantifier occurrence have the same type.
   (`--mix-hints`) made no difference. The time limit is the one part of a `mix` run that
   depends on the machine's load: on a loaded machine, a problem solved
   just inside the limit can time out.
+- `--cuts` takes the cut formulas from the user: epic does not look for
+  them (the analytic cuts of the input, or generalisations of derived
+  clauses, would be candidates). The stages split the time left evenly, so
+  a false cut wastes its share, and the cuts must not contain epsilon
+  terms. A stage keeps nothing of the search before it but the critical
+  instances, so a later stage starts its search from scratch.
 - Condensed detachment problems (`LCL`) are left to hyperresolution,
   which builds clauses about half as fast as Prover9 (LCL370+2: 240,000
   against 460,000 per second).
