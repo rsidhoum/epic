@@ -10,6 +10,10 @@ pub(crate) struct Unifier {
     bind: Vec<Vec<Option<(TermId, u8)>>>,
     /// The variables bound, in order, for `undo`.
     trail: Vec<(u8, u32)>,
+    /// Per bank, how many of its variables are bound: a term of a bank
+    /// with none holds only unbound variables of its own, so no variable
+    /// of another bank occurs in it.
+    nbound: Vec<u32>,
     /// Pairs of large terms already unified, and large terms already
     /// searched by the occurs check: terms are shared DAGs, and walking
     /// them as trees can take exponential time.
@@ -39,6 +43,8 @@ impl Unifier {
             b.clear();
             b.resize(n, None);
         }
+        self.nbound.clear();
+        self.nbound.resize(self.bind.len(), 0);
         self.trail.clear();
         self.unified.clear();
     }
@@ -51,6 +57,10 @@ impl Unifier {
         let v = &mut self.bind[b as usize];
         v.clear();
         v.resize(n, None);
+        if self.nbound.len() <= b as usize {
+            self.nbound.resize(b as usize + 1, 0);
+        }
+        self.nbound[b as usize] = 0;
         self.unified.clear(); // its pairs may mention the old bank
     }
 
@@ -62,7 +72,10 @@ impl Unifier {
     pub(crate) fn undo(&mut self, mark: usize) {
         if self.trail.len() > mark {
             for (b, v) in self.trail.drain(mark..) {
-                self.bind[b as usize][v as usize] = None;
+                // counted only if bound still (`set_bank` may have cleared it)
+                if self.bind[b as usize][v as usize].take().is_some() {
+                    self.nbound[b as usize] -= 1;
+                }
             }
             self.unified.clear(); // its pairs may rely on undone bindings
         }
@@ -116,10 +129,15 @@ impl Unifier {
             return true;
         }
         if let Some(v) = st.is_var(a) {
-            if self.occurs(st, v, ba, b, bb) {
+            let fresh = bb != ba && self.nbound.get(bb as usize).map_or(false, |&k| k == 0);
+            if !fresh && self.occurs(st, v, ba, b, bb) {
                 return false;
             }
             self.bind[ba as usize][v as usize] = Some((b, bb));
+            if self.nbound.len() <= ba as usize {
+                self.nbound.resize(ba as usize + 1, 0);
+            }
+            self.nbound[ba as usize] += 1;
             self.trail.push((ba, v));
             return true;
         }
@@ -147,7 +165,8 @@ impl Unifier {
     }
 
     pub(crate) fn from_snapshot(banks: &[Box<[Option<(TermId, u8)>]>]) -> Self {
-        Unifier { bind: banks.iter().map(|b| b.to_vec()).collect(), ..Default::default() }
+        let nbound = banks.iter().map(|b| b.iter().filter(|x| x.is_some()).count() as u32).collect();
+        Unifier { bind: banks.iter().map(|b| b.to_vec()).collect(), nbound, ..Default::default() }
     }
 
     /// `resolve`, building each subterm once: `memo` holds the subterms
