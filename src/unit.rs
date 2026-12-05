@@ -151,6 +151,8 @@ pub struct Units {
     picks: usize,
     ratio: usize,
     max_weight: u32,
+    /// Facts with more distinct variables are dropped.
+    max_vars: u32,
     /// Derive negative facts too (not only positive ones).
     negative: bool,
     /// Pick by derivation size first, then weight (else by weight).
@@ -173,6 +175,7 @@ impl Units {
         negative: bool,
         by_size: bool,
         lazy: bool,
+        max_vars: u32,
     ) -> Self {
         let mut me = Units {
             rules: Vec::new(),
@@ -194,6 +197,7 @@ impl Units {
             picks: 0,
             ratio,
             max_weight,
+            max_vars,
             negative,
             by_size,
             bot,
@@ -385,7 +389,6 @@ impl Units {
             self.stats.subsumed += 1;
             return false;
         }
-        self.make(st, g);
         if self.clash(st, g) {
             return true;
         }
@@ -417,6 +420,7 @@ impl Units {
             }
             self.u.reset_banks(&[n as usize, self.facts[h as usize].nvars as usize]);
             if unify_atoms(st, &mut self.u, a, 0, self.facts[h as usize].atom, 1) {
+                self.make_dag(st, &[g, h]);
                 let mut pairs = self.instance_pairs(st, g, 0);
                 pairs.extend(self.instance_pairs(st, h, 1));
                 pairs.extend(self.dag_pairs(&[g, h]));
@@ -464,8 +468,31 @@ impl Units {
         out
     }
 
+    /// Make the facts that `roots` depend on, `roots` included: premises
+    /// first (a fact's premises are older, so have smaller numbers). Facts
+    /// are made only for a refutation: the search does not need their
+    /// epsilon terms.
+    fn make_dag(&mut self, st: &mut Store, roots: &[u32]) {
+        let mut seen = FxHashSet::default();
+        let mut todo = roots.to_vec();
+        let mut all = Vec::new();
+        while let Some(f) = todo.pop() {
+            if !seen.insert(f) {
+                continue;
+            }
+            all.push(f);
+            if let Origin::Derived { prem, .. } = &self.facts[f as usize].origin {
+                todo.extend(prem.iter().map(|&(p, _)| p));
+            }
+        }
+        all.sort_unstable();
+        for f in all {
+            self.make(st, f);
+        }
+    }
+
     /// Make fact `g`: its own epsilon terms, and the pairs that justify it
-    /// there.
+    /// there. Its premises must be made.
     fn make(&mut self, st: &mut Store, g: u32) {
         if self.facts[g as usize].just.is_some() {
             return;
@@ -619,12 +646,12 @@ impl Units {
             return true;
         };
         let (a, s) = self.rules[r as usize].lits[p];
-        let (w, h) = if self.lazy {
+        let (w, h) = if self.lazy && self.max_vars == u32::MAX {
             (atom_weight_under(st, &self.u, a, 0, self.max_weight), 0)
         } else {
             canon_under(st, &self.u, a, s, 0, self.max_weight, &mut self.ghash, &mut self.hvars)
         };
-        if w > self.max_weight {
+        if w > self.max_weight || self.hvars.len() as u32 > self.max_vars {
             self.stats.heavy += 1;
             return false;
         }
@@ -689,6 +716,8 @@ impl Units {
     /// Rule `r` with every literal contradicted by the premises `prem`
     /// under the unifier: the refutation's pairs.
     fn refute(&mut self, st: &mut Store, r: u32, prem: &[(u32, u32, u8)]) {
+        let roots: Vec<u32> = prem.iter().map(|&(_, f, _)| f).collect();
+        self.make_dag(st, &roots);
         let rule = &self.rules[r as usize];
         let gv = self.gvars[rule.input as usize].clone();
         let mut memo = FxHashMap::default();
@@ -701,7 +730,6 @@ impl Units {
         for &(_, f, b) in prem {
             pairs.extend(self.instance_pairs(st, f, b));
         }
-        let roots: Vec<u32> = prem.iter().map(|&(_, f, _)| f).collect();
         pairs.extend(self.dag_pairs(&roots));
         self.stats.proof_pairs = pairs.len();
         self.refuted = Some(pairs);

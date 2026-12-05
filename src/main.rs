@@ -89,6 +89,8 @@ struct Spec {
     weight: Option<u32>,
     /// `unit`: lightest facts taken per oldest one (`rN`).
     ratio: Option<usize>,
+    /// `unit`: most distinct variables in a fact kept (`vN`).
+    vars: Option<u32>,
     /// `unit`: negative facts too (`neg`), facts by derivation size
     /// (`size`), subsumption only when a fact is picked (`lazy`).
     neg: bool,
@@ -100,7 +102,7 @@ struct Spec {
 
 impl Spec {
     fn plain(s: Strategy) -> Self {
-        Spec { s, weight: None, ratio: None, neg: false, size: false, lazy: false, nosel: false }
+        Spec { s, weight: None, ratio: None, vars: None, neg: false, size: false, lazy: false, nosel: false }
     }
 
     fn parse(q: &str) -> Option<Self> {
@@ -127,6 +129,7 @@ impl Spec {
                     spec.weight = Some(p[1..].parse().ok()?)
                 }
                 _ if p.starts_with('r') && s == Strategy::Unit => spec.ratio = Some(p[1..].parse().ok()?),
+                _ if p.starts_with('v') && s == Strategy::Unit => spec.vars = Some(p[1..].parse().ok()?),
                 _ => return None,
             }
         }
@@ -152,6 +155,9 @@ impl Spec {
         }
         if let Some(r) = self.ratio {
             n.push_str(&format!(":r{}", r));
+        }
+        if let Some(v) = self.vars {
+            n.push_str(&format!(":v{}", v));
         }
         n
     }
@@ -577,6 +583,7 @@ fn options(args: &Args, spec: Spec, deadline: Option<Instant>, sat_answer: bool)
         unit_neg: spec.neg || args.unit_neg,
         unit_size: spec.size || args.unit_size,
         unit_lazy: spec.lazy,
+        unit_vars: spec.vars.unwrap_or(u32::MAX),
         eres: s == Strategy::Eres,
         eres_weight: spec.weight.unwrap_or(args.eres_weight),
         eres_nosel: spec.nosel,

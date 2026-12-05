@@ -102,6 +102,8 @@ pub struct Options {
     pub unit_neg: bool,
     pub unit_size: bool,
     pub unit_lazy: bool,
+    /// `unit`: most distinct variables in a fact kept.
+    pub unit_vars: u32,
     /// Epsilon resolution (`eres`, see `crate::eres`): the heaviest clause
     /// kept.
     pub eres: bool,
@@ -1618,6 +1620,7 @@ impl<'a> Search<'a> {
             self.opts.unit_neg,
             self.opts.unit_size,
             self.opts.unit_lazy,
+            self.opts.unit_vars,
         );
         self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
         self.unit = Some(Box::new(u));
