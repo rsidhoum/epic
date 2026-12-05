@@ -142,11 +142,22 @@ took half the time; LCL017-1 then took 6.9 s. A derived fact is now kept
 as a recipe (the rule, the literal it yields and the premises) and built
 only when picked: of the 8.9 million facts LCL374-1 derives, 22000 are
 built. A new fact that is a variant of an active one is dropped by a hash
-of it up to the names of its variables (5.4 million on LCL374-1); for the
-others, forward subsumption asks a perfect discrimination tree
-(`src/pdtree.rs`: a variable of a stored fact keeps its identity, a
-repeated one must meet equal subterms, so every fact found generalizes the
-new one) and stops at the first. Variants of facts still waiting are kept:
+of it up to the names of its variables (5.4 million on LCL374-1). The
+others wait as recipes; when one is picked, before it is built, forward
+subsumption asks a perfect discrimination tree (`src/pdtree.rs`: a
+variable of a stored fact keeps its identity, a repeated one must meet
+equal subterms, so every fact found generalizes the new one) and stops at
+the first. Checking when picked instead of when derived took the check
+out of the inner loop (LCL005-1 with `unit:v5`: 4373 picks against 2.4
+million derived facts; 2.7 s to 1.6 s alone). A pick dropped as subsumed
+does not count toward the ratio of oldest facts, which changes the search
+slightly. The same tree finds the active facts that a new active fact
+subsumes, to retire them: a variable of the query skips one stored term
+(its keys kept on a stack) and a repeated one must meet the same keys
+again. Before, every active fact whose fingerprint was unifiable was
+matched in turn: 60% of the time on LCL191-1 (`unit:v5`), for 46 facts
+retired in 16602 activations; now 2.9 s to 0.8 s, the same search.
+Variants of facts still waiting are kept:
 a fact derived in several ways waits in the queues several times, and
 dropping those copies changed the search for the worse (LCL374-1 no longer
 proved in 30 s). Against `2022e75` (`unit:w32:r8` alone, 30 s): LCL019-1
@@ -817,9 +828,15 @@ threads each, 8 efficiency cores), at most 4 GB, with `--no-proof`: every
 refutation is still rebuilt by the trusted constructor and refuted again
 by the RUP checker; only the core and the printed proof are skipped.
 
-- **1507 of the 1521 targets (99.1%)**, every one checked. An earlier
-  preset, with `unit:size` in place of `unit:v5` and before the speedups
-  above, proved 1504.
+- **1507 of the 1521 targets (99.1%)**, every one checked (`f338b78`).
+  `f499b1e`, without the subsumption check at pick time and the retiring
+  by instance retrieval (both in `unit`, above), also proved 1507; its
+  1507 proofs took 176.8 s in all, against 157.2 s. The preset at
+  `ea21453`, with `unit:size` in place of `unit:v5`, proved 1504.
+- Shorter limits, read from this run, not run apart: `-t X` stops the
+  search at 0.95X, and the proofs whose total time fits are 1471 for 1 s
+  (96.7%), 1495 for 2 s (98.3%), 1500 for 3 s (98.6%) and 1506 for 5 s
+  (99.0%).
 - Misses: 13 condensed-detachment problems (LCL032, 037, 054, 061, 062,
   099, 122, 375, 377, 391, 393, 394, 395; nine of them theorems of
   Lukasiewicz's implication-negation system) and SYO745+1. No strategy
@@ -827,12 +844,17 @@ by the RUP checker; only the core and the printed proof are skipped.
   the 13 at 20 s). Their ratings were 0.35 to 0.80 in
   v9.0.0 to v9.1.0 and are 0.00 only since v9.3.0. Vampire 5.0.1 with
   `--mode casc` (one core) proves none of them in 10 s either.
-- 1314 proofs take under 0.1 s, 1464 under 1 s (median 0.03 s). The
-  slowest: LCL005-1 7.7 s, LCL191-1 7.5 s, LCL376-1 6.5 s; runs vary with
-  the cores the threads land on (LCL005-1 took 4.6 s in another run).
-- First to a refutation: `unit:neg` 337, `unit:w32:r8` 241, `eres` 235,
-  `fifo` 193, `unit:r16` 151, `cost` 130, `eres:nosel` 111, `unit:v5`
-  109.
+- 1326 proofs take under 0.1 s, 1471 under 1 s (median 0.03 s). The
+  slowest: LCL376-1 6.7 s (`eres:nosel`, 2.6 s alone), SWV424-1.500 4.6 s,
+  LCL005-1 4.1 s, LCL640+1.005 3.8 s, SWV424-1.450 3.8 s, SYN849-1 3.8 s;
+  runs vary with the cores the threads land on: LCL005-1 took 2.8 s with
+  `6c39bdd`, which makes the same search as `f338b78`, only slower.
+  LCL042-1 and RNG001-2 went from under 1 s to 2.5 s: since the check at
+  pick time, `unit:v5` activates 2826 facts on LCL042-1, against 1385
+  before.
+- First to a refutation: `unit:neg` 356, `unit:w32:r8` 253, `eres` 227,
+  `fifo` 189, `unit:r16` 153, `cost` 129, `eres:nosel` 100, `unit:v5`
+  100.
 - Each strategy alone, 10 s, on the 97 targets that took the earlier
   preset over 0.5 s or that it missed (4 runs at a time, before the
   speedups): `eres` 40, `eres:nosel` 36, `unit:w32:r8` 35, `unit:r16` 35,
