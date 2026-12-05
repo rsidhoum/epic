@@ -336,8 +336,25 @@ impl Units {
             }
             prem.push((k as u32, f, j as u8));
         }
-        self.stats.built += 1;
         let (a, s) = self.rules[r as usize].lits[res as usize];
+        // an instance of an active fact: dropped before it is built, and
+        // not counted as a pick (it was not checked when derived)
+        if !self.lazy {
+            let pred = st.atoms[a as usize].pred;
+            let Units { gens, facts, u, .. } = self;
+            if let Some(dt) = gens.get_mut(&(pred, s)) {
+                let u = &*u;
+                let hit = dt.any_generalization_by(st, &st.atoms[a as usize].args, 0, &|t, b| u.deref(st, t, b), &mut |f| {
+                    !facts[f as usize].dead
+                });
+                if hit {
+                    self.stats.subsumed += 1;
+                    self.picks -= 1;
+                    return None;
+                }
+            }
+        }
+        self.stats.built += 1;
         let mut names = FxHashMap::default();
         let mut memo = FxHashMap::default();
         let atom = resolve_atom(st, &self.u, a, 0, &mut names, &mut memo);
@@ -657,24 +674,11 @@ impl Units {
         }
         self.stats.generated += 1;
         let pred = st.atoms[a as usize].pred;
-        // a variant of an active fact: dropped
+        // a variant of an active fact: dropped (an instance of one is
+        // dropped when picked, before it is built)
         if !self.lazy && self.seen.contains(&h) {
             self.stats.variants += 1;
             return false;
-        }
-        // an instance of an active fact: dropped
-        if !self.lazy {
-            let Units { gens, facts, u, .. } = self;
-            if let Some(dt) = gens.get_mut(&(pred, s)) {
-                let u = &*u;
-                let hit = dt.any_generalization_by(st, &st.atoms[a as usize].args, 0, &|t, b| u.deref(st, t, b), &mut |f| {
-                    !facts[f as usize].dead
-                });
-                if hit {
-                    self.stats.subsumed += 1;
-                    return false;
-                }
-            }
         }
         // a clash with an active fact: a refutation
         if let Some(ix) = self.index.get(&(pred, !s)) {
