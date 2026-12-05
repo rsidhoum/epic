@@ -23,7 +23,9 @@
 //! Inferences are restricted by selection and an order (`crate::order`): a
 //! clause with negative literals resolves only on one of them, the
 //! heaviest; a clause without resolves and factors only on its maximal
-//! literals. This is complete (ordered resolution with selection), up to
+//! literals. Without selection (`nosel`), every clause resolves and factors
+//! on its maximal literals: on Horn rules whose head is the largest
+//! literal, that chains backward from the goal. This is complete (ordered resolution with selection), up to
 //! the weight bound. Given-clause loop as in `res`: the input clauses
 //! first, then in every nine picks the oldest clause once, the lightest
 //! negative clause four times, the lightest other clause four times.
@@ -33,7 +35,7 @@
 
 use crate::dtree::DTree;
 use crate::index::{fingerprint, Index};
-use crate::resolution::{match_atom, subsumes};
+use crate::resolution::{clause_form, clausify_defs_from, expand_defs, match_atom, subsumes, Defs};
 use crate::store::{AtomId, FId, Store, SymId, TermId};
 use crate::translate::Lifted;
 use crate::unify::Unifier;
@@ -120,6 +122,12 @@ enum Task {
 
 pub struct Eres {
     gvars: Vec<Vec<(u32, TermId)>>,
+    /// The atoms `$defN(vars)` of inputs too large to put in clausal form by
+    /// distribution, named by definitions: what each stands for. A clause
+    /// with one stands for the clause with it expanded, so its epsilon terms
+    /// and critical formulas never mention it.
+    defs: Defs,
+    ndefs: usize,
     clauses: Vec<Clause>,
     /// The literals inferences use, of active clauses: the selected ones,
     /// and the maximal ones of clauses without selection. Slots into
@@ -136,6 +144,8 @@ pub struct Eres {
     other: BinaryHeap<Reverse<(u32, u32)>>,
     picks: u64,
     max_weight: u32,
+    /// Select a negative literal (else: ordered resolution alone).
+    select: bool,
     bot: TermId,
     u: Unifier,
     tasks: VecDeque<Task>,
@@ -157,9 +167,11 @@ fn clause_weight(st: &Store, lits: &[Lit]) -> u32 {
 }
 
 impl Eres {
-    pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, max_weight: u32) -> Self {
+    pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, max_weight: u32, select: bool) -> Self {
         let mut me = Eres {
             gvars: Vec::new(),
+            defs: Defs::default(),
+            ndefs: 0,
             clauses: Vec::new(),
             act: FxHashMap::default(),
             slots: Vec::new(),
@@ -171,6 +183,7 @@ impl Eres {
             other: BinaryHeap::new(),
             picks: 0,
             max_weight,
+            select,
             bot,
             u: Unifier::default(),
             tasks: VecDeque::new(),
@@ -189,12 +202,31 @@ impl Eres {
                 l.gvars.iter().enumerate().map(|(k, &(v, _))| (v, st.var(k as u32))).collect();
             let env = |v: u32| map.get(&v).copied();
             let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
-            let Some(clauses) = cnf(st, f, true, MAX_CLAUSES) else { continue };
-            for c in clauses {
-                if c.is_empty() {
-                    me.refuted = Some(Vec::new()); // the input is false: the SAT solver sees it
-                } else {
-                    me.input_clause(st, i as u32, c);
+            match cnf(st, f, true, MAX_CLAUSES) {
+                Some(clauses) => {
+                    for c in clauses {
+                        if c.is_empty() {
+                            me.refuted = Some(Vec::new()); // the input is false: the SAT solver sees it
+                        } else {
+                            me.input_clause(st, i as u32, c);
+                        }
+                    }
+                }
+                None => {
+                    // too many clauses: name subformulas by definitions
+                    let (cs, defs, n) = clausify_defs_from(st, std::slice::from_ref(l), me.ndefs);
+                    me.ndefs = n;
+                    me.defs.extend(defs);
+                    for c in cs {
+                        if c.lits.is_empty() {
+                            me.refuted = Some(Vec::new());
+                            continue;
+                        }
+                        let own = me.gvars[i].clone().into_boxed_slice();
+                        let id = me.push(st, c.lits, c.nvars, Origin::Input, own, c.vmap, Some(Box::new([])));
+                        me.inputs_left.push_back(id);
+                        me.stats.input_clauses += 1;
+                    }
                 }
             }
         }
@@ -236,12 +268,15 @@ impl Eres {
         just: Option<Box<[Pair]>>,
     ) -> u32 {
         let weight = clause_weight(st, &lits);
-        let sel = lits
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.1)
-            .max_by_key(|(_, l)| lit_weight(st, l.0))
-            .map_or(NONE, |(i, _)| i as u32);
+        let sel = if !self.select {
+            NONE
+        } else {
+            lits.iter()
+                .enumerate()
+                .filter(|(_, l)| !l.1)
+                .max_by_key(|(_, l)| lit_weight(st, l.0))
+                .map_or(NONE, |(i, _)| i as u32)
+        };
         let id = self.clauses.len() as u32;
         let key = lits.iter().copied().max_by_key(|&(a, _)| lit_weight(st, a)).unwrap();
         let pred = st.atoms[key.0 as usize].pred;
@@ -321,31 +356,35 @@ impl Eres {
             self.units.entry((pred, s)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
         }
         let sel = self.clauses[g as usize].sel;
-        if sel != NONE {
-            let (a, _) = lits[sel as usize];
-            for (c, j) in self.partners(st, a, true) {
-                self.tasks.push_back(Task::Resolve(g, sel, c, j));
-            }
-            self.index_lit(st, g, sel, a, false);
-            return;
-        }
-        let elig: Vec<usize> = (0..lits.len()).filter(|&i| crate::order::maximal(st, &lits, i)).collect();
-        for &i in &elig {
-            let pi = st.atoms[lits[i].0 as usize].pred;
-            for j in 0..lits.len() {
-                if j == i || st.atoms[lits[j].0 as usize].pred != pi || (j < i && elig.contains(&j)) {
-                    continue;
+        // the literals it infers on: the selected one, else the maximal ones
+        let elig: Vec<usize> = if sel != NONE {
+            vec![sel as usize]
+        } else {
+            (0..lits.len()).filter(|&i| crate::order::maximal(st, &lits, i)).collect()
+        };
+        if sel == NONE {
+            for &i in &elig {
+                let (pi, si) = (st.atoms[lits[i].0 as usize].pred, lits[i].1);
+                for j in 0..lits.len() {
+                    if j == i
+                        || lits[j].1 != si
+                        || st.atoms[lits[j].0 as usize].pred != pi
+                        || (j < i && elig.contains(&j))
+                    {
+                        continue;
+                    }
+                    self.tasks.push_back(Task::Factor(g, i as u32, j as u32));
                 }
-                self.tasks.push_back(Task::Factor(g, i as u32, j as u32));
             }
         }
         for &i in &elig {
-            for (c, j) in self.partners(st, lits[i].0, false) {
+            let (a, s) = lits[i];
+            for (c, j) in self.partners(st, a, !s) {
                 self.tasks.push_back(Task::Resolve(g, i as u32, c, j));
             }
         }
         for &i in &elig {
-            self.index_lit(st, g, i as u32, lits[i].0, true);
+            self.index_lit(st, g, i as u32, lits[i].0, lits[i].1);
         }
     }
 
@@ -604,7 +643,11 @@ impl Eres {
             return;
         }
         let n = self.clauses[g as usize].nvars;
-        let own = lemma_terms(st, &self.clauses[g as usize].lits, n);
+        let mut form = clause_form(st, &self.clauses[g as usize].lits);
+        if !self.defs.is_empty() {
+            form = expand_defs(st, &self.defs, form, &mut FxHashMap::default());
+        }
+        let own = lemma_terms(st, form, n);
         self.stats.lemma_terms += own.len();
         // the closed values of its variables
         let mut vals: Vec<TermId> = Vec::with_capacity(n as usize);
@@ -646,21 +689,9 @@ fn pop_live<Q>(clauses: &[Clause], mut pop: impl FnMut(&mut Q) -> Option<u32>, q
     None
 }
 
-/// The epsilon terms of `! [y0..y(n-1)] : L1 | .. | Lk`, outer variables
-/// first, each with its variable.
-fn lemma_terms(st: &mut Store, lits: &[Lit], n: u32) -> Vec<(u32, TermId)> {
-    let fs: Vec<FId> = lits
-        .iter()
-        .map(|&(a, s)| {
-            let f = st.f_atom(a);
-            if s {
-                f
-            } else {
-                st.f_not(f)
-            }
-        })
-        .collect();
-    let mut form = st.f_or(fs);
+/// The epsilon terms of `! [y0..y(n-1)] : form`, outer variables first,
+/// each with its variable.
+fn lemma_terms(st: &mut Store, mut form: FId, n: u32) -> Vec<(u32, TermId)> {
     let mut gv = Vec::with_capacity(n as usize);
     for x in (0..n).rev() {
         let neg = st.f_not(form);

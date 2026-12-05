@@ -280,7 +280,14 @@ pub type Defs = FxHashMap<SymId, (Box<[u32]>, FId)>;
 
 /// `clausify`, and the definitions of the atoms it introduced.
 pub fn clausify_defs(st: &mut Store, inputs: &[Lifted]) -> (Vec<InputClause>, Defs) {
-    let mut defs = 0;
+    let (cs, defs, _) = clausify_defs_from(st, inputs, 0);
+    (cs, defs)
+}
+
+/// `clausify_defs`, numbering the new atoms from `$def{start}` on; also the
+/// number after the last one.
+pub fn clausify_defs_from(st: &mut Store, inputs: &[Lifted], start: usize) -> (Vec<InputClause>, Defs, usize) {
+    let mut defs = start;
     let mut all = Vec::new();
     let mut bodies = Defs::default();
     for (i, l) in inputs.iter().enumerate() {
@@ -310,7 +317,7 @@ pub fn clausify_defs(st: &mut Store, inputs: &[Lifted]) -> (Vec<InputClause>, De
             all.push(InputClause { lits, nvars: vars.len() as u32, input: i as u32, vmap: vars.into_boxed_slice(), goal: l.goal });
         }
     }
-    (all, bodies)
+    (all, bodies, defs)
 }
 
 /// `f` with every atom `$defN(args)` replaced by what it stands for.

@@ -46,7 +46,7 @@ struct Args {
     trace: bool,
     age_ratio: usize,
     /// The strategies run side by side.
-    strategies: Vec<Strategy>,
+    strategies: Vec<Spec>,
     /// Relative share of the time of each strategy (default: equal).
     shares: Vec<f64>,
     /// Threads; strategy k runs on thread k mod cores.
@@ -68,8 +68,80 @@ struct Args {
     unit_weight: u32,
     unit_ratio: usize,
     unit_neg: bool,
+    unit_size: bool,
     /// `eres`: heaviest clause kept.
     eres_weight: u32,
+}
+
+/// A strategy with its own settings, as `unit:neg:w48:r8` names it: they
+/// override the global ones (`--unit-weight` ...) for this strategy only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Spec {
+    s: Strategy,
+    /// `unit`, `eres`: heaviest fact or clause kept (`wN`).
+    weight: Option<u32>,
+    /// `unit`: lightest facts taken per oldest one (`rN`).
+    ratio: Option<usize>,
+    /// `unit`: negative facts too (`neg`), facts by derivation size (`size`).
+    neg: bool,
+    size: bool,
+    /// `eres`: no literal selection (`nosel`).
+    nosel: bool,
+}
+
+impl Spec {
+    fn plain(s: Strategy) -> Self {
+        Spec { s, weight: None, ratio: None, neg: false, size: false, nosel: false }
+    }
+
+    fn parse(q: &str) -> Option<Self> {
+        let mut parts = q.split(':');
+        let s = match parts.next()? {
+            "fifo" => Strategy::Fifo,
+            "cost" => Strategy::Cost,
+            "res" => Strategy::Res,
+            "sos" => Strategy::Sos,
+            "mix" => Strategy::Mix,
+            "epr" => Strategy::Epr,
+            "unit" => Strategy::Unit,
+            "eres" => Strategy::Eres,
+            _ => return None,
+        };
+        let mut spec = Spec::plain(s);
+        for p in parts {
+            match p {
+                "neg" if s == Strategy::Unit => spec.neg = true,
+                "size" if s == Strategy::Unit => spec.size = true,
+                "nosel" if s == Strategy::Eres => spec.nosel = true,
+                _ if p.starts_with('w') && matches!(s, Strategy::Unit | Strategy::Eres) => {
+                    spec.weight = Some(p[1..].parse().ok()?)
+                }
+                _ if p.starts_with('r') && s == Strategy::Unit => spec.ratio = Some(p[1..].parse().ok()?),
+                _ => return None,
+            }
+        }
+        Some(spec)
+    }
+
+    fn name(&self) -> String {
+        let mut n = self.s.name().to_string();
+        if self.neg {
+            n.push_str(":neg");
+        }
+        if self.size {
+            n.push_str(":size");
+        }
+        if self.nosel {
+            n.push_str(":nosel");
+        }
+        if let Some(w) = self.weight {
+            n.push_str(&format!(":w{}", w));
+        }
+        if let Some(r) = self.ratio {
+            n.push_str(&format!(":r{}", r));
+        }
+        n
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,7 +193,13 @@ fn usage() -> ! {
          \x20                       sos, mix, epr, unit and eres (default mix,sos,res, then cost\n\
          \x20                       and fifo when there are cores to spare: one per\n\
          \x20                       core, at most 5; epr first on function-free\n\
-         \x20                       problems, where it can also answer Satisfiable)\n\
+         \x20                       problems, where it can also answer Satisfiable);\n\
+         \x20                       a strategy may carry settings of its own, which\n\
+         \x20                       override the global ones: unit:neg:size:w48:r8\n\
+         \x20                       (neg, size, wN, rN as --unit-neg, --unit-size,\n\
+         \x20                       --unit-weight, --unit-ratio), eres:w500:nosel\n\
+         \x20                       (nosel: no literal selection, ordered resolution\n\
+         \x20                       alone)\n\
          \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default\n\
          \x20                       equal, but 3 for epr in the default portfolio)\n\
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
@@ -151,6 +229,8 @@ fn usage() -> ! {
          \x20 --unit-ratio N        unit: lightest facts taken per oldest one (default 4)\n\
          \x20 --unit-neg            unit: derive negative facts too (default: only\n\
          \x20                       positive ones, as hyperresolution)\n\
+         \x20 --unit-size           unit: take facts by derivation size, then weight\n\
+         \x20                       (default: by weight)\n\
          \x20 --eres-weight N       eres: heaviest clause kept (default 1000)\n\
          \x20 --print-tptp          print the problem, includes expanded and fully\n\
          \x20                       parenthesized, and stop\n\
@@ -200,6 +280,7 @@ fn parse_args() -> Args {
         unit_weight: 64,
         unit_ratio: 4,
         unit_neg: false,
+        unit_size: false,
         eres_weight: 1000,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -229,20 +310,7 @@ fn parse_args() -> Args {
             "--trace" => a.trace = true,
             "--age-ratio" => a.age_ratio = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--strategies" => {
-                a.strategies = val(&mut i)
-                    .split(',')
-                    .map(|q| match q {
-                        "fifo" => Strategy::Fifo,
-                        "cost" => Strategy::Cost,
-                        "res" => Strategy::Res,
-                        "sos" => Strategy::Sos,
-                        "mix" => Strategy::Mix,
-                        "epr" => Strategy::Epr,
-                        "unit" => Strategy::Unit,
-                        "eres" => Strategy::Eres,
-                        _ => usage(),
-                    })
-                    .collect()
+                a.strategies = val(&mut i).split(',').map(|q| Spec::parse(q).unwrap_or_else(|| usage())).collect()
             }
             "--shares" => {
                 a.shares = val(&mut i).split(',').map(|x| x.parse().unwrap_or_else(|_| usage())).collect();
@@ -259,6 +327,7 @@ fn parse_args() -> Args {
             "--unit-weight" => a.unit_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--unit-ratio" => a.unit_ratio = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--unit-neg" => a.unit_neg = true,
+            "--unit-size" => a.unit_size = true,
             "--eres-weight" => a.eres_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "-h" | "--help" => usage(),
             s if s.starts_with('-') => {
@@ -286,7 +355,7 @@ fn portfolio(a: &mut Args, flat: bool) {
         const PORTFOLIO: [Strategy; 5] = [Strategy::Mix, Strategy::Sos, Strategy::Res, Strategy::Cost, Strategy::Fifo];
         let n = if a.cores > 0 { a.cores } else { avail }.clamp(3, PORTFOLIO.len());
         if flat {
-            a.strategies.push(Strategy::Epr);
+            a.strategies.push(Spec::plain(Strategy::Epr));
             // on a thread it shares, epr gets 3 times the time of each other
             // strategy (one core, epr,mix,sos,res with shares 1, 3, 9:
             // CNF_UNS_EPR_NEQ 423, 429, 423 of 535 at 5 s; CASC-30 EPU 24,
@@ -295,7 +364,7 @@ fn portfolio(a: &mut Args, flat: bool) {
                 a.shares = vec![3.0];
             }
         }
-        a.strategies.extend_from_slice(&PORTFOLIO[..n]);
+        a.strategies.extend(PORTFOLIO[..n].iter().map(|&s| Spec::plain(s)));
     }
     if a.cores == 0 {
         a.cores = avail.min(a.strategies.len());
@@ -454,7 +523,8 @@ fn main() -> ExitCode {
 }
 
 /// The options of strategy `s`, which stops at `deadline`.
-fn options(args: &Args, s: Strategy, deadline: Option<Instant>, sat_answer: bool) -> Options {
+fn options(args: &Args, spec: Spec, deadline: Option<Instant>, sat_answer: bool) -> Options {
+    let s = spec.s;
     Options {
         batch: args.batch,
         deadline,
@@ -475,11 +545,13 @@ fn options(args: &Args, s: Strategy, deadline: Option<Instant>, sat_answer: bool
         proof_form: args.proof_form,
         sat_answer,
         unit: s == Strategy::Unit,
-        unit_weight: args.unit_weight,
-        unit_ratio: args.unit_ratio,
-        unit_neg: args.unit_neg,
+        unit_weight: spec.weight.unwrap_or(args.unit_weight),
+        unit_ratio: spec.ratio.unwrap_or(args.unit_ratio),
+        unit_neg: spec.neg || args.unit_neg,
+        unit_size: spec.size || args.unit_size,
         eres: s == Strategy::Eres,
-        eres_weight: args.eres_weight,
+        eres_weight: spec.weight.unwrap_or(args.eres_weight),
+        eres_nosel: spec.nosel,
     }
 }
 

@@ -164,7 +164,26 @@ and MSC, NUM, SET. Without the order on clauses without negative literals,
 `res` times out on SYN834-1 (21722 given clauses); with it, 0.6 s (1008).
 Unit deletion took `eres` on SYN849-1 from 11099 given clauses (9.5 s)
 to 1923 (2.8 s, 1.6 s of it certifying the proof). The proof of GEO209+3
-(18 critical formulas) passes `tools/check-proof.py`.
+(18 critical formulas) passes `tools/check-proof.py`. With `eres:nosel`
+there is no literal selection: every clause infers on its maximal
+literals, which on Horn rules whose head is the largest literal chains
+backward from the goal; it proves the five PLA planning problems among
+those misses in 3 to 7 ms (forward, the states multiply). An input whose
+clausal form by distribution has more than 256 clauses is put in clausal
+form with definitions, as for `res`: an atom `$defN(vars)` names a
+subformula, and a clause with one stands for the clause with it expanded,
+so its epsilon terms and critical formulas never mention it (the
+definition clauses expand to tautologies). LCL636+1.005, one formula of
+719 atoms, is then proved in 0.3 s.
+
+Every strategy of `--strategies` may carry settings of its own, which
+override the global ones: `unit:neg:size:w48:r8` (`neg`, `size`, `wN`, `rN`
+as `--unit-neg`, `--unit-size`, `--unit-weight`, `--unit-ratio`),
+`eres:w500:nosel`. Different `unit` settings prove different
+condensed-detachment problems: of the 30 that the portfolio and `eres`
+miss at 10 s, `unit` alone proves LCL003, 024, 116, 166; `unit:neg`
+LCL024, 113, 123, 224, 225; `unit:w48:r8` LCL003, 021, 114, 116, 127, 166;
+`unit:size` (facts by derivation size, then weight) LCL024 and 042.
 
 **Resolution refutations as critical formulas** (`src/resolution.rs`).
 Resolution can find the critical instances too. `res` and `sos` are
@@ -440,7 +459,12 @@ epic [options] FILE
                         sos, mix, epr, unit and eres (default mix,sos,res,
                         then cost and fifo when there are cores to spare: one per
                         core, at most 5; epr first on function-free
-                        problems)
+                        problems); a strategy may carry settings of its
+                        own, which override the global ones:
+                        unit:neg:size:w48:r8 (neg, size, wN, rN as
+                        --unit-neg, --unit-size, --unit-weight,
+                        --unit-ratio), eres:w500:nosel (nosel: no literal
+                        selection, ordered resolution alone)
   --shares LIST         relative time of each strategy, as 2,1,1,1 (default
                         equal, but 3 for epr in the default portfolio)
   --cores N             threads; strategy k runs on thread k mod N and the
@@ -470,6 +494,8 @@ epic [options] FILE
   --unit-ratio N        unit: lightest facts taken per oldest one (default 4)
   --unit-neg            unit: derive negative facts too (default: only
                         positive ones, as hyperresolution)
+  --unit-size           unit: take facts by derivation size, then weight
+                        (default: by weight)
   --eres-weight N       eres: heaviest clause kept (default 1000)
   --print-tptp          print the problem, includes expanded and fully
                         parenthesized, and stop
@@ -682,8 +708,8 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 98
-runs of 66 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
+terms) and every problem in `examples/` against `tests/expected.txt`: 100
+runs of 67 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
 inputs that must be
@@ -702,7 +728,8 @@ one that names an unknown premise and must be rejected, and six runs of
 `clauses.p` and `drinker.p`, and `nonunit.p`, where it must give up, and
 six runs of `eres`: the same four (`nonunit.p` refuted), `factor.p`,
 which needs factoring, and `unitdel.p`, where unit clauses delete
-literals (both also with the default portfolio). Every proof must be a well-formed derivation with a re-checked
+literals (both also with the default portfolio), `planning.p` with
+`eres:nosel`, and `cd.p` with two `unit` settings side by side. Every proof must be a well-formed derivation with a re-checked
 refutation. The proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
 portfolio in each of the three forms (the model-guided search proves these

@@ -97,10 +97,12 @@ pub struct Options {
     pub unit_weight: u32,
     pub unit_ratio: usize,
     pub unit_neg: bool,
+    pub unit_size: bool,
     /// Epsilon resolution (`eres`, see `crate::eres`): the heaviest clause
     /// kept.
     pub eres: bool,
     pub eres_weight: u32,
+    pub eres_nosel: bool,
 }
 
 /// The form of the proof of a resolution refutation.
@@ -1610,6 +1612,7 @@ impl<'a> Search<'a> {
             self.opts.unit_weight,
             self.opts.unit_ratio,
             self.opts.unit_neg,
+            self.opts.unit_size,
         );
         self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
         self.unit = Some(Box::new(u));
@@ -1622,7 +1625,7 @@ impl<'a> Search<'a> {
         if lifted.len() != self.inputs.len() || lifted.iter().zip(self.inputs.iter()).any(|(l, i)| l.orig != i.form) {
             return false;
         }
-        let e = crate::eres::Eres::new(self.st, &lifted, self.bot, self.opts.eres_weight);
+        let e = crate::eres::Eres::new(self.st, &lifted, self.bot, self.opts.eres_weight, !self.opts.eres_nosel);
         self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
         self.eres = Some(Box::new(e));
         true

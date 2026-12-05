@@ -73,6 +73,8 @@ struct Fact {
     ids: Box<[u32]>,
     /// The pairs that justify it at its own terms, once it is made.
     just: Option<Box<[Pair]>>,
+    /// The size of its derivation: steps in the tree (inputs 0).
+    size: u32,
     active: bool,
     dead: bool,
 }
@@ -123,6 +125,8 @@ pub struct Units {
     max_weight: u32,
     /// Derive negative facts too (not only positive ones).
     negative: bool,
+    /// Pick by derivation size first, then weight (else by weight).
+    by_size: bool,
     bot: TermId,
     u: Unifier,
     /// Input facts, taken first.
@@ -132,7 +136,15 @@ pub struct Units {
 }
 
 impl Units {
-    pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, max_weight: u32, ratio: usize, negative: bool) -> Self {
+    pub fn new(
+        st: &mut Store,
+        lifted: &[Lifted],
+        bot: TermId,
+        max_weight: u32,
+        ratio: usize,
+        negative: bool,
+        by_size: bool,
+    ) -> Self {
         let mut me = Units {
             rules: Vec::new(),
             gvars: Vec::new(),
@@ -148,6 +160,7 @@ impl Units {
             ratio,
             max_weight,
             negative,
+            by_size,
             bot,
             u: Unifier::default(),
             inputs_left: VecDeque::new(),
@@ -207,6 +220,7 @@ impl Units {
             own: gv.clone().into_boxed_slice(),
             ids,
             just: Some(Box::new([])),
+            size: 0,
             active: false,
             dead: false,
         });
@@ -566,6 +580,7 @@ impl Units {
                 (f, vals)
             })
             .collect();
+        let size = 1 + prem.iter().map(|&(_, f, _)| self.facts[f as usize].size).sum::<u32>();
         let id = self.facts.len() as u32;
         self.facts.push(Fact {
             atom,
@@ -575,11 +590,13 @@ impl Units {
             own: Box::new([]),
             ids: Box::new([]),
             just: None,
+            size,
             active: false,
             dead: false,
         });
         self.fact_of.insert((atom, s), id);
-        self.passive.push(Reverse((w, id)));
+        let key = if self.by_size { size.min(1 << 20) << 10 | w.min(1023) } else { w };
+        self.passive.push(Reverse((key, id)));
         self.fifo.push_back(id);
         self.stats.kept += 1;
         false
