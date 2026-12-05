@@ -77,3 +77,11 @@ lattice-lemma.p Unsatisfiable
 lattice-lemma.p Unsatisfiable --strategies mix --lemma-terms
 lattice-lemma.p Unsatisfiable --strategies mix --lemma-terms --lemma-lits 3
 pelletier/p34.p Theorem --strategies mix --lemma-terms
+# fifo learning lemmas from conflicts (--learn): proofs whose core has
+# critical formulas of lemma terms; and a satisfiable problem on which the
+# learning must stop (a lemma about a witness would lead to the next one).
+pelletier/p20.p              Theorem              --strategies fifo --learn 4
+pelletier/p36.p              Theorem              --strategies cost --learn 4
+equality-congruence.p        Theorem              --strategies fifo --learn 4
+lattice-lemma.p              Unsatisfiable        --strategies fifo --learn 4
+epr-sat.p                    GaveUp               --strategies fifo --learn 4

@@ -59,6 +59,45 @@ seems, and no order wins everywhere. So there are two Inst-Gen strategies:
 `fifo` expands literals in the order they were selected, `cost` alternates
 the cheapest and the oldest.
 
+**Lemmas from conflicts** (`--learn N`, off by default; `learn` in
+`src/search.rs`). A conflict can also teach a lemma, as one teaches a
+clause in CDCL. One instance selects `P = v` and the other `P = ~v`, at
+atoms that unify. Under the unifier, the non-clausal resolvent
+`Ma[P := ~v] | Mb[P := v]` of their matrices (Murray's rule, on whole
+formulas) holds for all values of its variables: where the atom is `~v`
+the first disjunct is `Ma`, elsewhere the second is `Mb`. The lemma gets
+epsilon terms of its own, outer variables first, as a derived clause does
+with `--lemma-terms`, and its root term heads a block like an input
+formula's. Nothing is asserted. The critical formulas from the two roots
+to the lemma's own terms make its matrix true there, and so the lemma
+active, whenever the two roots are active. Each instance of the lemma is
+then one chain from its terms, and no longer carries `P`. Lemmas come
+from the instances themselves, not from their variants (a witness that a
+variant puts back stays a variable), at most 32 a round, of at most N atom
+occurrences, and never about an epsilon term of universal force. Without
+that rule, on `examples/epr-sat.p` each lemma about a witness (`eps3(d)`,
+then `eps3(eps3(d))`, ...) led to the next: `fifo` learned 2,262 lemmas
+and built 192,188 terms in 5 s, where without lemmas it gives up at once.
+On satisfiable problems with equality the learning still goes on to the
+time limit (`epr-countersat-eq.p`, from N = 3), as resolution on the
+equality axioms does not end.
+
+Measured at 5 s, one strategy, on the 300 random problems: the 37 that
+`res` or `sos` proves and neither `fifo` nor `cost` does, and the 63 that
+`fifo` proves. `fifo --learn 4` proves 2 of the 37: LCL893+1 in 0.8 s
+(checked; 4 of the 33 critical formulas of its core are of lemma terms;
+`sos` takes 11 ms) and CAT003-1, past the limit and unchecked. It keeps 62
+of the 63 (MGT055-1, at 4.8 s without lemmas, times out). Lemmas reach the
+core on 14 of them, and the median time grows by a quarter (21 twice as
+slow, 2 twice as fast). With N = 2 it proves none of the 37 and loses 3 of
+the 63, which took 0.26–1.6 s. On LCL017-1 (condensed detachment) the
+lemmas are long, run backward from the goal, and some are only about the
+grounding constant. An Inst-Gen conflict is a pair of literals that unify,
+not a contradiction, so learning from every conflict is resolution in the
+order the model happens to offer. `res` needs 749 given clauses and
+320,000 generated ones for LCL017-1, more than 32 lemmas a round can
+match.
+
 **Resolution refutations as critical formulas** (`src/resolution.rs`).
 Resolution can find the critical instances too. `res` and `sos` are
 ordinary resolution provers: the SAT solver takes no part until resolution
@@ -283,6 +322,9 @@ epic [options] FILE
   --cores N             threads; strategy k runs on thread k mod N and the
                         strategies of a thread share it (default: one per
                         strategy, at most the cores available)
+  --learn N             fifo, cost, mix: learn lemmas from conflicts, the
+                        resolvent of the two instances, of at most N atom
+                        occurrences (default 0: none)
   --res-max-weight N    heaviest clause kept by res and sos (default 100)
   --lemma-lits N        mix: longest derived clause used as a lemma (default 1)
   --lemma-terms         mix: a lemma gets epsilon terms of its own, and an
@@ -808,7 +850,9 @@ as all the terms of a quantifier occurrence have the same type.
   applied to all of them. Lemmas do not help there: the refutation has
   three steps.
 - Only `mix` couples resolution and the SAT model, through lemmas. Non-unit
-  lemmas showed no gain. `res` and `sos` hand the solver just their final
+  lemmas showed no gain. `--learn` resolves inside `fifo` and `cost`
+  instead, where the model finds conflicts: it proves 2 of the 37 sample
+  problems that only resolution proved, for a quarter more time. `res` and `sos` hand the solver just their final
   refutation. Letting the model choose resolution's given clause
   (`--mix-hints`) made no difference. The time limit is the one part of a `mix` run that
   depends on the machine's load: on a loaded machine, a problem solved

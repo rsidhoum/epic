@@ -58,6 +58,9 @@ pub struct Options {
     /// Expand queued literals cheapest first (alternating with the oldest
     /// as for candidates), instead of in the order they were selected.
     pub cost_queue: bool,
+    /// Learn lemmas from conflicts (see `learn`): the most atom
+    /// occurrences in a learned lemma (0: none).
+    pub learn: usize,
     /// Find the critical instances by resolution instead (see
     /// `resolution`); the heaviest clause kept.
     pub resolution: bool,
@@ -159,6 +162,10 @@ pub struct Stats {
     /// The critical formulas of the certificate that are of lemma terms
     /// (of types made after `start`).
     pub core_lemma: usize,
+    /// `learn`: lemmas learned from conflicts, and the critical formulas
+    /// added for them (from their two instances to the lemma's own terms).
+    pub learned: usize,
+    pub learn_crit: usize,
     pub res_ms: u128,
     /// `mix`: work done by resolution and by the model-guided search, in
     /// counted operations.
@@ -219,6 +226,9 @@ impl cadical::Callbacks for Callbacks {
 }
 
 type Sat = cadical::Solver<Callbacks>;
+
+/// `learn`: the most lemmas learned in a round.
+const LEARN_PER_ROUND: usize = 32;
 
 /// Propositional skeleton of an epsilon body, with numbered atom occurrences.
 enum Shape {
@@ -481,6 +491,8 @@ pub struct Search<'a> {
     /// Types whose closed terms head a block of their own (the others only
     /// occur as generalizable nested terms of another type).
     root_type: Vec<bool>,
+    /// The epsilon types made before `start` (those after are lemmas').
+    nstart_types: usize,
     initial: bool,
     lits: Vec<Lit>,
     unifier: Unifier,
@@ -531,6 +543,8 @@ pub struct Search<'a> {
     last_round_work: u64,
     /// The proof with lemmas, once resolution has refuted the clauses.
     lemma_result: Option<Proof>,
+    /// `learn`: the root terms of the lemmas learned (or tried).
+    learned: FxHashSet<TermId>,
 }
 
 impl<'a> Search<'a> {
@@ -568,6 +582,7 @@ impl<'a> Search<'a> {
             act_of: FxHashMap::default(),
             default_chain: FxHashSet::default(),
             root_type: Vec::new(),
+            nstart_types: 0,
             initial: true,
             lits: Vec::new(),
             unifier: Unifier::default(),
@@ -602,6 +617,7 @@ impl<'a> Search<'a> {
             lemma_gv: FxHashMap::default(),
             last_round_work: 0,
             lemma_result: None,
+            learned: FxHashSet::default(),
         }
     }
 
@@ -650,7 +666,8 @@ impl<'a> Search<'a> {
                 if self.initial || self.all_tracked {
                     self.ensure_act(t);
                 }
-                // types made after `start` (the lemmas' of `mix`) are no roots
+                // types made after `start` (the lemmas') are no roots, but
+                // those of the lemmas that `learn` makes
                 let root = self.root_type.get(k as usize).copied().unwrap_or(false);
                 if !self.default_chain.contains(&t) && (self.initial || root) {
                     let act = self.ensure_act(t);
@@ -943,6 +960,163 @@ impl<'a> Search<'a> {
         }
         self.stats.specialized += 1;
         self.specialize(p.inst as usize, p.variant as usize, &u, 0)
+    }
+
+    /// Learn a lemma from conflict `p` (`--learn`). Instance `A` of `p`
+    /// selects the literal `P = v`, and an instance `B` that owns the
+    /// partner literal selects `P = ~v`, at atoms that unify. With `Ma` and
+    /// `Mb` the matrices of the two (the negated bodies of their schemas,
+    /// at their patterns) under the unifier, the lemma is their
+    /// non-clausal resolvent `Ma[P := ~v] | Mb[P := v]`, for all values of
+    /// its variables: in a model where `P` is `~v` the first disjunct is
+    /// `Ma`, in one where it is `v` the second is `Mb`.
+    ///
+    /// The lemma gets epsilon terms of its own, outer variables first, as a
+    /// derived clause does in `lemma_terms_of`, and its root term heads a
+    /// block, as an input formula's does. Nothing is asserted: the chains
+    /// of critical formulas from the roots of `A` and `B` to the lemma's own
+    /// values make its matrix true at its terms, and so the lemma active,
+    /// whenever the two roots are active. Its instances then come from the
+    /// conflicts of its own literals, at one chain each, where an instance
+    /// of `A` and one of `B` would take one chain each and still carry `P`.
+    /// False if no lemma is learned: the partner literal has no instance
+    /// (it is of an input formula or of a witness), or the resolvent is
+    /// closed, too long, too heavy or known.
+    fn learn(&mut self, p: Pending) -> bool {
+        let (a, b) = (p.lit as usize, p.partner as usize);
+        let Some(&(ib, vb)) = self.lits[b].owners.first().or(self.lits[b].prev_owners.first()) else {
+            return false;
+        };
+        let (ia, va, ib, vb) = (p.inst as usize, p.variant as usize, ib as usize, vb as usize);
+        // the instances themselves, not their variants: a variable that a
+        // variant puts back to its nested term (a witness) stays a variable
+        let (Some(oa), Some(ob)) = (
+            self.insts[ia].variants[va].pats.iter().position(|&x| x == self.lits[a].atom),
+            self.insts[ib].variants[vb].pats.iter().position(|&x| x == self.lits[b].atom),
+        ) else {
+            return false;
+        };
+        let (sa, sb) = (self.insts[ia].schema, self.insts[ib].schema);
+        let (ta, pa) = (self.insts[ia].theta.clone(), self.insts[ia].variants[0].pats.clone());
+        let (tb, pb) = (self.insts[ib].theta.clone(), self.insts[ib].variants[0].pats.clone());
+        debug_assert_eq!(self.insts[ia].variants[0].mask, 0);
+        let (mut na, mut nb) = (0u32, 0u32);
+        ta.iter().for_each(|&t| self.st.max_var(t, &mut na));
+        tb.iter().for_each(|&t| self.st.max_var(t, &mut nb));
+        let mut u = Unifier::new(na as usize, nb as usize);
+        let (atom_a, atom_b) = (pa[oa], pb[ob]);
+        let aargs = self.st.atoms[atom_a as usize].args.clone();
+        let bargs = self.st.atoms[atom_b as usize].args.clone();
+        if !aargs.iter().zip(bargs.iter()).all(|(&x, &y)| u.unify(self.st, x, 0, y, 1)) {
+            return false;
+        }
+        // the atoms under the unifier, with one numbering of the variables
+        let (mut names, mut memo) = (FxHashMap::default(), FxHashMap::default());
+        let ra: Vec<AtomId> = pa.iter().map(|&x| resolve_atom(self.st, &u, x, 0, &mut names, &mut memo)).collect();
+        let rb: Vec<AtomId> = pb.iter().map(|&x| resolve_atom(self.st, &u, x, 1, &mut names, &mut memo)).collect();
+        let atom = resolve_atom(self.st, &u, atom_a, 0, &mut names, &mut memo);
+        let v = self.lits[a].val;
+        let (ka, kb) = (self.schemas[sa as usize].ty, self.schemas[sb as usize].ty);
+        let fa = shape_form(self.st, &self.type_info[&ka].shape, &ra, atom, !v);
+        let fb = shape_form(self.st, &self.type_info[&kb].shape, &rb, atom, v);
+        let (ma, mb) = (f_neg(self.st, fa), f_neg(self.st, fb));
+        let r = f_or2(self.st, ma, mb);
+        if self.st.form_is_ground(r) || atom_count(self.st, r) > self.opts.learn {
+            return false;
+        }
+        // a lemma about the terms of universal force (witnesses, lemma
+        // terms) leads to new ones without end
+        let mut seen = FxHashSet::default();
+        if form_mentions_gamma(self.st, r, &mut seen) {
+            return false;
+        }
+        // its epsilon terms, inner ones first
+        let mut vs = Vec::new();
+        form_vars(self.st, r, &mut vs);
+        vs.sort_unstable();
+        vs.dedup();
+        let mut form = r;
+        let mut gv = Vec::with_capacity(vs.len());
+        for &x in vs.iter().rev() {
+            let neg = self.st.f_not(form);
+            let e = self.st.epsilon(x, neg, true);
+            form = self.st.subst1(form, x, e);
+            gv.push((x, e));
+        }
+        gv.reverse();
+        let root = gv[0].1;
+        if !self.st.form_is_ground(form) || self.seen_terms.contains(&root) || !self.learned.insert(root) {
+            return false;
+        }
+        let k = self.st.eps_type(root).unwrap() as usize;
+        if k < self.nstart_types && !self.root_type[k] {
+            return false; // a type of the input that heads no block
+        }
+        // the values of its variables, and the two instances there (the
+        // variables that the lemma lost at `bot`)
+        let mut val: FxHashMap<u32, TermId> = FxHashMap::default();
+        for &(x, e) in &gv {
+            let t = {
+                let env = |w: u32| val.get(&w).copied();
+                self.st.subst_term(e, &env, &mut FxHashMap::default())
+            };
+            val.insert(x, t);
+        }
+        let bot = self.bot;
+        let env = |w: u32| Some(val.get(&w).copied().unwrap_or(bot));
+        let mut cm = FxHashMap::default();
+        let mut close = |st: &mut Store, theta: &[TermId], bank: u8| -> Vec<TermId> {
+            theta
+                .iter()
+                .map(|&t| {
+                    let t = u.resolve_memo(st, t, bank, &mut names, &mut memo);
+                    st.subst_term(t, &env, &mut cm)
+                })
+                .collect()
+        };
+        let ca = close(self.st, &ta, 0);
+        let cb = close(self.st, &tb, 1);
+        let mut pairs = self.chain_at(sa, &ca);
+        pairs.extend(self.chain_at(sb, &cb));
+        if pairs.iter().any(|&(_, t)| self.st.terms[t as usize].weight > self.opts.max_weight) {
+            return false;
+        }
+        if self.opts.trace {
+            eprintln!("% [{}] learned {}", self.stats.rounds, self.st.show_form(r));
+        }
+        if self.root_type.len() <= k {
+            self.root_type.resize(k + 1, false);
+        }
+        self.root_type[k] = true;
+        for (e, t) in pairs {
+            if !self.done.contains(&(e, t)) {
+                self.stats.learn_crit += 1;
+            }
+            self.add_instance(e, t);
+        }
+        self.register_term(root);
+        self.stats.learned += 1;
+        true
+    }
+
+    /// The critical instances that take schema `si` to the closed values
+    /// `theta` of its variables, outer ones first (as in `build_variant`).
+    fn chain_at(&mut self, si: u32, theta: &[TermId]) -> Vec<(TermId, TermId)> {
+        let templates = self.schemas[si as usize].templates.clone();
+        let mut vals: Vec<TermId> = Vec::with_capacity(templates.len());
+        let mut out = Vec::new();
+        let mut memo = FxHashMap::default();
+        for v in 0..templates.len() {
+            let nv = {
+                let env = |x: u32| vals.get(x as usize).copied();
+                self.st.subst_term(templates[v], &env, &mut memo)
+            };
+            if nv != theta[v] {
+                out.push((nv, theta[v]));
+            }
+            vals.push(theta[v]);
+        }
+        out
     }
 
     /// Expand queued literals into pending conflicts until the pool holds
@@ -1330,6 +1504,7 @@ impl<'a> Search<'a> {
             }
         }
         self.root_type = (0..nt).map(|k| !lifted[k] || opaque[k]).collect();
+        self.nstart_types = nt;
         for i in 0..self.inputs.len() {
             self.enc.assert(self.st, self.inputs[i].form, true, None);
         }
@@ -2239,6 +2414,7 @@ impl<'a> Search<'a> {
         let mut added = 0;
         let want = 2 * batch + 256;
         self.process_queue(want);
+        let mut learned = 0;
         while added < batch && !self.expired() {
             let p = match self.pop_pending() {
                 Some(p) => p,
@@ -2250,6 +2426,9 @@ impl<'a> Search<'a> {
                     }
                 }
             };
+            if self.opts.learn > 0 && learned < LEARN_PER_ROUND && self.learn(p) {
+                learned += 1;
+            }
             let Some(key) = self.resolve_pending(p) else { continue };
             let n = self.stats.instances + self.stats.insts;
             self.add_inst(key);
@@ -2257,7 +2436,7 @@ impl<'a> Search<'a> {
                 added += 1;
             }
         }
-        if added == 0 && !self.expired() {
+        if added == 0 && learned == 0 && !self.expired() {
             if !self.uncovered.is_empty() {
                 for i in std::mem::take(&mut self.uncovered) {
                     let (e, k) = (self.act_term[i], self.acts[i].ty);
@@ -2341,7 +2520,7 @@ impl<'a> Search<'a> {
         }
         let core_inst: Vec<(TermId, TermId, FId)> = core.iter().map(|&i| self.instances[i]).collect();
         self.stats.core_lemma =
-            core_inst.iter().filter(|&&(e, _, _)| self.st.eps_type(e).map_or(false, |k| k as usize >= self.root_type.len())).count();
+            core_inst.iter().filter(|&&(e, _, _)| self.st.eps_type(e).map_or(false, |k| k as usize >= self.nstart_types)).count();
         let mut proof = Proof { inputs, core: core_inst, total_instances: total, checked: None, clauses: 0, lemmas: Vec::new(), derived: 0 };
         if !self.opts.certify {
             return proof;
@@ -2430,6 +2609,183 @@ fn add_crit(
             }
         };
         out.push(k);
+    }
+}
+
+/// Atom `x` (of bank `b`) under the unifier, its variables renumbered as
+/// in `Unifier::resolve`.
+fn resolve_atom(
+    st: &mut Store,
+    u: &Unifier,
+    x: AtomId,
+    b: u8,
+    names: &mut FxHashMap<(u32, u8), u32>,
+    memo: &mut FxHashMap<(TermId, u8), TermId>,
+) -> AtomId {
+    let pred = st.atoms[x as usize].pred;
+    let args = st.atoms[x as usize].args.clone();
+    let new: Vec<TermId> = args.iter().map(|&t| u.resolve_memo(st, t, b, names, memo)).collect();
+    st.atom(pred, new)
+}
+
+/// The formula of shape `s` at the atoms `atoms` (per occurrence), with
+/// the atom `p` replaced by the constant `pv`, simplified.
+fn shape_form(st: &mut Store, s: &Shape, atoms: &[AtomId], p: AtomId, pv: bool) -> FId {
+    let konst = |b: bool| if b { Store::TRUE } else { Store::FALSE };
+    match s {
+        Shape::Const(b) => konst(*b),
+        Shape::Atom(i) => {
+            let a = atoms[*i as usize];
+            if a == p {
+                konst(pv)
+            } else {
+                st.f_atom(a)
+            }
+        }
+        Shape::Not(a) => {
+            let x = shape_form(st, a, atoms, p, pv);
+            f_neg(st, x)
+        }
+        Shape::And(xs) | Shape::Or(xs) => {
+            let and = matches!(s, Shape::And(_));
+            // the absorbing constant, and the neutral one
+            let (zero, one) = (konst(!and), konst(and));
+            let mut ys = Vec::with_capacity(xs.len());
+            for x in xs {
+                let y = shape_form(st, x, atoms, p, pv);
+                if y == zero {
+                    return zero;
+                }
+                if y != one && !ys.contains(&y) {
+                    ys.push(y);
+                }
+            }
+            if and {
+                st.f_and(ys)
+            } else {
+                st.f_or(ys)
+            }
+        }
+        Shape::Imp(a, b) => {
+            let x = shape_form(st, a, atoms, p, pv);
+            let y = shape_form(st, b, atoms, p, pv);
+            if x == Store::FALSE || y == Store::TRUE || x == y {
+                Store::TRUE
+            } else if x == Store::TRUE {
+                y
+            } else if y == Store::FALSE {
+                f_neg(st, x)
+            } else {
+                st.f_imp(x, y)
+            }
+        }
+        Shape::Iff(a, b) => {
+            let x = shape_form(st, a, atoms, p, pv);
+            let y = shape_form(st, b, atoms, p, pv);
+            if x == y {
+                Store::TRUE
+            } else if x == Store::TRUE {
+                y
+            } else if y == Store::TRUE {
+                x
+            } else if x == Store::FALSE {
+                f_neg(st, y)
+            } else if y == Store::FALSE {
+                f_neg(st, x)
+            } else {
+                st.f_iff(x, y)
+            }
+        }
+    }
+}
+
+/// `~x`, simplified.
+fn f_neg(st: &mut Store, x: FId) -> FId {
+    if x == Store::TRUE {
+        Store::FALSE
+    } else if x == Store::FALSE {
+        Store::TRUE
+    } else if let FNode::Not(y) = st.forms[x as usize] {
+        y
+    } else {
+        st.f_not(x)
+    }
+}
+
+/// `x | y`, simplified: disjunctions flattened, duplicates dropped, the
+/// disjuncts sorted, and `TRUE` if some disjunct occurs with its negation.
+fn f_or2(st: &mut Store, x: FId, y: FId) -> FId {
+    let mut xs: Vec<FId> = Vec::new();
+    for f in [x, y] {
+        let part: Vec<FId> = match &st.forms[f as usize] {
+            FNode::Or(ys) => ys.to_vec(),
+            FNode::False => Vec::new(),
+            _ => vec![f],
+        };
+        for g in part {
+            if g == Store::TRUE {
+                return Store::TRUE;
+            }
+            if !xs.contains(&g) {
+                xs.push(g);
+            }
+        }
+    }
+    for &g in &xs {
+        if let FNode::Not(h) = st.forms[g as usize] {
+            if xs.contains(&h) {
+                return Store::TRUE;
+            }
+        }
+    }
+    // in one order, so that the resolvent of a conflict is the same from
+    // either side
+    xs.sort_unstable();
+    st.f_or(xs)
+}
+
+/// Atom occurrences of `f`.
+fn atom_count(st: &Store, f: FId) -> usize {
+    match &st.forms[f as usize] {
+        FNode::True | FNode::False => 0,
+        FNode::Atom(_) => 1,
+        FNode::Not(a) => atom_count(st, *a),
+        FNode::And(xs) | FNode::Or(xs) => xs.iter().map(|&x| atom_count(st, x)).sum(),
+        FNode::Imp(a, b) | FNode::Iff(a, b) => atom_count(st, *a) + atom_count(st, *b),
+    }
+}
+
+/// Does `f` mention an epsilon term of universal force?
+fn form_mentions_gamma(st: &Store, f: FId, seen: &mut FxHashSet<TermId>) -> bool {
+    fn term(st: &Store, t: TermId, seen: &mut FxHashSet<TermId>) -> bool {
+        if !seen.insert(t) {
+            return false;
+        }
+        st.eps_type(t).map_or(false, |j| st.types[j as usize].gamma) || st.args(t).iter().any(|&a| term(st, a, seen))
+    }
+    match &st.forms[f as usize] {
+        FNode::True | FNode::False => false,
+        FNode::Atom(a) => st.atoms[*a as usize].args.iter().any(|&t| term(st, t, seen)),
+        FNode::Not(a) => form_mentions_gamma(st, *a, seen),
+        FNode::And(xs) | FNode::Or(xs) => xs.iter().any(|&x| form_mentions_gamma(st, x, seen)),
+        FNode::Imp(a, b) | FNode::Iff(a, b) => form_mentions_gamma(st, *a, seen) || form_mentions_gamma(st, *b, seen),
+    }
+}
+
+/// The variables of `f`, added to `out`.
+fn form_vars(st: &Store, f: FId, out: &mut Vec<u32>) {
+    if st.form_is_ground(f) {
+        return;
+    }
+    match &st.forms[f as usize] {
+        FNode::True | FNode::False => {}
+        FNode::Atom(a) => st.atoms[*a as usize].args.iter().for_each(|&t| vars_in(st, t, out)),
+        FNode::Not(a) => form_vars(st, *a, out),
+        FNode::And(xs) | FNode::Or(xs) => xs.iter().for_each(|&x| form_vars(st, x, out)),
+        FNode::Imp(a, b) | FNode::Iff(a, b) => {
+            form_vars(st, *a, out);
+            form_vars(st, *b, out);
+        }
     }
 }
 

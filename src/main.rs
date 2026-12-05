@@ -48,6 +48,8 @@ struct Args {
     /// Threads; strategy k runs on thread k mod cores.
     cores: usize,
     res_max_weight: u32,
+    /// Lemmas learned from conflicts: their most atom occurrences.
+    learn: usize,
     lemma_lits: usize,
     lemma_terms: bool,
     mix_hints: u64,
@@ -102,6 +104,9 @@ fn usage() -> ! {
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
          \x20                       strategies of a thread share it (default: one per\n\
          \x20                       strategy, at most the cores available)\n\
+         \x20 --learn N             fifo, cost, mix: learn lemmas from conflicts, the\n\
+         \x20                       resolvent of the two instances, of at most N atom\n\
+         \x20                       occurrences (default 0: none)\n\
          \x20 --res-max-weight N    heaviest clause kept by res and sos (default 100)\n\
          \x20 --lemma-lits N        mix: longest derived clause used as a lemma (default 1)\n\
          \x20 --lemma-terms         mix: a lemma gets epsilon terms of its own, and an\n\
@@ -145,6 +150,7 @@ fn parse_args() -> Args {
         shares: Vec::new(),
         cores: 0,
         res_max_weight: 100,
+        learn: 0,
         lemma_lits: 1,
         lemma_terms: false,
         mix_hints: 0,
@@ -196,6 +202,7 @@ fn parse_args() -> Args {
             "--cores" => a.cores = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--print-tptp" => a.print_tptp = true,
             "--res-max-weight" => a.res_max_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--learn" => a.learn = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--lemma-lits" => a.lemma_lits = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--lemma-terms" => a.lemma_terms = true,
             "--mix-hints" => a.mix_hints = val(&mut i).parse().unwrap_or_else(|_| usage()),
@@ -331,6 +338,7 @@ fn main() -> ExitCode {
             trace: args.trace,
             age_ratio: args.age_ratio,
             cost_queue: s == Strategy::Cost,
+            learn: args.learn,
             resolution: s == Strategy::Res || s == Strategy::Sos || s == Strategy::Mix,
             mix: s == Strategy::Mix,
             res_sos: s == Strategy::Sos,
@@ -576,6 +584,9 @@ fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
                 "% stats: refuted by resolution {} lemmas {} lemma instances {} lemma terms {} lemma critical {} in core {} resolution ms {} work resolution {} model {} visited {} satvars {}",
                 if stats.res_refuted { "yes" } else { "no" }, stats.lemmas, stats.lemma_insts, stats.lemma_terms, stats.lemma_crit, stats.core_lemma, stats.res_ms, stats.res_work, stats.model_work, stats.visited, stats.sat_vars
             );
+        }
+        if stats.learned > 0 {
+            println!("% stats: learned {} learned critical {} lemma critical in core {}", stats.learned, stats.learn_crit, stats.core_lemma);
         }
         println!(
             "% stats: conflicts {} scanned {} specialized {} pool {} unifications {} checked {}",
