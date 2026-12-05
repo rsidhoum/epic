@@ -28,7 +28,7 @@
 //! dropped; a fact that an active fact subsumes is dropped, and an active
 //! fact that a new one subsumes is retired.
 
-use crate::dtree::DTree;
+use crate::pdtree::PDTree;
 use crate::index::{self, Index};
 use crate::store::{AtomId, FId, FNode, Store, SymId, SymKind, TermId, TermNode};
 use crate::translate::Lifted;
@@ -79,6 +79,18 @@ struct Fact {
     dead: bool,
 }
 
+/// A fact derived but not built yet: rule `rule` with every literal but
+/// `res` contradicted by a fact. Facts are built when they are picked, so
+/// the many that never are cost no terms.
+struct Recipe {
+    rule: u32,
+    res: u32,
+    size: u32,
+    /// The premises, one per literal but `res` in order, from here in
+    /// `Units::rprem`.
+    start: u32,
+}
+
 #[derive(Default, Debug)]
 pub struct UnitStats {
     pub rules: usize,
@@ -88,6 +100,10 @@ pub struct UnitStats {
     pub generated: usize,
     pub heavy: usize,
     pub kept: usize,
+    /// Variants of active facts, dropped.
+    pub variants: usize,
+    /// Recipes built into facts, when picked.
+    pub built: usize,
     pub duplicate: usize,
     pub subsumed: usize,
     pub retired: usize,
@@ -115,11 +131,22 @@ pub struct Units {
     /// Active facts by predicate and value: for unification, and for the
     /// generalizations of a new fact.
     index: FxHashMap<(SymId, bool), Index>,
-    gens: FxHashMap<(SymId, bool), DTree>,
-    /// Scratch bindings for matching.
-    bind: Vec<Option<(TermId, u8)>>,
+    gens: FxHashMap<(SymId, bool), PDTree>,
+    /// Recipes waiting, by weight (or size) and by age.
+    recipes: Vec<Recipe>,
+    rprem: Vec<u32>,
     passive: BinaryHeap<Reverse<(u32, u32)>>,
     fifo: VecDeque<u32>,
+    /// Which recipes were taken already (from either queue).
+    taken: Vec<bool>,
+    /// Check new facts for subsumption only when picked (not when derived).
+    lazy: bool,
+    /// Hashes of the active facts, up to the names of their variables: a
+    /// new variant of one is dropped at once, without the index.
+    seen: FxHashSet<u64>,
+    /// Structural hashes of ground terms, and scratch variables, for those.
+    ghash: FxHashMap<TermId, u64>,
+    hvars: Vec<(u32, u8)>,
     picks: usize,
     ratio: usize,
     max_weight: u32,
@@ -144,6 +171,7 @@ impl Units {
         ratio: usize,
         negative: bool,
         by_size: bool,
+        lazy: bool,
     ) -> Self {
         let mut me = Units {
             rules: Vec::new(),
@@ -153,9 +181,15 @@ impl Units {
             fact_of: FxHashMap::default(),
             index: FxHashMap::default(),
             gens: FxHashMap::default(),
-            bind: Vec::new(),
+            recipes: Vec::new(),
+            rprem: Vec::new(),
             passive: BinaryHeap::new(),
             fifo: VecDeque::new(),
+            taken: Vec::new(),
+            lazy,
+            seen: FxHashSet::default(),
+            ghash: FxHashMap::default(),
+            hvars: Vec::new(),
             picks: 0,
             ratio,
             max_weight,
@@ -238,7 +272,10 @@ impl Units {
             let g = match self.inputs_left.pop_front() {
                 Some(f) => f,
                 None => match self.pick() {
-                    Some(f) => f,
+                    Some(r) => match self.build(st, r) {
+                        Some(f) => f,
+                        None => continue,
+                    },
                     None => return UStatus::Saturated,
                 },
             };
@@ -251,24 +288,93 @@ impl Units {
         }
     }
 
-    /// The lightest fact, or every `ratio + 1`-th pick the oldest.
+    /// The recipe of the lightest fact, or every `ratio + 1`-th pick the
+    /// oldest.
     fn pick(&mut self) -> Option<u32> {
         self.picks += 1;
         if self.picks % (self.ratio + 1) == 0 {
-            while let Some(f) = self.fifo.pop_front() {
-                let x = &self.facts[f as usize];
-                if !x.active && !x.dead {
-                    return Some(f);
+            while let Some(r) = self.fifo.pop_front() {
+                if !std::mem::replace(&mut self.taken[r as usize], true) {
+                    return Some(r);
                 }
             }
         }
-        while let Some(Reverse((_, f))) = self.passive.pop() {
-            let x = &self.facts[f as usize];
-            if !x.active && !x.dead {
-                return Some(f);
+        while let Some(Reverse((_, r))) = self.passive.pop() {
+            if !std::mem::replace(&mut self.taken[r as usize], true) {
+                return Some(r);
             }
         }
         None
+    }
+
+    /// Build the fact of recipe `rc`: `None` if it is a known fact.
+    fn build(&mut self, st: &mut Store, rc: u32) -> Option<u32> {
+        let Recipe { rule: r, res, size, start } = self.recipes[rc as usize];
+        let rule = &self.rules[r as usize];
+        let m = rule.lits.len();
+        let facts = &self.rprem[start as usize..start as usize + m - 1];
+        let mut banks = vec![rule.nvars as usize];
+        banks.extend(facts.iter().map(|&f| self.facts[f as usize].nvars as usize));
+        self.u.reset_banks(&banks);
+        let mut prem: Vec<(u32, u32, u8)> = Vec::with_capacity(m - 1);
+        let mut j = 0;
+        for (k, &(a, _)) in rule.lits.iter().enumerate() {
+            if k == res as usize {
+                continue;
+            }
+            let f = facts[j];
+            j += 1;
+            let ok = unify_atoms(st, &mut self.u, a, 0, self.facts[f as usize].atom, j as u8);
+            debug_assert!(ok, "a recipe's premises unify again");
+            if !ok {
+                return None;
+            }
+            prem.push((k as u32, f, j as u8));
+        }
+        self.stats.built += 1;
+        let (a, s) = self.rules[r as usize].lits[res as usize];
+        let mut names = FxHashMap::default();
+        let mut memo = FxHashMap::default();
+        let atom = resolve_atom(st, &self.u, a, 0, &mut names, &mut memo);
+        let n = names.len() as u32;
+        if self.fact_of.contains_key(&(atom, s)) {
+            self.stats.duplicate += 1;
+            return None;
+        }
+        let rn = self.rules[r as usize].nvars;
+        let rvals: Box<[TermId]> = (0..rn)
+            .map(|i| {
+                let v = st.var(i);
+                self.u.resolve_memo(st, v, 0, &mut names, &mut memo)
+            })
+            .collect();
+        let pv: Box<[(u32, Box<[TermId]>)]> = prem
+            .iter()
+            .map(|&(_, f, b)| {
+                let vals: Box<[TermId]> = (0..self.facts[f as usize].nvars)
+                    .map(|j| {
+                        let v = st.var(j);
+                        self.u.resolve_memo(st, v, b, &mut names, &mut memo)
+                    })
+                    .collect();
+                (f, vals)
+            })
+            .collect();
+        let id = self.facts.len() as u32;
+        self.facts.push(Fact {
+            atom,
+            val: s,
+            nvars: n,
+            origin: Origin::Derived { rule: r, rvals, prem: pv },
+            own: Box::new([]),
+            ids: Box::new([]),
+            just: None,
+            size,
+            active: false,
+            dead: false,
+        });
+        self.fact_of.insert((atom, s), id);
+        Some(id)
     }
 
     /// Take fact `g`: true on a refutation (in `refuted`).
@@ -292,12 +398,8 @@ impl Units {
         let (a, v) = (self.facts[g as usize].atom, self.facts[g as usize].val);
         let pred = st.atoms[a as usize].pred;
         let Some(dt) = self.gens.get_mut(&(pred, v)) else { return false };
-        let mut cands = Vec::new();
-        dt.generalizations(st, &st.atoms[a as usize].args, &mut cands);
-        cands.into_iter().any(|f| {
-            let x = &self.facts[f as usize];
-            f != g && !x.dead && match_atoms(st, x.atom, x.nvars, a)
-        })
+        let facts = &self.facts;
+        dt.any_generalization(st, &st.atoms[a as usize].args, &mut |f| f != g && !facts[f as usize].dead)
     }
 
     /// Does fact `g` clash with an active fact? Then the refutation is
@@ -423,7 +525,12 @@ impl Units {
             }
         }
         self.index.entry((pred, v)).or_insert_with(Index::new).insert(&fp, g);
-        self.gens.entry((pred, v)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
+        if !self.lazy {
+            self.u.reset_banks(&[self.facts[g as usize].nvars as usize]);
+            let (_, h) = canon_under(st, &self.u, a, v, 0, u32::MAX, &mut self.ghash, &mut self.hvars);
+            self.seen.insert(h);
+        }
+        self.gens.entry((pred, v)).or_insert_with(PDTree::new).insert(st, &st.atoms[a as usize].args, g);
         self.facts[g as usize].active = true;
     }
 
@@ -511,21 +618,31 @@ impl Units {
             return true;
         };
         let (a, s) = self.rules[r as usize].lits[p];
-        let w = atom_weight_under(st, &self.u, a, 0, self.max_weight);
+        let (w, h) = if self.lazy {
+            (atom_weight_under(st, &self.u, a, 0, self.max_weight), 0)
+        } else {
+            canon_under(st, &self.u, a, s, 0, self.max_weight, &mut self.ghash, &mut self.hvars)
+        };
         if w > self.max_weight {
             self.stats.heavy += 1;
             return false;
         }
         self.stats.generated += 1;
         let pred = st.atoms[a as usize].pred;
+        // a variant of an active fact: dropped
+        if !self.lazy && self.seen.contains(&h) {
+            self.stats.variants += 1;
+            return false;
+        }
         // an instance of an active fact: dropped
-        if let Some(dt) = self.gens.get_mut(&(pred, s)) {
-            let u = &self.u;
-            let mut cands = Vec::new();
-            dt.generalizations_by(st, &st.atoms[a as usize].args, 0, &|t, b| u.deref(st, t, b), &mut cands);
-            for f in cands {
-                let x = &self.facts[f as usize];
-                if !x.dead && match_under(st, &self.u, x.atom, x.nvars, a, 0, &mut self.bind) {
+        if !self.lazy {
+            let Units { gens, facts, u, .. } = self;
+            if let Some(dt) = gens.get_mut(&(pred, s)) {
+                let u = &*u;
+                let hit = dt.any_generalization_by(st, &st.atoms[a as usize].args, 0, &|t, b| u.deref(st, t, b), &mut |f| {
+                    !facts[f as usize].dead
+                });
+                if hit {
                     self.stats.subsumed += 1;
                     return false;
                 }
@@ -552,49 +669,15 @@ impl Units {
                 self.u.undo(mark);
             }
         }
-        // keep it
-        let mut names = FxHashMap::default();
-        let mut memo = FxHashMap::default();
-        let atom = resolve_atom(st, &self.u, a, 0, &mut names, &mut memo);
-        let n = names.len() as u32;
-        if self.fact_of.contains_key(&(atom, s)) {
-            self.stats.duplicate += 1;
-            return false;
-        }
-        let rn = self.rules[r as usize].nvars;
-        let rvals: Box<[TermId]> = (0..rn)
-            .map(|i| {
-                let v = st.var(i);
-                self.u.resolve_memo(st, v, 0, &mut names, &mut memo)
-            })
-            .collect();
-        let pv: Box<[(u32, Box<[TermId]>)]> = prem
-            .iter()
-            .map(|&(_, f, b)| {
-                let vals: Box<[TermId]> = (0..self.facts[f as usize].nvars)
-                    .map(|j| {
-                        let v = st.var(j);
-                        self.u.resolve_memo(st, v, b, &mut names, &mut memo)
-                    })
-                    .collect();
-                (f, vals)
-            })
-            .collect();
+        // keep its recipe
+        let mut ps: Vec<(u32, u32)> = prem.iter().map(|&(k, f, _)| (k, f)).collect();
+        ps.sort_unstable();
+        let rstart = self.rprem.len() as u32;
+        self.rprem.extend(ps.iter().map(|&(_, f)| f));
         let size = 1 + prem.iter().map(|&(_, f, _)| self.facts[f as usize].size).sum::<u32>();
-        let id = self.facts.len() as u32;
-        self.facts.push(Fact {
-            atom,
-            val: s,
-            nvars: n,
-            origin: Origin::Derived { rule: r, rvals, prem: pv },
-            own: Box::new([]),
-            ids: Box::new([]),
-            just: None,
-            size,
-            active: false,
-            dead: false,
-        });
-        self.fact_of.insert((atom, s), id);
+        let id = self.recipes.len() as u32;
+        self.recipes.push(Recipe { rule: r, res: p as u32, size, start: rstart });
+        self.taken.push(false);
         let key = if self.by_size { size.min(1 << 20) << 10 | w.min(1023) } else { w };
         self.passive.push(Reverse((key, id)));
         self.fifo.push_back(id);
@@ -751,6 +834,99 @@ fn atom_weight_under(st: &Store, u: &Unifier, a: AtomId, b: u8, limit: u32) -> u
     w
 }
 
+fn mix(h: u64, x: u64) -> u64 {
+    (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+/// A structural hash of the ground term `t` (memoized).
+fn ground_hash(st: &Store, t: TermId, memo: &mut FxHashMap<TermId, u64>) -> u64 {
+    if let Some(&h) = memo.get(&t) {
+        return h;
+    }
+    let h = match &st.terms[t as usize].node {
+        TermNode::Var(v) => mix(2, *v as u64), // cannot happen: `t` is ground
+        TermNode::App(f, args) => {
+            let mut h = mix(3, *f as u64);
+            for &x in args.iter() {
+                h = mix(h, ground_hash(st, x, memo));
+            }
+            h
+        }
+    };
+    memo.insert(t, h);
+    h
+}
+
+/// The weight of literal `a` of sign `s` (bank `b`) under the unifier, as
+/// `atom_weight_under` gives it, and a hash of it up to the names of its
+/// variables (numbered in order of occurrence): variants hash alike.
+#[allow(clippy::too_many_arguments)]
+fn canon_under(
+    st: &Store,
+    u: &Unifier,
+    a: AtomId,
+    s: bool,
+    b: u8,
+    limit: u32,
+    memo: &mut FxHashMap<TermId, u64>,
+    vars: &mut Vec<(u32, u8)>,
+) -> (u32, u64) {
+    fn term(
+        st: &Store,
+        u: &Unifier,
+        t: TermId,
+        b: u8,
+        limit: u32,
+        memo: &mut FxHashMap<TermId, u64>,
+        vars: &mut Vec<(u32, u8)>,
+    ) -> (u32, u64) {
+        let (t, b) = u.deref(st, t, b);
+        let info = &st.terms[t as usize];
+        if info.ground {
+            return (info.weight, ground_hash(st, t, memo));
+        }
+        match &info.node {
+            TermNode::Var(v) => {
+                let k = match vars.iter().position(|&x| x == (*v, b)) {
+                    Some(k) => k,
+                    None => {
+                        vars.push((*v, b));
+                        vars.len() - 1
+                    }
+                };
+                (1, mix(5, k as u64))
+            }
+            TermNode::App(f, args) => {
+                let eps = matches!(st.syms[*f as usize].kind, SymKind::Eps(_));
+                let mut h = mix(3, *f as u64);
+                let mut w = if eps { 0u32 } else { 1u32 };
+                for &x in args.iter() {
+                    let (wx, hx) = term(st, u, x, b, limit, memo, vars);
+                    h = mix(h, hx);
+                    // as the store weighs an epsilon term: one over its largest argument
+                    w = if eps { w.max(wx) } else { w.saturating_add(wx) };
+                    if !eps && w > limit {
+                        break;
+                    }
+                }
+                (if eps { w + 1 } else { w }, h)
+            }
+        }
+    }
+    vars.clear();
+    let mut h = mix(7, (st.atoms[a as usize].pred as u64) << 1 | s as u64);
+    let mut w = 1u32;
+    for &t in st.atoms[a as usize].args.iter() {
+        let (wt, ht) = term(st, u, t, b, limit, memo, vars);
+        h = mix(h, ht);
+        w = w.saturating_add(wt);
+        if w > limit {
+            break;
+        }
+    }
+    (w, h)
+}
+
 fn term_weight_under(st: &Store, u: &Unifier, t: TermId, b: u8, limit: u32) -> u32 {
     let (t, b) = u.deref(st, t, b);
     let info = &st.terms[t as usize];
@@ -806,58 +982,6 @@ fn match_term(st: &Store, p: TermId, t: TermId, bind: &mut [Option<TermId>]) -> 
             TermNode::App(g, ts) if f == g => ps.iter().zip(ts.iter()).all(|(&p, &t)| match_term(st, p, t, bind)),
             _ => false,
         },
-    }
-}
-
-/// Is atom `b` (bank `bb`, under the unifier) an instance of atom `a`
-/// (with `n` variables, its own)? The open variables of `b` are constants.
-fn match_under(st: &Store, u: &Unifier, a: AtomId, n: u32, b: AtomId, bb: u8, bind: &mut Vec<Option<(TermId, u8)>>) -> bool {
-    bind.clear();
-    bind.resize(n as usize, None);
-    let (x, y) = (&st.atoms[a as usize], &st.atoms[b as usize]);
-    x.pred == y.pred && x.args.iter().zip(y.args.iter()).all(|(&p, &t)| match_term_under(st, u, p, t, bb, bind))
-}
-
-fn match_term_under(st: &Store, u: &Unifier, p: TermId, t: TermId, b: u8, bind: &mut [Option<(TermId, u8)>]) -> bool {
-    let (t, b) = u.deref(st, t, b);
-    match &st.terms[p as usize].node {
-        TermNode::Var(v) => match bind[*v as usize] {
-            Some((x, xb)) => eq_under(st, u, x, xb, t, b),
-            None => {
-                bind[*v as usize] = Some((t, b));
-                true
-            }
-        },
-        TermNode::App(f, ps) => {
-            if st.terms[p as usize].ground && st.terms[t as usize].ground {
-                return p == t;
-            }
-            match &st.terms[t as usize].node {
-                TermNode::App(g, ts) if f == g => {
-                    ps.iter().zip(ts.iter()).all(|(&p, &t)| match_term_under(st, u, p, t, b, bind))
-                }
-                _ => false,
-            }
-        }
-    }
-}
-
-/// Are the two terms equal under the unifier (open variables as constants)?
-fn eq_under(st: &Store, u: &Unifier, x: TermId, xb: u8, y: TermId, yb: u8) -> bool {
-    let (x, xb) = u.deref(st, x, xb);
-    let (y, yb) = u.deref(st, y, yb);
-    let (gx, gy) = (st.terms[x as usize].ground, st.terms[y as usize].ground);
-    if x == y && (xb == yb || gx) {
-        return true;
-    }
-    if gx && gy {
-        return false;
-    }
-    match (&st.terms[x as usize].node, &st.terms[y as usize].node) {
-        (TermNode::App(f, xs), TermNode::App(g, ys)) if f == g => {
-            xs.iter().zip(ys.iter()).all(|(&s, &t)| eq_under(st, u, s, xb, t, yb))
-        }
-        _ => false,
     }
 }
 

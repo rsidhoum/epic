@@ -35,8 +35,8 @@
 
 use crate::dtree::DTree;
 use crate::index::{fingerprint, Index};
-use crate::resolution::{clause_form, clausify_defs_from, expand_defs, match_atom, subsumes, Defs};
-use crate::store::{AtomId, FId, Store, SymId, TermId};
+use crate::resolution::{clause_form, clause_mask, clausify_defs_from, expand_defs, match_atom, Defs};
+use crate::store::{AtomId, FId, Store, SymId, TermId, TermNode};
 use crate::translate::Lifted;
 use crate::unify::Unifier;
 use crate::unit::{cnf, resolve_atom, unify_atoms, vars_of, Pair};
@@ -52,6 +52,8 @@ const NONE: u32 = u32::MAX;
 
 /// The most clauses that the clausal form of one input formula may have.
 const MAX_CLAUSES: usize = 256;
+/// How many recent subsumers are tested first.
+const RECENT: usize = 8;
 
 enum Origin {
     /// A clause of an input formula: it stands at the input's terms.
@@ -65,6 +67,13 @@ struct Clause {
     lits: Box<[Lit]>,
     nvars: u32,
     weight: u32,
+    /// Predicates with signs and function symbols, hashed to bits: a clause
+    /// can only subsume clauses whose mask contains its own.
+    mask: u64,
+    /// Literal counts by predicate and sign, and symbol counts, hashed into
+    /// buckets: a clause can only subsume clauses with at least as many in
+    /// every bucket.
+    fv: [u8; 32],
     /// The selected (negative) literal, or `NONE` for a clause without
     /// negative literals.
     sel: u32,
@@ -98,6 +107,8 @@ pub struct EresStats {
     /// in forward subsumption.
     pub us_make: u64,
     pub us_subsume: u64,
+    /// Full subsumption tests, after the prefilters.
+    pub sub_tests: u64,
     /// Clauses the refutation depends on, and its pairs.
     pub proof_clauses: usize,
     pub proof_pairs: usize,
@@ -134,8 +145,12 @@ pub struct Eres {
     /// `slots`: (clause, literal).
     act: FxHashMap<(SymId, bool), Index>,
     slots: Vec<(u32, u32)>,
-    /// Every kept clause by its heaviest literal, for forward subsumption.
+    /// Every kept clause by one literal, for forward subsumption: its
+    /// heaviest, and of those the one whose predicate and sign new clauses
+    /// had least often so far, so that it is retrieved for few of them.
     subs: FxHashMap<(SymId, bool), DTree>,
+    /// How many literals of each predicate and sign new clauses had.
+    queries: FxHashMap<(SymId, bool), u64>,
     /// Active unit clauses, for unit deletion.
     units: FxHashMap<(SymId, bool), DTree>,
     inputs_left: VecDeque<u32>,
@@ -151,9 +166,19 @@ pub struct Eres {
     tasks: VecDeque<Task>,
     refuted: Option<Vec<Pair>>,
     cand: Vec<u32>,
+    /// Per clause, the last subsumption test it took part in (`round`): each
+    /// candidate is tested once per new clause.
+    stamp: Vec<u32>,
+    round: u32,
+    /// The clauses that subsumed new ones last, most recent first: tested
+    /// before the index, as consecutive new clauses (from one given
+    /// clause) are often subsumed by the same one.
+    recent: Vec<u32>,
     mbind: Vec<Option<TermId>>,
     mtrail: Vec<u32>,
-    mused: Vec<bool>,
+    /// Per literal of a subsuming candidate: the literals it matches, as a
+    /// bit set, and its index.
+    mcands: Vec<(u64, u8)>,
     sub_steps: usize,
     pub stats: EresStats,
 }
@@ -176,6 +201,7 @@ impl Eres {
             act: FxHashMap::default(),
             slots: Vec::new(),
             subs: FxHashMap::default(),
+            queries: FxHashMap::default(),
             units: FxHashMap::default(),
             inputs_left: VecDeque::new(),
             fifo: VecDeque::new(),
@@ -189,9 +215,12 @@ impl Eres {
             tasks: VecDeque::new(),
             refuted: None,
             cand: Vec::new(),
+            stamp: Vec::new(),
+            round: 0,
+            recent: Vec::new(),
             mbind: Vec::new(),
             mtrail: Vec::new(),
-            mused: Vec::new(),
+            mcands: Vec::new(),
             sub_steps: 0,
             stats: EresStats::default(),
         };
@@ -278,13 +307,24 @@ impl Eres {
                 .map_or(NONE, |(i, _)| i as u32)
         };
         let id = self.clauses.len() as u32;
-        let key = lits.iter().copied().max_by_key(|&(a, _)| lit_weight(st, a)).unwrap();
+        let mask = clause_mask(st, &lits);
+        let fv = features(st, &lits);
+        let key = lits
+            .iter()
+            .copied()
+            .min_by_key(|&(a, s)| {
+                let q = self.queries.get(&(st.atoms[a as usize].pred, s)).copied().unwrap_or(0);
+                (Reverse(lit_weight(st, a)), q)
+            })
+            .unwrap();
         let pred = st.atoms[key.0 as usize].pred;
         self.subs.entry((pred, key.1)).or_insert_with(DTree::new).insert(st, &st.atoms[key.0 as usize].args, id);
         self.clauses.push(Clause {
             lits: lits.into_boxed_slice(),
             nvars,
             weight,
+            mask,
+            fv,
             sel,
             origin,
             own,
@@ -544,17 +584,57 @@ impl Eres {
         }
         // forward subsumption
         let t0 = Instant::now();
+        let mask = clause_mask(st, &lits);
+        let fv = features(st, &lits);
+        self.round = self.round.wrapping_add(1);
+        self.stamp.resize(self.clauses.len(), 0);
+        for r in 0..self.recent.len() {
+            let d = self.recent[r];
+            self.stamp[d as usize] = self.round;
+            let dc = &self.clauses[d as usize];
+            if dc.weight > weight
+                || dc.lits.len() > lits.len()
+                || dc.mask & !mask != 0
+                || dc.fv.iter().zip(fv.iter()).any(|(x, y)| x > y)
+            {
+                continue;
+            }
+            self.stats.sub_tests += 1;
+            if subsumes_ordered(st, dc, &lits, &mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps) {
+                self.recent[..=r].rotate_right(1);
+                self.stats.subsumed += 1;
+                self.stats.us_subsume += t0.elapsed().as_micros() as u64;
+                return;
+            }
+        }
         for &(a, s) in &lits {
             let pred = st.atoms[a as usize].pred;
+            *self.queries.entry((pred, s)).or_insert(0) += 1;
             let Some(idx) = self.subs.get_mut(&(pred, s)) else { continue };
             self.cand.clear();
             idx.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
             for &d in &self.cand {
-                let dc = &self.clauses[d as usize];
-                if dc.weight > weight || dc.lits.len() > lits.len() {
+                if self.stamp[d as usize] == self.round {
                     continue;
                 }
-                if subsumes(st, &dc.lits, dc.nvars, &lits, &mut self.mbind, &mut self.mtrail, &mut self.mused, &mut self.sub_steps) {
+                self.stamp[d as usize] = self.round;
+                let dc = &self.clauses[d as usize];
+                if dc.weight > weight
+                    || dc.lits.len() > lits.len()
+                    || dc.mask & !mask != 0
+                    || dc.fv.iter().zip(fv.iter()).any(|(x, y)| x > y)
+                {
+                    continue;
+                }
+                self.stats.sub_tests += 1;
+                if subsumes_ordered(st, dc, &lits, &mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps) {
+                    if self.recent.len() < RECENT {
+                        self.recent.push(d);
+                    } else {
+                        *self.recent.last_mut().unwrap() = d;
+                    }
+                    let k = self.recent.len() - 1;
+                    self.recent[..=k].rotate_right(1);
                     self.stats.subsumed += 1;
                     self.stats.us_subsume += t0.elapsed().as_micros() as u64;
                     return;
@@ -677,6 +757,105 @@ impl Eres {
         x.own = own.into_boxed_slice();
         x.just = Some(pairs.into_boxed_slice());
     }
+}
+
+/// Literal counts by predicate and sign (buckets 0-15) and symbol counts
+/// (buckets 16-31), saturating.
+fn features(st: &Store, lits: &[Lit]) -> [u8; 32] {
+    fn term(st: &Store, t: TermId, f: &mut [u8; 32]) {
+        if let TermNode::App(g, args) = &st.terms[t as usize].node {
+            let b = 16 + (*g % 16) as usize;
+            f[b] = f[b].saturating_add(1);
+            for &a in args.iter() {
+                term(st, a, f);
+            }
+        }
+    }
+    let mut f = [0u8; 32];
+    for &(a, s) in lits {
+        let info = &st.atoms[a as usize];
+        let b = ((info.pred * 2 + s as u32) % 16) as usize;
+        f[b] = f[b].saturating_add(1);
+        for &t in info.args.iter() {
+            term(st, t, &mut f);
+        }
+    }
+    f
+}
+
+/// Undo the bindings made since `mark`.
+fn undo(bind: &mut [Option<TermId>], trail: &mut Vec<u32>, mark: usize) {
+    while trail.len() > mark {
+        let v = trail.pop().unwrap();
+        bind[v as usize] = None;
+    }
+}
+
+/// Does clause `d` subsume the literals `c`: does some substitution map the
+/// literals of `d` to different literals of `c`? Each literal of `d` first
+/// gets the literals of `c` it matches on its own; the search then binds the
+/// literals with the fewest such matches first.
+fn subsumes_ordered(
+    st: &Store,
+    d: &Clause,
+    c: &[Lit],
+    bind: &mut Vec<Option<TermId>>,
+    trail: &mut Vec<u32>,
+    cands: &mut Vec<(u64, u8)>,
+    steps: &mut usize,
+) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn go(
+        st: &Store,
+        d: &Clause,
+        c: &[Lit],
+        cands: &[(u64, u8)],
+        k: usize,
+        used: u64,
+        bind: &mut [Option<TermId>],
+        trail: &mut Vec<u32>,
+        steps: &mut usize,
+    ) -> bool {
+        let Some(&(m, j)) = cands.get(k) else { return true };
+        let da = d.lits[j as usize].0;
+        let mut free = m & !used;
+        while free != 0 {
+            let i = free.trailing_zeros() as usize;
+            free &= free - 1;
+            let mark = trail.len();
+            *steps += 1;
+            if match_atom(st, da, c[i].0, bind, trail) && go(st, d, c, cands, k + 1, used | 1 << i, bind, trail, steps) {
+                return true;
+            }
+            undo(bind, trail, mark);
+        }
+        false
+    }
+    if d.lits.len() > c.len() || c.len() > 64 {
+        return false;
+    }
+    bind.clear();
+    bind.resize(d.nvars as usize, None);
+    trail.clear();
+    cands.clear();
+    for (j, &(da, ds)) in d.lits.iter().enumerate() {
+        let mut m = 0u64;
+        for (i, &(ca, cs)) in c.iter().enumerate() {
+            if cs == ds {
+                *steps += 1;
+                if match_atom(st, da, ca, bind, trail) {
+                    m |= 1 << i;
+                }
+                undo(bind, trail, 0);
+            }
+        }
+        if m == 0 {
+            return false;
+        }
+        cands.push((m, j as u8));
+    }
+    cands.sort_unstable_by_key(|&(m, _)| m.count_ones());
+    go(st, d, c, cands, 0, 0, bind, trail, steps)
 }
 
 /// The first entry of a queue whose clause is still waiting.

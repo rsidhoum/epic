@@ -177,8 +177,13 @@ impl Encoder {
                 }
             }
             (FNode::Imp(a, b), true) => {
-                self.disjuncts(st, *a, false, c);
-                self.disjuncts(st, *b, true, c);
+                // each side one literal: critical formulas chain, the
+                // consequent of one the antecedent of the next, and their
+                // shared definitions let unit propagation follow the chain
+                let x = self.lit(st, *a, NEG);
+                c.push(-x);
+                let y = self.lit(st, *b, POS);
+                c.push(y);
             }
             (_, true) => {
                 let l = self.lit(st, f, POS);
@@ -209,6 +214,16 @@ impl Encoder {
             (FNode::Imp(a, b), false) => {
                 self.assert(st, *a, true, guard);
                 self.assert(st, *b, false, guard);
+            }
+            (FNode::Or(_), true) => {
+                // through its definition, a unit: critical formulas about
+                // it then follow by unit propagation
+                let mut c = Vec::new();
+                if let Some(g) = guard {
+                    c.push(-g);
+                }
+                c.push(self.lit(st, f, POS));
+                self.emit(c);
             }
             _ => {
                 let mut c = Vec::new();

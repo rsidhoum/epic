@@ -647,7 +647,7 @@ pub(crate) fn subsumes(
     go(st, d, c, 0, used, bind, trail, steps)
 }
 
-fn term_mask(st: &Store, t: TermId, m: &mut u64) {
+pub(crate) fn term_mask(st: &Store, t: TermId, m: &mut u64) {
     if let TermNode::App(f, args) = &st.terms[t as usize].node {
         *m |= 1u64 << (32 + f % 32);
         for &a in args.iter() {
@@ -656,7 +656,7 @@ fn term_mask(st: &Store, t: TermId, m: &mut u64) {
     }
 }
 
-fn clause_mask(st: &Store, lits: &[Lit]) -> u64 {
+pub(crate) fn clause_mask(st: &Store, lits: &[Lit]) -> u64 {
     let mut m = 0u64;
     for &(a, s) in lits {
         let info = &st.atoms[a as usize];

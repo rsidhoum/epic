@@ -122,9 +122,8 @@ with them. The derived facts are not in the certificate: it is, as for
 every strategy, the input formulas and critical formulas. The search is
 the given-clause loop of hyperresolution on unit facts: the lightest fact
 first, one oldest fact every `--unit-ratio` picks (4), facts heavier than
-`--unit-weight` (64) dropped, forward subsumption by a discrimination tree
-(`dtree.rs`) under the unifier, back subsumption, and positive facts only
-unless `--unit-neg`. It is complete for Horn problems (they are unit
+`--unit-weight` (64) dropped, forward subsumption (below), back
+subsumption, and positive facts only unless `--unit-neg`. It is complete for Horn problems (they are unit
 refutable) and gives up on others: `nonunit.p` (two-literal clauses, no
 unit) has no step. On the 272 of the 1522 equality-free rating-0 TPTP
 theorems that `fifo` and `cost` miss at 10 s, `unit` alone proves 178 at
@@ -136,7 +135,23 @@ LCL017-1 1.9 s, LCL085-1 3.0 s (481 critical formulas in the proof, which
 LCL099-1 and LCL389-1 (in these runs 33 to 35 of its strategy runs per
 problem end with SIGSEGV). Before the discrimination tree, forward
 subsumption retrieved candidates by fingerprint (unifiable, a superset) and
-took half the time; LCL017-1 then took 6.9 s.
+took half the time; LCL017-1 then took 6.9 s. A derived fact is now kept
+as a recipe (the rule, the literal it yields and the premises) and built
+only when picked: of the 8.9 million facts LCL374-1 derives, 22000 are
+built. A new fact that is a variant of an active one is dropped by a hash
+of it up to the names of its variables (5.4 million on LCL374-1); for the
+others, forward subsumption asks a perfect discrimination tree
+(`src/pdtree.rs`: a variable of a stored fact keeps its identity, a
+repeated one must meet equal subterms, so every fact found generalizes the
+new one) and stops at the first. Variants of facts still waiting are kept:
+a fact derived in several ways waits in the queues several times, and
+dropping those copies changed the search for the worse (LCL374-1 no longer
+proved in 30 s). Against `2022e75` (`unit:w32:r8` alone, 30 s): LCL019-1
+from 15.5 s to 1.5 s, LCL005-1 14.9 to 6.3, LCL123-1 8.1 to 1.6, LCL113-1
+7.4 to 2.2, and LCL374-1 from a timeout to 7.6 s. With `unit:lazy`, a new
+fact is checked for subsumption only when picked, which changes the
+search: LCL123-1 in 0.03 s (170 given facts), but neither LCL019-1 nor
+LCL374-1 in 30 s.
 
 **Epsilon resolution on clauses** (`eres`, `src/eres.rs`). The same idea
 for whole clauses: a clause `C(y1..yn)` stands for `C(e1..en)`, the
@@ -152,7 +167,17 @@ clause without only on its maximal literals in a Knuth-Bendix order
 (`src/order.rs`: every symbol weighs 1, precedence by arity then symbol),
 and factors on them. Unit deletion: a literal whose complement is an
 instance of an active unit clause goes, and the unit is one more premise.
-Forward subsumption against every kept clause. The loop picks as `res`:
+Forward subsumption against every kept clause, indexed by its heaviest
+literal: a candidate must pass a filter of feature counts (literals by
+predicate and sign, symbol occurrences, hashed into 32 buckets; a
+subsuming clause has no more in any), then each of its literals gets the
+literals of the new clause it matches alone, and the search binds the
+most constrained first. The last eight subsumers are tried before the
+index: the new clauses of one given clause are often subsumed by the same
+clause (on LCL640+1.005, 544000 of 644000 subsumed clauses fall at the
+first test, against 18000 in index order). Against `2022e75` (`eres`
+alone, 30 s): LCL640+1.005 from 9.2 s to 3.0 s, GEO255+3 19.6 to 9.9,
+SYN849-1 2.5 to 1.2. The loop picks as `res`:
 input clauses first, then in nine picks the oldest once, the lightest
 negative clause four times and the lightest other clause four times;
 clauses heavier than `--eres-weight` (1000) are dropped. On the 96 of the
@@ -184,6 +209,13 @@ condensed-detachment problems: of the 30 that the portfolio and `eres`
 miss at 10 s, `unit` alone proves LCL003, 024, 116, 166; `unit:neg`
 LCL024, 113, 123, 224, 225; `unit:w48:r8` LCL003, 021, 114, 116, 127, 166;
 `unit:size` (facts by derivation size, then weight) LCL024 and 042.
+`--strategies epsilon` runs the strategies whose proofs are found with
+epsilon terms alone, none of them read back from a resolution refutation:
+`fifo`, `cost`, `eres`, `eres:nosel`, `unit:w32:r8`, `unit:neg`,
+`unit:r16` and `unit:size`, each on a thread of its own. Once one of them
+has a refutation, the others print no answer of their own while it is
+certified (the first answer printed used to be a timeout of another
+strategy).
 
 **Resolution refutations as critical formulas** (`src/resolution.rs`).
 Resolution can find the critical instances too. `res` and `sos` are
@@ -386,10 +418,19 @@ checked. Certification stops at the deadline, and the proof is then reported
 unchecked rather than lost. The lemma solver keeps its variables in a heap
 by activity and decides each in its last phase, positive at first: on the
 59000 clauses of SYN885-1 it proposes its lemmas in 0.2 s (94 s when each
-decision scanned every variable). It is still far slower than CaDiCaL on
-cores that need many conflicts over many variables: MSC015-1.015 (131000
-clauses, 46000 conflicts) takes 26 s, against 0.3 s for CaDiCaL. With
+decision scanned every variable). It is far slower than CaDiCaL on cores
+that need many conflicts over many variables. MSC015-1.015, a 15-bit
+counter (32767 rule instances, each a chain of 15 critical formulas), took
+26 s: the consequent of each critical formula, the antecedent of the next,
+was flattened into its literals, so each link needed a case split. The
+encoding (`src/cnf.rs`) now writes an implication as one clause over its
+two sides' definitions, and asserts a disjunction through its definition,
+a unit; unit propagation then follows the chains, and MSC015-1.015 is
+certified with no lemma in 1.3 s (CaDiCaL needs no conflict either). With
 `--no-certify` the core is still extracted, and the proof is the same.
+Without proof output (`--no-proof`) no core is extracted and every
+instance goes to the check: on SWV424-1.500 the core took 1.9 s and
+making it smaller 1 s more, for no smaller core, and the check 0.2 s.
 
 **Staged cuts** (`--cuts FILE`, `staged` in `src/main.rs`). Some problems
 have short proofs only with cuts: the cut-free proofs of Orevkov's formulas
@@ -463,8 +504,12 @@ epic [options] FILE
                         own, which override the global ones:
                         unit:neg:size:w48:r8 (neg, size, wN, rN as
                         --unit-neg, --unit-size, --unit-weight,
-                        --unit-ratio), eres:w500:nosel (nosel: no literal
-                        selection, ordered resolution alone)
+                        --unit-ratio; lazy: subsumption only when a fact
+                        is picked), eres:w500:nosel (nosel: no literal
+                        selection, ordered resolution alone); epsilon
+                        stands for the pure epsilon portfolio fifo,cost,
+                        eres,eres:nosel,unit:w32:r8,unit:neg,unit:r16,
+                        unit:size
   --shares LIST         relative time of each strategy, as 2,1,1,1 (default
                         equal, but 3 for epr in the default portfolio)
   --cores N             threads; strategy k runs on thread k mod N and the
@@ -708,8 +753,8 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 100
-runs of 67 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
+terms) and every problem in `examples/` against `tests/expected.txt`: 104
+runs of 68 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
 inputs that must be
@@ -729,7 +774,9 @@ one that names an unknown premise and must be rejected, and six runs of
 six runs of `eres`: the same four (`nonunit.p` refuted), `factor.p`,
 which needs factoring, and `unitdel.p`, where unit clauses delete
 literals (both also with the default portfolio), `planning.p` with
-`eres:nosel`, and `cd.p` with two `unit` settings side by side. Every proof must be a well-formed derivation with a re-checked
+`eres:nosel`, `cd.p` with two `unit` settings side by side and with
+`unit:lazy`, and `counter.p` (a 5-bit counter whose critical formulas
+chain) with `unit`, `eres` and `--strategies epsilon`. Every proof must be a well-formed derivation with a re-checked
 refutation. The proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
 portfolio in each of the three forms (the model-guided search proves these

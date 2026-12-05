@@ -114,3 +114,7 @@ factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel
 cd.p                         Unsatisfiable        --strategies unit:size,unit:neg:w48:r8
+counter.p                    Unsatisfiable        --strategies unit
+counter.p                    Unsatisfiable        --strategies eres
+counter.p                    Unsatisfiable        --strategies epsilon
+cd.p                         Unsatisfiable        --strategies unit:lazy

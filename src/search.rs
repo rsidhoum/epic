@@ -51,6 +51,9 @@ pub struct Options {
     pub batch: usize,
     pub deadline: Option<Instant>,
     pub certify: bool,
+    /// Before the check, reduce the instances to a small core, for a
+    /// printed proof (else every instance goes to the check).
+    pub core: bool,
     pub max_weight: u32,
     pub trace: bool,
     /// Cheapest candidates taken per oldest candidate.
@@ -98,6 +101,7 @@ pub struct Options {
     pub unit_ratio: usize,
     pub unit_neg: bool,
     pub unit_size: bool,
+    pub unit_lazy: bool,
     /// Epsilon resolution (`eres`, see `crate::eres`): the heaviest clause
     /// kept.
     pub eres: bool,
@@ -1613,6 +1617,7 @@ impl<'a> Search<'a> {
             self.opts.unit_ratio,
             self.opts.unit_neg,
             self.opts.unit_size,
+            self.opts.unit_lazy,
         );
         self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
         self.unit = Some(Box::new(u));
@@ -2656,7 +2661,7 @@ impl<'a> Search<'a> {
         // assumptions; then a smaller one, while time allows
         let mut core: Vec<usize> = (0..total).collect();
         let mut inputs: Vec<usize> = (0..self.inputs.len()).collect();
-        {
+        if self.opts.core {
             let mut enc = Encoder::new();
             let mut sat: Sat = cadical::Solver::new();
             sat.set_callbacks(Some(Callbacks { deadline: self.opts.deadline }));

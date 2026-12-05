@@ -10,6 +10,7 @@ mod cnf;
 mod index;
 mod order;
 mod dtree;
+mod pdtree;
 mod proof;
 mod resolution;
 mod ground;
@@ -73,6 +74,12 @@ struct Args {
     eres_weight: u32,
 }
 
+/// The pure epsilon portfolio (`--strategies epsilon`): searches whose
+/// objects are epsilon formulas and whose proofs are made as they go, no
+/// clausal proof read back. Each `unit` setting proves condensed-detachment
+/// problems that the others miss (TPTP, 10 s).
+const EPSILON: [&str; 8] = ["fifo", "cost", "eres", "eres:nosel", "unit:w32:r8", "unit:neg", "unit:r16", "unit:size"];
+
 /// A strategy with its own settings, as `unit:neg:w48:r8` names it: they
 /// override the global ones (`--unit-weight` ...) for this strategy only.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,16 +89,18 @@ struct Spec {
     weight: Option<u32>,
     /// `unit`: lightest facts taken per oldest one (`rN`).
     ratio: Option<usize>,
-    /// `unit`: negative facts too (`neg`), facts by derivation size (`size`).
+    /// `unit`: negative facts too (`neg`), facts by derivation size
+    /// (`size`), subsumption only when a fact is picked (`lazy`).
     neg: bool,
     size: bool,
+    lazy: bool,
     /// `eres`: no literal selection (`nosel`).
     nosel: bool,
 }
 
 impl Spec {
     fn plain(s: Strategy) -> Self {
-        Spec { s, weight: None, ratio: None, neg: false, size: false, nosel: false }
+        Spec { s, weight: None, ratio: None, neg: false, size: false, lazy: false, nosel: false }
     }
 
     fn parse(q: &str) -> Option<Self> {
@@ -112,6 +121,7 @@ impl Spec {
             match p {
                 "neg" if s == Strategy::Unit => spec.neg = true,
                 "size" if s == Strategy::Unit => spec.size = true,
+                "lazy" if s == Strategy::Unit => spec.lazy = true,
                 "nosel" if s == Strategy::Eres => spec.nosel = true,
                 _ if p.starts_with('w') && matches!(s, Strategy::Unit | Strategy::Eres) => {
                     spec.weight = Some(p[1..].parse().ok()?)
@@ -130,6 +140,9 @@ impl Spec {
         }
         if self.size {
             n.push_str(":size");
+        }
+        if self.lazy {
+            n.push_str(":lazy");
         }
         if self.nosel {
             n.push_str(":nosel");
@@ -197,9 +210,12 @@ fn usage() -> ! {
          \x20                       a strategy may carry settings of its own, which\n\
          \x20                       override the global ones: unit:neg:size:w48:r8\n\
          \x20                       (neg, size, wN, rN as --unit-neg, --unit-size,\n\
-         \x20                       --unit-weight, --unit-ratio), eres:w500:nosel\n\
+         \x20                       --unit-weight, --unit-ratio; lazy: subsumption\n\
+         \x20                       only when a fact is picked), eres:w500:nosel\n\
          \x20                       (nosel: no literal selection, ordered resolution\n\
-         \x20                       alone)\n\
+         \x20                       alone); epsilon stands for the pure epsilon\n\
+         \x20                       portfolio fifo,cost,eres,eres:nosel,unit:w32:r8,\n\
+         \x20                       unit:neg,unit:r16,unit:size\n\
          \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default\n\
          \x20                       equal, but 3 for epr in the default portfolio)\n\
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\
@@ -310,7 +326,13 @@ fn parse_args() -> Args {
             "--trace" => a.trace = true,
             "--age-ratio" => a.age_ratio = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--strategies" => {
-                a.strategies = val(&mut i).split(',').map(|q| Spec::parse(q).unwrap_or_else(|| usage())).collect()
+                a.strategies = val(&mut i)
+                    .split(',')
+                    .flat_map(|q| match q {
+                        "epsilon" => EPSILON.iter().map(|q| Spec::parse(q).unwrap()).collect::<Vec<_>>(),
+                        _ => vec![Spec::parse(q).unwrap_or_else(|| usage())],
+                    })
+                    .collect()
             }
             "--shares" => {
                 a.shares = val(&mut i).split(',').map(|x| x.parse().unwrap_or_else(|_| usage())).collect();
@@ -386,6 +408,10 @@ fn flat_problem(st: &Store, statements: &[tptp::Statement]) -> bool {
 
 /// Set once a final status is being printed.
 static DONE: AtomicBool = AtomicBool::new(false);
+
+/// Set once some strategy has a refutation (it is being certified): the
+/// others then print no Timeout or GaveUp of their own.
+static PROVING: AtomicBool = AtomicBool::new(false);
 
 /// Ends the process at the hard time limit, whatever it is doing. The
 /// search stops by itself a little earlier; this is the safety net.
@@ -529,6 +555,7 @@ fn options(args: &Args, spec: Spec, deadline: Option<Instant>, sat_answer: bool)
         batch: args.batch,
         deadline,
         certify: args.certify,
+        core: args.proof,
         max_weight: args.max_weight,
         trace: args.trace,
         age_ratio: args.age_ratio,
@@ -549,6 +576,7 @@ fn options(args: &Args, spec: Spec, deadline: Option<Instant>, sat_answer: bool)
         unit_ratio: spec.ratio.unwrap_or(args.unit_ratio),
         unit_neg: spec.neg || args.unit_neg,
         unit_size: spec.size || args.unit_size,
+        unit_lazy: spec.lazy,
         eres: s == Strategy::Eres,
         eres_weight: spec.weight.unwrap_or(args.eres_weight),
         eres_nosel: spec.nosel,
@@ -920,6 +948,9 @@ fn run_group(
             .or_else(|| searches[i].unit_stats())
             .or_else(|| searches[i].eres_stats())
             .or_else(|| searches.iter().find_map(|s| s.res_stats()).map(|r| format!("{:?}", r)));
+        if outcome == Outcome::Proved {
+            PROVING.store(true, Ordering::SeqCst);
+        }
         let fin = Finish::of(&mut searches[i], outcome, res_stats);
         if let Some(stage) = ctx.stage {
             // a stage of --cuts: `staged` goes on from the first answer
@@ -947,6 +978,9 @@ fn run_group(
 fn report(ctx: &Ctx, winner: usize, st: &Store, f: Finish) -> Option<u8> {
     let (args, name) = (ctx.args, ctx.name);
     let _lock = std::io::stdout().lock();
+    if f.outcome != Outcome::Proved && PROVING.load(Ordering::SeqCst) {
+        return None;
+    }
     if DONE.swap(true, Ordering::SeqCst) {
         return None;
     }
