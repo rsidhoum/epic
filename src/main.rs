@@ -18,6 +18,7 @@ mod store;
 mod tptp;
 mod translate;
 mod unify;
+mod unit;
 
 use std::path::{Path, PathBuf};
 use std::io::Write;
@@ -60,6 +61,11 @@ struct Args {
     print_clauses: bool,
     /// Cut formulas, proved in turn before the problem (see `staged`).
     cuts: Option<PathBuf>,
+    /// `unit`: heaviest fact kept, lightest facts taken per oldest one,
+    /// negative facts derived too.
+    unit_weight: u32,
+    unit_ratio: usize,
+    unit_neg: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +83,9 @@ enum Strategy {
     Mix,
     /// Inst-Gen on the clauses themselves, for function-free problems (EPR)
     Epr,
+    /// epsilon resolution, unit fragment: unit lemmas with epsilon terms of
+    /// their own, each justified by critical formulas when it is made
+    Unit,
 }
 
 impl Strategy {
@@ -88,6 +97,7 @@ impl Strategy {
             Strategy::Sos => "sos",
             Strategy::Mix => "mix",
             Strategy::Epr => "epr",
+            Strategy::Unit => "unit",
         }
     }
 }
@@ -100,7 +110,7 @@ fn usage() -> ! {
          \x20 --age-ratio N         cheapest candidates taken per oldest one (default 1)\n\
          \x20 --max-weight N        largest witness term considered (default 400)\n\
          \x20 --strategies LIST     strategies run side by side, among fifo, cost, res,\n\
-         \x20                       sos, mix and epr (default mix,sos,res, then cost\n\
+         \x20                       sos, mix, epr and unit (default mix,sos,res, then cost\n\
          \x20                       and fifo when there are cores to spare: one per\n\
          \x20                       core, at most 5; epr first on function-free\n\
          \x20                       problems, where it can also answer Satisfiable)\n\
@@ -129,6 +139,10 @@ fn usage() -> ! {
          \x20                       derivation down to the input formulas)\n\
          \x20 --mix-hints N         mix: one given clause in N is one the SAT model\n\
          \x20                       makes false (default 0: none)\n\
+         \x20 --unit-weight N       unit: heaviest fact kept (default 64)\n\
+         \x20 --unit-ratio N        unit: lightest facts taken per oldest one (default 4)\n\
+         \x20 --unit-neg            unit: derive negative facts too (default: only\n\
+         \x20                       positive ones, as hyperresolution)\n\
          \x20 --print-tptp          print the problem, includes expanded and fully\n\
          \x20                       parenthesized, and stop\n\
          \x20 --print-clauses       print the lifted clauses that res and sos start\n\
@@ -174,6 +188,9 @@ fn parse_args() -> Args {
         print_tptp: false,
         print_clauses: false,
         cuts: None,
+        unit_weight: 64,
+        unit_ratio: 4,
+        unit_neg: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut file = None;
@@ -211,6 +228,7 @@ fn parse_args() -> Args {
                         "sos" => Strategy::Sos,
                         "mix" => Strategy::Mix,
                         "epr" => Strategy::Epr,
+                        "unit" => Strategy::Unit,
                         _ => usage(),
                     })
                     .collect()
@@ -227,6 +245,9 @@ fn parse_args() -> Args {
             "--lemma-lits" => a.lemma_lits = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--lemma-terms" => a.lemma_terms = true,
             "--mix-hints" => a.mix_hints = val(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--unit-weight" => a.unit_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--unit-ratio" => a.unit_ratio = val(&mut i).parse().unwrap_or_else(|_| usage()),
+            "--unit-neg" => a.unit_neg = true,
             "-h" | "--help" => usage(),
             s if s.starts_with('-') => {
                 eprintln!("unknown option {}", s);
@@ -441,6 +462,10 @@ fn options(args: &Args, s: Strategy, deadline: Option<Instant>, sat_answer: bool
         ground: s == Strategy::Epr,
         proof_form: args.proof_form,
         sat_answer,
+        unit: s == Strategy::Unit,
+        unit_weight: args.unit_weight,
+        unit_ratio: args.unit_ratio,
+        unit_neg: args.unit_neg,
     }
 }
 
@@ -450,7 +475,7 @@ fn lift_all(stores: &mut [Store], opts: &[Options], statements: &[tptp::Statemen
     stores
         .iter_mut()
         .zip(opts)
-        .map(|(st, o)| if o.resolution || o.ground { translate::lift(st, statements).ok() } else { None })
+        .map(|(st, o)| if o.resolution || o.ground || o.unit { translate::lift(st, statements).ok() } else { None })
         .collect()
 }
 
@@ -765,6 +790,12 @@ fn run_group(
                     None => false,
                 };
             }
+            if ctx.opts[members[i]].unit {
+                alive[i] = match lifted[i].take() {
+                    Some(l) => s.set_unit(l),
+                    None => false,
+                };
+            }
             if alive[i] {
                 s.start();
             }
@@ -794,6 +825,7 @@ fn run_group(
             .res_stats()
             .map(|r| format!("{:?}", r))
             .or_else(|| searches[i].ground_stats())
+            .or_else(|| searches[i].unit_stats())
             .or_else(|| searches.iter().find_map(|s| s.res_stats()).map(|r| format!("{:?}", r)));
         let fin = Finish::of(&mut searches[i], outcome, res_stats);
         if let Some(stage) = ctx.stage {

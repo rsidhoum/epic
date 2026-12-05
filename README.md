@@ -98,6 +98,46 @@ order the model happens to offer. `res` needs 749 given clauses and
 320,000 generated ones for LCL017-1, more than 32 lemmas a round can
 match.
 
+**Epsilon resolution on unit lemmas** (`unit`, `src/unit.rs`). A search
+whose objects are quantifier-free formulas with epsilon terms, and whose
+proof is made as it goes. A *fact* is a literal `L(y1..yn)` whose
+variables are shorthand for its own epsilon terms: it stands for the
+closed formula `L(e1..en)`, where `e1 = eps y1. ~(! [y2..yn] : L)`, ...
+are the terms of `! [y1..yn] : L` as the translation makes them, and
+`L(e)` gives any instance `L(t)` by one chain of critical formulas. The
+rules are the input formulas, lifted (their epsilon terms of universal
+force read as variables) and put in clausal form by distribution, without
+definitions, so that every clause follows propositionally from its
+formula at the same values. A unit-resulting step takes a rule clause and
+facts that contradict all of its literals but one, under a most general
+unifier, and gives the remaining literal as a new fact. When a fact is
+taken (as a given fact) it gets its epsilon terms, and its justification
+is the list of critical formulas that instantiate the rule and each
+premise at the unifier, the fact's variables set to its terms (the other
+variables to the grounding constant): from those, `L(e)` follows
+propositionally. A refutation is a rule clause with every literal
+contradicted, or two facts that clash; its critical formulas, with those
+of every fact it depends on, go to the SAT solver, which refutes the input
+with them. The derived facts are not in the certificate: it is, as for
+every strategy, the input formulas and critical formulas. The search is
+the given-clause loop of hyperresolution on unit facts: the lightest fact
+first, one oldest fact every `--unit-ratio` picks (4), facts heavier than
+`--unit-weight` (64) dropped, forward subsumption by a discrimination tree
+(`dtree.rs`) under the unifier, back subsumption, and positive facts only
+unless `--unit-neg`. It is complete for Horn problems (they are unit
+refutable) and gives up on others: `nonunit.p` (two-literal clauses, no
+unit) has no step. On the 272 of the 1522 equality-free rating-0 TPTP
+theorems that `fifo` and `cost` miss at 10 s, `unit` alone proves 178 at
+10 s, 138 of them among the 161 condensed-detachment problems. LCL002-1
+in 4.0 s (3039 given facts, 2.8 million generated, 55 in the proof),
+LCL017-1 1.9 s, LCL085-1 3.0 s (481 critical formulas in the proof, which
+`tools/check-proof.py` accepts), LCL389-1 2.1 s. Vampire 5.0.1
+`--mode casc` at 10 s on the same laptop times out on LCL002-1, LCL085-1,
+LCL099-1 and LCL389-1 (in these runs 33 to 35 of its strategy runs per
+problem end with SIGSEGV). Before the discrimination tree, forward
+subsumption retrieved candidates by fingerprint (unifiable, a superset) and
+took half the time; LCL017-1 then took 6.9 s.
+
 **Resolution refutations as critical formulas** (`src/resolution.rs`).
 Resolution can find the critical instances too. `res` and `sos` are
 ordinary resolution provers: the SAT solver takes no part until resolution
@@ -369,7 +409,7 @@ epic [options] FILE
   --age-ratio N         cheapest candidates taken per oldest one (default 1)
   --max-weight N        largest witness term considered (default 400)
   --strategies LIST     strategies run side by side, among fifo, cost, res,
-                        sos, mix and epr (default mix,sos,res, then cost
+                        sos, mix, epr and unit (default mix,sos,res, then cost
                         and fifo when there are cores to spare: one per
                         core, at most 5; epr first on function-free
                         problems)
@@ -398,6 +438,10 @@ epic [options] FILE
                         derivation down to the input formulas)
   --mix-hints N         mix: one given clause in N is one the SAT model
                         makes false (default 0: none)
+  --unit-weight N       unit: heaviest fact kept (default 64)
+  --unit-ratio N        unit: lightest facts taken per oldest one (default 4)
+  --unit-neg            unit: derive negative facts too (default: only
+                        positive ones, as hyperresolution)
   --print-tptp          print the problem, includes expanded and fully
                         parenthesized, and stop
   --print-clauses       print the lifted clauses that res and sos start
@@ -609,8 +653,8 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 84
-runs of 62 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
+terms) and every problem in `examples/` against `tests/expected.txt`: 90
+runs of 64 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
 inputs that must be
@@ -624,7 +668,9 @@ an input clause), and four runs of `mix` with lemma terms, among them
 lemma's own terms, five runs that learn lemmas from conflicts (`--learn`),
 and five runs of `orevkov.p` with staged cuts (`--cuts`): one with a
 false cut that must be dropped, one whose cuts name their premises, and
-one that names an unknown premise and must be rejected. Every proof must be a well-formed derivation with a re-checked
+one that names an unknown premise and must be rejected, and six runs of
+`unit`: `cd.p` (condensed detachment, the identity from K and S),
+`clauses.p` and `drinker.p`, and `nonunit.p`, where it must give up. Every proof must be a well-formed derivation with a re-checked
 refutation. The proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
 portfolio in each of the three forms (the model-guided search proves these

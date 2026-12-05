@@ -97,3 +97,9 @@ orevkov.p                    Theorem              -t 6 --cuts examples/orevkov-c
 # unknown premise, which is rejected
 orevkov.p                    Theorem              --cuts examples/orevkov-cuts-named.p
 orevkov.p                    SyntaxError          --cuts examples/orevkov-cuts-badname.p
+cd.p                         Unsatisfiable        --strategies unit
+cd.p                         Unsatisfiable
+nonunit.p                    GaveUp               --strategies unit
+nonunit.p                    Unsatisfiable        --strategies fifo,cost
+clauses.p                    Unsatisfiable        --strategies unit
+drinker.p                    Theorem              --strategies unit

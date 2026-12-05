@@ -44,6 +44,27 @@ fn walk(st: &Store, t: TermId, flat: &mut Vec<u32>, skip: &mut Vec<u32>) {
     skip[i] = flat.len() as u32;
 }
 
+fn walk_by(
+    st: &Store,
+    t: TermId,
+    b: u8,
+    deref: &dyn Fn(TermId, u8) -> (TermId, u8),
+    flat: &mut Vec<u32>,
+    skip: &mut Vec<u32>,
+) {
+    let (t, b) = deref(t, b);
+    let i = flat.len();
+    flat.push(STAR);
+    skip.push(0);
+    if let TermNode::App(f, xs) = &st.terms[t as usize].node {
+        flat[i] = *f;
+        for &x in xs.iter() {
+            walk_by(st, x, b, deref, flat, skip);
+        }
+    }
+    skip[i] = flat.len() as u32;
+}
+
 impl DTree {
     pub fn new() -> Self {
         DTree { nodes: vec![Node::new()], flat: Vec::new(), skip: Vec::new(), stack: Vec::new() }
@@ -89,10 +110,32 @@ impl DTree {
         self.nodes[n].items.push(item);
     }
 
+    /// `generalizations` of `args` (variables of bank `bank`) under a
+    /// substitution, given as `deref`, which follows bound variables.
+    pub fn generalizations_by(
+        &mut self,
+        st: &Store,
+        args: &[TermId],
+        bank: u8,
+        deref: &dyn Fn(TermId, u8) -> (TermId, u8),
+        out: &mut Vec<u32>,
+    ) {
+        self.flat.clear();
+        self.skip.clear();
+        for &a in args {
+            walk_by(st, a, bank, deref, &mut self.flat, &mut self.skip);
+        }
+        self.retrieve(out);
+    }
+
     /// The items stored under argument lists that may be more general than
     /// `args` (each one at most once).
     pub fn generalizations(&mut self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
         self.flatten(st, args);
+        self.retrieve(out);
+    }
+
+    fn retrieve(&mut self, out: &mut Vec<u32>) {
         self.stack.clear();
         self.stack.push((0, 0));
         let len = self.flat.len() as u32;

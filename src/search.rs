@@ -90,6 +90,13 @@ pub struct Options {
     /// with numbers and equality, whose implicit axioms (`1 != 2`) epic
     /// does not add.
     pub sat_answer: bool,
+    /// Epsilon resolution, unit fragment (`unit`, see `crate::unit`): the
+    /// heaviest fact kept, the lightest facts taken per oldest one, and
+    /// whether negative facts are derived too.
+    pub unit: bool,
+    pub unit_weight: u32,
+    pub unit_ratio: usize,
+    pub unit_neg: bool,
 }
 
 /// The form of the proof of a resolution refutation.
@@ -545,6 +552,8 @@ pub struct Search<'a> {
     lemma_result: Option<Proof>,
     /// `learn`: the root terms of the lemmas learned (or tried).
     learned: FxHashSet<TermId>,
+    /// `unit`: epsilon resolution on unit lemmas.
+    unit: Option<Box<crate::unit::Units>>,
 }
 
 impl<'a> Search<'a> {
@@ -618,6 +627,7 @@ impl<'a> Search<'a> {
             last_round_work: 0,
             lemma_result: None,
             learned: FxHashSet::default(),
+            unit: None,
         }
     }
 
@@ -681,7 +691,7 @@ impl<'a> Search<'a> {
     /// Does this strategy run model rounds? Only those need the activity
     /// records and schemas of the terms (`register_term`).
     fn model_guided(&self) -> bool {
-        !self.opts.ground && (self.opts.mix || !self.opts.resolution)
+        !self.opts.ground && !self.opts.unit && (self.opts.mix || !self.opts.resolution)
     }
 
     fn register_term(&mut self, t: TermId) {
@@ -1500,7 +1510,9 @@ impl<'a> Search<'a> {
         if !self.done.insert((e, t)) {
             return;
         }
-        self.ensure_act(e);
+        if self.model_guided() {
+            self.ensure_act(e);
+        }
         let t0 = Instant::now();
         let f = self.st.critical(e, t);
         self.stats.t_crit += t0.elapsed().as_nanos();
@@ -1576,6 +1588,62 @@ impl<'a> Search<'a> {
         self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
         self.ground = Some(Box::new(g));
         true
+    }
+
+    /// Epsilon resolution on unit lemmas (`unit`). Refused if the lifted
+    /// formulas do not match the input formulas.
+    pub fn set_unit(&mut self, lifted: Vec<Lifted>) -> bool {
+        if lifted.len() != self.inputs.len() || lifted.iter().zip(self.inputs.iter()).any(|(l, i)| l.orig != i.form) {
+            return false;
+        }
+        let u = crate::unit::Units::new(
+            self.st,
+            &lifted,
+            self.bot,
+            self.opts.unit_weight,
+            self.opts.unit_ratio,
+            self.opts.unit_neg,
+        );
+        self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
+        self.unit = Some(Box::new(u));
+        true
+    }
+
+    pub fn unit_stats(&self) -> Option<String> {
+        self.unit.as_ref().map(|u| format!("{:?}", u.stats))
+    }
+
+    /// A slice of `unit`: facts are taken for about 20 ms; on a
+    /// refutation, its pairs become critical formulas for the solver.
+    fn unit_step(&mut self) -> Step {
+        if self.expired() {
+            return Step::Done(Outcome::Timeout);
+        }
+        self.stats.rounds += 1;
+        let slice = Instant::now() + std::time::Duration::from_millis(20);
+        let until = self.opts.deadline.map_or(slice, |d| d.min(slice));
+        let st = &mut *self.st;
+        let u = self.unit.as_mut().unwrap();
+        match u.step(st, until) {
+            crate::unit::UStatus::Running => Step::Continue,
+            crate::unit::UStatus::Saturated => Step::Stopped,
+            crate::unit::UStatus::Refuted(pairs) => {
+                for (e, t) in pairs {
+                    self.add_instance(e, t);
+                }
+                let t0 = Instant::now();
+                let r = self.sat.solve();
+                self.stats.sat_ms += t0.elapsed().as_millis();
+                match r {
+                    Some(false) => Step::Done(Outcome::Proved),
+                    None => Step::Done(Outcome::Timeout),
+                    Some(true) => {
+                        eprintln!("% unit: refutation, but its critical instances are satisfiable (a bug)");
+                        Step::Stopped
+                    }
+                }
+            }
+        }
     }
 
     pub fn ground_stats(&self) -> Option<String> {
@@ -2052,6 +2120,9 @@ impl<'a> Search<'a> {
     pub fn step(&mut self) -> Step {
         if self.ground.is_some() {
             return self.ground_step();
+        }
+        if self.unit.is_some() {
+            return self.unit_step();
         }
         if self.res.is_some() && !self.opts.mix {
             return self.res_step();
@@ -2599,7 +2670,7 @@ impl<'a> Search<'a> {
 /// its lifted variables `gv` (outer ones first, each with the outer
 /// variables free) to the values `vals` (a variable without one keeps its
 /// epsilon term): `(epsilon term, witness)` pairs, outer ones first.
-fn chain(st: &mut Store, gv: &[(u32, TermId)], vals: &FxHashMap<u32, TermId>) -> Vec<(TermId, TermId)> {
+pub(crate) fn chain(st: &mut Store, gv: &[(u32, TermId)], vals: &FxHashMap<u32, TermId>) -> Vec<(TermId, TermId)> {
     let mut out = Vec::new();
     let mut cur: FxHashMap<u32, TermId> = FxHashMap::default();
     for &(b, g) in gv {
