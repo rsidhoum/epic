@@ -144,8 +144,9 @@ pub struct Units {
     /// Hashes of the active facts, up to the names of their variables: a
     /// new variant of one is dropped at once, without the index.
     seen: FxHashSet<u64>,
-    /// Structural hashes of ground terms, and scratch variables, for those.
-    ghash: FxHashMap<TermId, u64>,
+    /// Structural hashes of ground terms by term (0: not known yet), and
+    /// scratch variables, for those.
+    ghash: Vec<u64>,
     hvars: Vec<(u32, u8)>,
     picks: usize,
     ratio: usize,
@@ -188,7 +189,7 @@ impl Units {
             taken: Vec::new(),
             lazy,
             seen: FxHashSet::default(),
-            ghash: FxHashMap::default(),
+            ghash: Vec::new(),
             hvars: Vec::new(),
             picks: 0,
             ratio,
@@ -838,10 +839,12 @@ fn mix(h: u64, x: u64) -> u64 {
     (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
-/// A structural hash of the ground term `t` (memoized).
-fn ground_hash(st: &Store, t: TermId, memo: &mut FxHashMap<TermId, u64>) -> u64 {
-    if let Some(&h) = memo.get(&t) {
-        return h;
+/// A structural hash of the ground term `t`, never 0 (memoized by term).
+fn ground_hash(st: &Store, t: TermId, memo: &mut Vec<u64>) -> u64 {
+    if let Some(&h) = memo.get(t as usize) {
+        if h != 0 {
+            return h;
+        }
     }
     let h = match &st.terms[t as usize].node {
         TermNode::Var(v) => mix(2, *v as u64), // cannot happen: `t` is ground
@@ -852,8 +855,11 @@ fn ground_hash(st: &Store, t: TermId, memo: &mut FxHashMap<TermId, u64>) -> u64 
             }
             h
         }
-    };
-    memo.insert(t, h);
+    } | 1;
+    if memo.len() <= t as usize {
+        memo.resize(st.terms.len().max(t as usize + 1), 0);
+    }
+    memo[t as usize] = h;
     h
 }
 
@@ -868,7 +874,7 @@ fn canon_under(
     s: bool,
     b: u8,
     limit: u32,
-    memo: &mut FxHashMap<TermId, u64>,
+    memo: &mut Vec<u64>,
     vars: &mut Vec<(u32, u8)>,
 ) -> (u32, u64) {
     fn term(
@@ -877,7 +883,7 @@ fn canon_under(
         t: TermId,
         b: u8,
         limit: u32,
-        memo: &mut FxHashMap<TermId, u64>,
+        memo: &mut Vec<u64>,
         vars: &mut Vec<(u32, u8)>,
     ) -> (u32, u64) {
         let (t, b) = u.deref(st, t, b);
