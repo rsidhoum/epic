@@ -110,15 +110,18 @@ force read as variables) and put in clausal form by distribution, without
 definitions, so that every clause follows propositionally from its
 formula at the same values. A unit-resulting step takes a rule clause and
 facts that contradict all of its literals but one, under a most general
-unifier, and gives the remaining literal as a new fact. When a fact is
-taken (as a given fact) it gets its epsilon terms, and its justification
-is the list of critical formulas that instantiate the rule and each
-premise at the unifier, the fact's variables set to its terms (the other
-variables to the grounding constant): from those, `L(e)` follows
-propositionally. A refutation is a rule clause with every literal
+unifier, and gives the remaining literal as a new fact. A fact's
+justification is the list of critical formulas that instantiate the rule
+and each premise at the unifier, the fact's variables set to its epsilon
+terms (the other variables to the grounding constant): from those, `L(e)`
+follows propositionally. A refutation is a rule clause with every literal
 contradicted, or two facts that clash; its critical formulas, with those
 of every fact it depends on, go to the SAT solver, which refutes the input
-with them. The derived facts are not in the certificate: it is, as for
+with them. The search never reads a fact's epsilon terms, so they and the
+justifications are made only for the facts a refutation depends on,
+premises first (GEO255+3 with `unit:neg`: 2 lemma terms instead of 2036;
+LCL191-1 with `unit:v5`, 16434 given facts: proved in 7.4 s in the
+preset, where it was not in 19 s alone before). The derived facts are not in the certificate: it is, as for
 every strategy, the input formulas and critical formulas. The search is
 the given-clause loop of hyperresolution on unit facts: the lightest fact
 first, one oldest fact every `--unit-ratio` picks (4), facts heavier than
@@ -151,7 +154,16 @@ from 15.5 s to 1.5 s, LCL005-1 14.9 to 6.3, LCL123-1 8.1 to 1.6, LCL113-1
 7.4 to 2.2, and LCL374-1 from a timeout to 7.6 s. With `unit:lazy`, a new
 fact is checked for subsumption only when picked, which changes the
 search: LCL123-1 in 0.03 s (170 given facts), but neither LCL019-1 nor
-LCL374-1 in 30 s.
+LCL374-1 in 30 s. The unifier counts, for each bank of variables, the
+bindings that lead into it: a variable of a bank that none leads into
+cannot occur in a term of another bank, so binding it needs no occurs check
+(in condensed detachment, the rule's result variable meeting the major
+premise's consequent). Same search; with a sweep running alongside,
+LCL005-1 (`unit:w32:r8`) went from 10.8 s to 7.5 s and LCL374-1 (`unit`)
+from 4.8 s to 2.8 s. `unit:vN` drops facts with more than N distinct
+variables, as Otter's `max_distinct_vars` in McCune and Wos's experiments
+with condensed detachment: `unit:v5` proves LCL005-1 in 5.5 s and LCL374-1
+in 2.4 s alone (same conditions), `v3` and `v4` neither.
 
 **Epsilon resolution on clauses** (`eres`, `src/eres.rs`). The same idea
 for whole clauses: a clause `C(y1..yn)` stands for `C(e1..en)`, the
@@ -203,8 +215,8 @@ definition clauses expand to tautologies). LCL636+1.005, one formula of
 
 Every strategy of `--strategies` may carry settings of its own, which
 override the global ones: `unit:neg:size:w48:r8` (`neg`, `size`, `wN`, `rN`
-as `--unit-neg`, `--unit-size`, `--unit-weight`, `--unit-ratio`),
-`eres:w500:nosel`. Different `unit` settings prove different
+as `--unit-neg`, `--unit-size`, `--unit-weight`, `--unit-ratio`; `vN` at
+most N distinct variables per fact), `eres:w500:nosel`. Different `unit` settings prove different
 condensed-detachment problems: of the 30 that the portfolio and `eres`
 miss at 10 s, `unit` alone proves LCL003, 024, 116, 166; `unit:neg`
 LCL024, 113, 123, 224, 225; `unit:w48:r8` LCL003, 021, 114, 116, 127, 166;
@@ -212,7 +224,9 @@ LCL024, 113, 123, 224, 225; `unit:w48:r8` LCL003, 021, 114, 116, 127, 166;
 `--strategies epsilon` runs the strategies whose proofs are found with
 epsilon terms alone, none of them read back from a resolution refutation:
 `fifo`, `cost`, `eres`, `eres:nosel`, `unit:w32:r8`, `unit:neg`,
-`unit:r16` and `unit:size`, each on a thread of its own. Once one of them
+`unit:r16` and `unit:v5`, each on a thread of its own (`unit:v5` took the
+place of `unit:size`, which alone proves none of the 97 hardest targets
+that no other strategy proves faster; results below). Once one of them
 has a refutation, the others print no answer of their own while it is
 certified (the first answer printed used to be a timeout of another
 strategy).
@@ -753,7 +767,7 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 104
+terms) and every problem in `examples/` against `tests/expected.txt`: 106
 runs of 68 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
@@ -775,8 +789,10 @@ six runs of `eres`: the same four (`nonunit.p` refuted), `factor.p`,
 which needs factoring, and `unitdel.p`, where unit clauses delete
 literals (both also with the default portfolio), `planning.p` with
 `eres:nosel`, `cd.p` with two `unit` settings side by side and with
-`unit:lazy`, and `counter.p` (a 5-bit counter whose critical formulas
-chain) with `unit`, `eres` and `--strategies epsilon`. Every proof must be a well-formed derivation with a re-checked
+`unit:lazy`, with `unit:v1`, where it must give up (every derivation
+of the identity needs a fact with two variables), and with `unit:v2`, and
+`counter.p` (a 5-bit counter whose critical formulas chain) with `unit`,
+`eres` and `--strategies epsilon`. Every proof must be a well-formed derivation with a re-checked
 refutation. The proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
 portfolio in each of the three forms (the model-guided search proves these
@@ -787,6 +803,44 @@ of the examples with raw epsilon terms use `@+`, which FOF provers do not
 read; they pass `--structure`.
 
 ## Results
+
+### Pure epsilon strategies, rating-0 problems
+
+The 1522 problems of TPTP v10.0.0 that are equality-free FOF or CNF, with
+status Theorem, Unsatisfiable or ContradictoryAxioms and rating 0.00:
+645 CNF_UNS_RFO, 628 FOF_THM_RFO, 218 CNF_UNS_EPR, 26 FOF_UNS_RFO, 3
+FOF_CAX_RFO and 2 FOF_THM_EPR. KRS180+1 is not a theorem (below), which
+leaves 1521 targets. `--strategies epsilon` (eight strategies on eight
+threads, every proof found with epsilon terms alone), 10 s, one problem at
+a time on the laptop (Intel i5-13600H: 4 performance cores with two
+threads each, 8 efficiency cores), at most 4 GB, with `--no-proof`: every
+refutation is still rebuilt by the trusted constructor and refuted again
+by the RUP checker; only the core and the printed proof are skipped.
+
+- **1507 of the 1521 targets (99.1%)**, every one checked. An earlier
+  preset, with `unit:size` in place of `unit:v5` and before the speedups
+  above, proved 1504.
+- Misses: 13 condensed-detachment problems (LCL032, 037, 054, 061, 062,
+  099, 122, 375, 377, 391, 393, 394, 395; nine of them theorems of
+  Lukasiewicz's implication-negation system) and SYO745+1. No strategy
+  alone proves one of them (12 settings at 10 s, and `unit:v3` to `v5` on
+  the 13 at 20 s). Their ratings were 0.35 to 0.80 in
+  v9.0.0 to v9.1.0 and are 0.00 only since v9.3.0. Vampire 5.0.1 with
+  `--mode casc` (one core) proves none of them in 10 s either.
+- 1314 proofs take under 0.1 s, 1464 under 1 s (median 0.03 s). The
+  slowest: LCL005-1 7.7 s, LCL191-1 7.5 s, LCL376-1 6.5 s; runs vary with
+  the cores the threads land on (LCL005-1 took 4.6 s in another run).
+- First to a refutation: `unit:neg` 337, `unit:w32:r8` 241, `eres` 235,
+  `fifo` 193, `unit:r16` 151, `cost` 130, `eres:nosel` 111, `unit:v5`
+  109.
+- Each strategy alone, 10 s, on the 97 targets that took the earlier
+  preset over 0.5 s or that it missed (4 runs at a time, before the
+  speedups): `eres` 40, `eres:nosel` 36, `unit:w32:r8` 35, `unit:r16` 35,
+  `unit:w32:r16` 34, `unit` 34, `unit:neg:w32:r8` 16, `fifo` 15,
+  `unit:neg` 13, `cost` 13, `unit:lazy` 5, `unit:size` 4; together 82,
+  the 15 misses above (with KRS180+1) left. Only `eres` proves
+  LCL636+1.005, LCL640+1.005 and LCL656+1.010; only `eres:nosel`
+  LCL376-1.
 
 ### TPTP, equality-free problems
 

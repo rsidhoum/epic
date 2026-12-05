@@ -78,7 +78,7 @@ struct Args {
 /// objects are epsilon formulas and whose proofs are made as they go, no
 /// clausal proof read back. Each `unit` setting proves condensed-detachment
 /// problems that the others miss (TPTP, 10 s).
-const EPSILON: [&str; 8] = ["fifo", "cost", "eres", "eres:nosel", "unit:w32:r8", "unit:neg", "unit:r16", "unit:size"];
+const EPSILON: [&str; 8] = ["fifo", "cost", "eres", "eres:nosel", "unit:w32:r8", "unit:neg", "unit:r16", "unit:v5"];
 
 /// A strategy with its own settings, as `unit:neg:w48:r8` names it: they
 /// override the global ones (`--unit-weight` ...) for this strategy only.
@@ -216,12 +216,13 @@ fn usage() -> ! {
          \x20                       a strategy may carry settings of its own, which\n\
          \x20                       override the global ones: unit:neg:size:w48:r8\n\
          \x20                       (neg, size, wN, rN as --unit-neg, --unit-size,\n\
-         \x20                       --unit-weight, --unit-ratio; lazy: subsumption\n\
+         \x20                       --unit-weight, --unit-ratio; vN: at most N\n\
+         \x20                       distinct variables per fact; lazy: subsumption\n\
          \x20                       only when a fact is picked), eres:w500:nosel\n\
          \x20                       (nosel: no literal selection, ordered resolution\n\
          \x20                       alone); epsilon stands for the pure epsilon\n\
          \x20                       portfolio fifo,cost,eres,eres:nosel,unit:w32:r8,\n\
-         \x20                       unit:neg,unit:r16,unit:size\n\
+         \x20                       unit:neg,unit:r16,unit:v5\n\
          \x20 --shares LIST         relative time of each strategy, as 2,1,1,1 (default\n\
          \x20                       equal, but 3 for epr in the default portfolio)\n\
          \x20 --cores N             threads; strategy k runs on thread k mod N and the\n\

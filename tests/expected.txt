@@ -118,3 +118,5 @@ counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres
 counter.p                    Unsatisfiable        --strategies epsilon
 cd.p                         Unsatisfiable        --strategies unit:lazy
+cd.p                         GaveUp               --strategies unit:v1
+cd.p                         Unsatisfiable        --strategies unit:v2
