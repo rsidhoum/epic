@@ -343,8 +343,22 @@ at 60 s). Chain cuts that split that stage into short steps,
 `G_i = ! [X] : (D_i(X) => ? [W_i,...,W_0] : (r(zero,X,W_i) & ... &
 r(zero,W_1,W_0)))`, do not help: every stage sees all the cuts before it,
 and their large formulas crowd the search, so that `G_5`, and the last
-stage of .005 too, outgrow 5 GB. A stage that sees only the cuts it needs
-would be the next step. Finding the cuts is left to the user.
+stage of .005 too, outgrow 5 GB.
+
+A cut can therefore name the cuts its stage uses, as the parents of an
+`inference` annotation, as in a TSTP derivation:
+`fof(g3, lemma, G_3, inference(cut, [], [l2, g2])).` A cut that names
+none uses all the cuts before it, and the problem's stage uses the cuts
+that no cut names (the ends of the chains), or all of them when no cut
+names any (`examples/orevkov-cuts-named.p`). On .005, with `L_i` from
+`L_{i-1}` and `G_i` from `L_{i-1}` and `G_{i-1}`, the stages of `G_2` and
+`G_3` drop from 0.97 s and 4.3 s to 24 ms and 0.2 s, but `G_4` takes
+54 s instead of 11 s, and the problem's stage, from `L_4` and `G_4` only,
+times out after 58 s (from all the `L_i`, without the `G_i`, it takes
+1.4 s). The obstacle is not the number of premises but the size of
+`D_4`: an instance of `L_4` or `G_4` brings in its many inner quantifiers,
+and the model's conflicts instantiate them all. Finding the cuts is left
+to the user.
 
 ## Usage
 
@@ -372,7 +386,10 @@ epic [options] FILE
                         then the problem from them all, each stage in its
                         share of the time left; the critical instances of
                         all the stages make one flat proof of the problem,
-                        in which the cuts no longer occur
+                        in which the cuts no longer occur. A cut may name
+                        the cuts its stage uses, as the parents of an
+                        inference() annotation; the problem's stage then
+                        uses the cuts that no cut names
   --res-max-weight N    heaviest clause kept by res and sos (default 100)
   --lemma-lits N        mix: longest derived clause used as a lemma (default 1)
   --lemma-terms         mix: a lemma gets epsilon terms of its own, and an
@@ -592,7 +609,7 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 82
+terms) and every problem in `examples/` against `tests/expected.txt`: 84
 runs of 62 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
@@ -605,8 +622,9 @@ clause used at two instances) and `empty-clause.p` (whose empty clause is
 an input clause), and four runs of `mix` with lemma terms, among them
 `lattice-lemma.p`, whose certificate holds critical formulas of a
 lemma's own terms, five runs that learn lemmas from conflicts (`--learn`),
-and three runs of `orevkov.p` with staged cuts (`--cuts`), one with a
-false cut that must be dropped. Every proof must be a well-formed derivation with a re-checked
+and five runs of `orevkov.p` with staged cuts (`--cuts`): one with a
+false cut that must be dropped, one whose cuts name their premises, and
+one that names an unknown premise and must be rejected. Every proof must be a well-formed derivation with a re-checked
 refutation. The proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
 portfolio in each of the three forms (the model-guided search proves these
@@ -915,7 +933,9 @@ as all the terms of a quantifier occurrence have the same type.
   clauses, would be candidates). The stages split the time left evenly, so
   a false cut wastes its share, and the cuts must not contain epsilon
   terms. A stage keeps nothing of the search before it but the critical
-  instances, so a later stage starts its search from scratch.
+  instances, so a later stage starts its search from scratch. The
+  problem's stage cannot name its premises: it takes the cuts that no cut
+  names, so a cut that another cut uses cannot also go to it.
 - Condensed detachment problems (`LCL`) are left to hyperresolution,
   which builds clauses about half as fast as Prover9 (LCL370+2: 240,000
   against 460,000 per second).

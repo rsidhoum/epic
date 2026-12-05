@@ -48,6 +48,10 @@ pub struct Statement {
     pub role_name: String,
     pub cnf: bool,
     pub file: Arc<str>,
+    /// The parents of its source annotation, when that is an inference
+    /// (`inference(rule, info, [parents])`): with `--cuts`, the cuts that a
+    /// cut's stage uses.
+    pub parents: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -356,6 +360,67 @@ impl<'a> Parser<'a> {
         Ok(first)
     }
 
+    /// The parents of a source annotation `inference(rule, info, [parents])`
+    /// (None for another source), up to the `,` of the useful info or the
+    /// closing parenthesis of the statement. A parent is a name, maybe with
+    /// details after a `:`; a nested inference is skipped.
+    fn source(&mut self) -> Result<Option<Vec<String>>, String> {
+        if self.tok != Tok::Lower("inference".to_string()) {
+            self.skip_term()?;
+            return Ok(None);
+        }
+        self.bump()?;
+        self.expect("(")?;
+        self.skip_term()?;
+        self.expect(",")?;
+        self.skip_term()?;
+        self.expect(",")?;
+        self.expect("[")?;
+        let mut parents = Vec::new();
+        while !self.is("]") {
+            match self.bump()? {
+                Tok::Lower(n) | Tok::Upper(n) => {
+                    if self.is("(") {
+                        self.skip_term()?;
+                    } else {
+                        parents.push(n);
+                    }
+                }
+                t => return self.lex.err(&format!("expected a parent, found {:?}", t)),
+            }
+            if self.is(":") {
+                self.bump()?;
+                self.skip_term()?;
+            }
+            if self.is(",") {
+                self.bump()?;
+            }
+        }
+        self.expect("]")?;
+        self.expect(")")?;
+        Ok(Some(parents))
+    }
+
+    /// Skip one term of an annotation, up to the `,`, `)` or `]` after it.
+    fn skip_term(&mut self) -> Result<(), String> {
+        let mut depth = 0i32;
+        loop {
+            match &self.tok {
+                Tok::Eof => return self.lex.err("unexpected end of file in annotations"),
+                Tok::Sym("(") | Tok::Sym("[") => depth += 1,
+                Tok::Sym(")") | Tok::Sym("]") => {
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                    depth -= 1;
+                }
+                Tok::Sym(",") if depth == 0 => return Ok(()),
+                _ => {}
+            }
+            self.bump()?;
+        }
+    }
+
     /// Skip optional annotations up to the closing parenthesis of a statement.
     fn skip_annotations(&mut self) -> Result<(), String> {
         let mut depth = 0i32;
@@ -455,8 +520,13 @@ impl Loader {
             let role = p.name()?;
             p.expect(",")?;
             let form = p.formula()?;
+            let mut parents = None;
             if p.is(",") {
-                p.skip_annotations()?;
+                p.bump()?;
+                parents = p.source()?;
+                if p.is(",") {
+                    p.skip_annotations()?;
+                }
             }
             p.expect(")")?;
             p.expect(".")?;
@@ -474,7 +544,7 @@ impl Loader {
                 r => return p.lex.err(&format!("unsupported role '{}'", r)),
             };
             let cnf = kind == "cnf";
-            self.statements.push(Statement { name, role, form, role_name, cnf, file: file.clone() });
+            self.statements.push(Statement { name, role, form, role_name, cnf, file: file.clone(), parents });
         }
     }
 }
@@ -880,6 +950,7 @@ pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
             role_name: "axiom".into(),
             cnf: false,
             file: file.clone(),
+            parents: None,
         })
         .collect()
 }

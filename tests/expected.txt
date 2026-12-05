@@ -93,3 +93,7 @@ orevkov.p                    Theorem
 orevkov.p                    Theorem              --cuts examples/orevkov-cuts.p
 orevkov.p                    Theorem              --strategies fifo --cuts examples/orevkov-cuts.p
 orevkov.p                    Theorem              -t 6 --cuts examples/orevkov-cuts-false.p
+# cuts that name their premises (inference parents); and a cut naming an
+# unknown premise, which is rejected
+orevkov.p                    Theorem              --cuts examples/orevkov-cuts-named.p
+orevkov.p                    SyntaxError          --cuts examples/orevkov-cuts-badname.p

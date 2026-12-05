@@ -117,7 +117,10 @@ fn usage() -> ! {
          \x20                       then the problem from them all, each stage in its\n\
          \x20                       share of the time left; the critical instances of\n\
          \x20                       all the stages make one flat proof of the problem,\n\
-         \x20                       in which the cuts no longer occur\n\
+         \x20                       in which the cuts no longer occur. A cut may name\n\
+         \x20                       the cuts its stage uses, as the parents of an\n\
+         \x20                       inference() annotation; the problem's stage then\n\
+         \x20                       uses the cuts that no cut names\n\
          \x20 --res-max-weight N    heaviest clause kept by res and sos (default 100)\n\
          \x20 --lemma-lits N        mix: longest derived clause used as a lemma (default 1)\n\
          \x20 --lemma-terms         mix: a lemma gets epsilon terms of its own, and an\n\
@@ -499,6 +502,17 @@ fn run_all(ctx: &Ctx, stores: &mut [Store], lifted: Vec<Option<Vec<translate::Li
 /// outlives it.
 fn staged(ctx: &Ctx, mut base: Store, cuts: &[tptp::Statement], deadline: Option<Instant>, sat_answer: bool) -> ! {
     let args = ctx.args;
+    // a cut may name its premises (see `stage_cuts`): cuts before it, or
+    // formulas of the problem, which every stage has anyway
+    for (i, c) in cuts.iter().enumerate() {
+        for p in c.parents.iter().flatten() {
+            if !cuts[..i].iter().any(|d| &d.name == p) && !ctx.statements.iter().any(|s| &s.name == p) {
+                println!("% SZS status SyntaxError for {}", ctx.name);
+                println!("% --cuts: {} names {}, neither a cut before it nor a formula of the problem", c.name, p);
+                std::process::exit(3);
+            }
+        }
+    }
     let n = cuts.len() + 1;
     let mut proved: Vec<tptp::Statement> = Vec::new();
     let mut pairs: Vec<(TermId, TermId)> = Vec::new();
@@ -507,16 +521,18 @@ fn staged(ctx: &Ctx, mut base: Store, cuts: &[tptp::Statement], deadline: Option
         let now = Instant::now();
         let until = deadline.map(|d| now + d.saturating_duration_since(now) / (n - i) as u32);
         // the axioms (the negated conjectures of CNF among them), the cuts
-        // proved, and the goal: the cut, or at the end the conjectures
+        // proved that the stage takes, and the goal: the cut, or at the end
+        // the conjectures
         let mut stmts: Vec<tptp::Statement> =
             ctx.statements.iter().filter(|s| s.role != tptp::Role::Conjecture).cloned().collect();
-        stmts.extend(proved.iter().cloned());
+        let (given, from) = stage_cuts(cuts, i, &proved);
+        stmts.extend(given);
         let what = if i < cuts.len() {
             stmts.push(tptp::Statement { role: tptp::Role::Conjecture, ..cuts[i].clone() });
-            format!("cut {}", cuts[i].name)
+            format!("cut {}{}", cuts[i].name, from)
         } else {
             stmts.extend(ctx.statements.iter().filter(|s| s.role == tptp::Role::Conjecture).cloned());
-            "the problem".to_string()
+            format!("the problem{}", from)
         };
         let inputs = match translate::translate(&mut base, &stmts) {
             Ok((inputs, _)) => inputs,
@@ -598,6 +614,31 @@ fn staged(ctx: &Ctx, mut base: Store, cuts: &[tptp::Statement], deadline: Option
     let fin = Finish { proof: Some(proof), ..fin };
     let ctx = Ctx { cut_note: Some(note), ..*ctx };
     std::process::exit(report(&ctx, k, &base, fin).unwrap_or(1) as i32)
+}
+
+/// The cuts proved that stage `i` takes (the problem's stage when `i` is
+/// past the cuts), and how to say so (empty when it takes them all). A cut
+/// that names its premises, by the parents of an `inference` annotation as
+/// in a TSTP derivation, takes those of them that are proved; one that
+/// names none takes all the cuts before it. The problem's stage takes the
+/// cuts that no cut names, the ends of the chains, or all of them when no
+/// cut names any.
+fn stage_cuts(cuts: &[tptp::Statement], i: usize, proved: &[tptp::Statement]) -> (Vec<tptp::Statement>, String) {
+    let keep: Vec<&tptp::Statement> = match cuts.get(i) {
+        Some(c) => match &c.parents {
+            Some(ps) => proved.iter().filter(|d| ps.contains(&d.name)).collect(),
+            None => return (proved.to_vec(), String::new()),
+        },
+        None if cuts.iter().any(|c| c.parents.is_some()) => {
+            let named: std::collections::HashSet<&str> =
+                cuts.iter().flat_map(|c| c.parents.iter().flatten()).map(|s| s.as_str()).collect();
+            proved.iter().filter(|d| !named.contains(d.name.as_str())).collect()
+        }
+        None => return (proved.to_vec(), String::new()),
+    };
+    let names: Vec<&str> = keep.iter().map(|d| d.name.as_str()).collect();
+    let from = if names.is_empty() { " (from no cut)".to_string() } else { format!(" (from {})", names.join(", ")) };
+    (keep.into_iter().cloned().collect(), from)
 }
 
 /// One stage of `--cuts`: the strategies on `statements`, translated in
