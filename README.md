@@ -877,6 +877,16 @@ by the RUP checker; only the core and the printed proof are skipped.
   (`unit:v5`): 1513 of the 1521 (99.5%). Seven (LCL061, 062, 375, 377,
   393, 394, 395) ran out of the 4 GB after 36 to 41 s, killed, with no
   answer; SYO745+1 timed out.
+- Vampire 5.0.1, `--mode casc --cores 8`, under the same conditions (10 s,
+  one problem at a time, 4 GB): 1478 of the 1521 (97.2%), 1476 of them
+  proved by both. In 12 of its misses (COL105-2, SET062+3, SET899+1,
+  SEU163+1, SWV011+1, SYN049+1, SYN343+1, SYN363+1, SYN370+1, SYN382+1,
+  SYN730+1, TOP002-2) a worker found a proof but the worker that was to
+  report it crashed (SIGSEGV; 1140 of the 1522 outputs show a crashed
+  worker), so this build's parallel mode, not its search, lost them. The
+  other 31 are 30 condensed-detachment problems and SYO745+1: the epsilon
+  portfolio proves 19 of those 30 (LCL374-1 and LCL376-1 among them), and
+  Vampire proves two it misses at 10 s, LCL099-1 and LCL122-1.
 - 1326 proofs take under 0.1 s, 1471 under 1 s (median 0.03 s). The
   slowest: LCL376-1 6.7 s (`eres:nosel`, 2.6 s alone), SWV424-1.500 4.6 s,
   LCL005-1 4.1 s, LCL640+1.005 3.8 s, SWV424-1.450 3.8 s, SYN849-1 3.8 s;
