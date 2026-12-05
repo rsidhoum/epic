@@ -8,6 +8,7 @@
 mod check;
 mod cnf;
 mod index;
+mod order;
 mod dtree;
 mod proof;
 mod resolution;
@@ -19,6 +20,7 @@ mod tptp;
 mod translate;
 mod unify;
 mod unit;
+mod eres;
 
 use std::path::{Path, PathBuf};
 use std::io::Write;
@@ -66,6 +68,8 @@ struct Args {
     unit_weight: u32,
     unit_ratio: usize,
     unit_neg: bool,
+    /// `eres`: heaviest clause kept.
+    eres_weight: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +90,9 @@ enum Strategy {
     /// epsilon resolution, unit fragment: unit lemmas with epsilon terms of
     /// their own, each justified by critical formulas when it is made
     Unit,
+    /// epsilon resolution: ordered resolution with selection on clauses
+    /// with epsilon terms of their own
+    Eres,
 }
 
 impl Strategy {
@@ -98,6 +105,7 @@ impl Strategy {
             Strategy::Mix => "mix",
             Strategy::Epr => "epr",
             Strategy::Unit => "unit",
+            Strategy::Eres => "eres",
         }
     }
 }
@@ -110,7 +118,7 @@ fn usage() -> ! {
          \x20 --age-ratio N         cheapest candidates taken per oldest one (default 1)\n\
          \x20 --max-weight N        largest witness term considered (default 400)\n\
          \x20 --strategies LIST     strategies run side by side, among fifo, cost, res,\n\
-         \x20                       sos, mix, epr and unit (default mix,sos,res, then cost\n\
+         \x20                       sos, mix, epr, unit and eres (default mix,sos,res, then cost\n\
          \x20                       and fifo when there are cores to spare: one per\n\
          \x20                       core, at most 5; epr first on function-free\n\
          \x20                       problems, where it can also answer Satisfiable)\n\
@@ -143,6 +151,7 @@ fn usage() -> ! {
          \x20 --unit-ratio N        unit: lightest facts taken per oldest one (default 4)\n\
          \x20 --unit-neg            unit: derive negative facts too (default: only\n\
          \x20                       positive ones, as hyperresolution)\n\
+         \x20 --eres-weight N       eres: heaviest clause kept (default 1000)\n\
          \x20 --print-tptp          print the problem, includes expanded and fully\n\
          \x20                       parenthesized, and stop\n\
          \x20 --print-clauses       print the lifted clauses that res and sos start\n\
@@ -191,6 +200,7 @@ fn parse_args() -> Args {
         unit_weight: 64,
         unit_ratio: 4,
         unit_neg: false,
+        eres_weight: 1000,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut file = None;
@@ -229,6 +239,7 @@ fn parse_args() -> Args {
                         "mix" => Strategy::Mix,
                         "epr" => Strategy::Epr,
                         "unit" => Strategy::Unit,
+                        "eres" => Strategy::Eres,
                         _ => usage(),
                     })
                     .collect()
@@ -248,6 +259,7 @@ fn parse_args() -> Args {
             "--unit-weight" => a.unit_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--unit-ratio" => a.unit_ratio = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "--unit-neg" => a.unit_neg = true,
+            "--eres-weight" => a.eres_weight = val(&mut i).parse().unwrap_or_else(|_| usage()),
             "-h" | "--help" => usage(),
             s if s.starts_with('-') => {
                 eprintln!("unknown option {}", s);
@@ -466,6 +478,8 @@ fn options(args: &Args, s: Strategy, deadline: Option<Instant>, sat_answer: bool
         unit_weight: args.unit_weight,
         unit_ratio: args.unit_ratio,
         unit_neg: args.unit_neg,
+        eres: s == Strategy::Eres,
+        eres_weight: args.eres_weight,
     }
 }
 
@@ -475,7 +489,7 @@ fn lift_all(stores: &mut [Store], opts: &[Options], statements: &[tptp::Statemen
     stores
         .iter_mut()
         .zip(opts)
-        .map(|(st, o)| if o.resolution || o.ground || o.unit { translate::lift(st, statements).ok() } else { None })
+        .map(|(st, o)| if o.resolution || o.ground || o.unit || o.eres { translate::lift(st, statements).ok() } else { None })
         .collect()
 }
 
@@ -796,6 +810,12 @@ fn run_group(
                     None => false,
                 };
             }
+            if ctx.opts[members[i]].eres {
+                alive[i] = match lifted[i].take() {
+                    Some(l) => s.set_eres(l),
+                    None => false,
+                };
+            }
             if alive[i] {
                 s.start();
             }
@@ -826,6 +846,7 @@ fn run_group(
             .map(|r| format!("{:?}", r))
             .or_else(|| searches[i].ground_stats())
             .or_else(|| searches[i].unit_stats())
+            .or_else(|| searches[i].eres_stats())
             .or_else(|| searches.iter().find_map(|s| s.res_stats()).map(|r| format!("{:?}", r)));
         let fin = Finish::of(&mut searches[i], outcome, res_stats);
         if let Some(stage) = ctx.stage {

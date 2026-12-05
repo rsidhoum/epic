@@ -138,6 +138,34 @@ problem end with SIGSEGV). Before the discrimination tree, forward
 subsumption retrieved candidates by fingerprint (unifiable, a superset) and
 took half the time; LCL017-1 then took 6.9 s.
 
+**Epsilon resolution on clauses** (`eres`, `src/eres.rs`). The same idea
+for whole clauses: a clause `C(y1..yn)` stands for `C(e1..en)`, the
+epsilon terms of `! [y1..yn] : C`. The input clauses are those of `unit`'s
+rules, standing at their input's terms. Binary resolution and factoring
+give new clauses; a clause taken as given gets its epsilon terms and the
+critical formulas that instantiate its premises at the unifier with its
+variables set to them, from which it follows propositionally; the empty
+clause's critical formulas, with those of every clause it depends on, go
+to the SAT solver. The calculus is ordered resolution with selection: a
+clause with negative literals resolves only on the heaviest of them, a
+clause without only on its maximal literals in a Knuth-Bendix order
+(`src/order.rs`: every symbol weighs 1, precedence by arity then symbol),
+and factors on them. Unit deletion: a literal whose complement is an
+instance of an active unit clause goes, and the unit is one more premise.
+Forward subsumption against every kept clause. The loop picks as `res`:
+input clauses first, then in nine picks the oldest once, the lightest
+negative clause four times and the lightest other clause four times;
+clauses heavier than `--eres-weight` (1000) are dropped. On the 96 of the
+1522 equality-free rating-0 TPTP theorems that `fifo`, `cost` and `unit`
+together miss at 10 s, `eres` alone proves 54 at 10 s: the 35 modal QBF
+translations (SYN819-1 to SYN900-1, clauses of 24 to 44 literals and up to
+20 variables), 10 of the 12 GEO FOF problems, 4 of the 6 LCL FOF ones,
+and MSC, NUM, SET. Without the order on clauses without negative literals,
+`res` times out on SYN834-1 (21722 given clauses); with it, 0.6 s (1008).
+Unit deletion took `eres` on SYN849-1 from 11099 given clauses (9.5 s)
+to 1923 (2.8 s, 1.6 s of it certifying the proof). The proof of GEO209+3
+(18 critical formulas) passes `tools/check-proof.py`.
+
 **Resolution refutations as critical formulas** (`src/resolution.rs`).
 Resolution can find the critical instances too. `res` and `sos` are
 ordinary resolution provers: the SAT solver takes no part until resolution
@@ -409,8 +437,8 @@ epic [options] FILE
   --age-ratio N         cheapest candidates taken per oldest one (default 1)
   --max-weight N        largest witness term considered (default 400)
   --strategies LIST     strategies run side by side, among fifo, cost, res,
-                        sos, mix, epr and unit (default mix,sos,res, then cost
-                        and fifo when there are cores to spare: one per
+                        sos, mix, epr, unit and eres (default mix,sos,res,
+                        then cost and fifo when there are cores to spare: one per
                         core, at most 5; epr first on function-free
                         problems)
   --shares LIST         relative time of each strategy, as 2,1,1,1 (default
@@ -442,6 +470,7 @@ epic [options] FILE
   --unit-ratio N        unit: lightest facts taken per oldest one (default 4)
   --unit-neg            unit: derive negative facts too (default: only
                         positive ones, as hyperresolution)
+  --eres-weight N       eres: heaviest clause kept (default 1000)
   --print-tptp          print the problem, includes expanded and fully
                         parenthesized, and stop
   --print-clauses       print the lifted clauses that res and sos start
@@ -653,8 +682,8 @@ Vampire leaves one of its 408 critical formulas unknown).
 ## Tests
 
 `cargo test --release` runs the unit tests (RUP checker, canonical epsilon
-terms) and every problem in `examples/` against `tests/expected.txt`: 90
-runs of 64 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
+terms) and every problem in `examples/` against `tests/expected.txt`: 98
+runs of 66 problems, including Pelletier 18–46 (all 27 theorems proved and checked),
 non-theorems that must give up or, when function-free, be found
 CounterSatisfiable, raw epsilon inputs (three with equality),
 inputs that must be
@@ -670,7 +699,10 @@ and five runs of `orevkov.p` with staged cuts (`--cuts`): one with a
 false cut that must be dropped, one whose cuts name their premises, and
 one that names an unknown premise and must be rejected, and six runs of
 `unit`: `cd.p` (condensed detachment, the identity from K and S),
-`clauses.p` and `drinker.p`, and `nonunit.p`, where it must give up. Every proof must be a well-formed derivation with a re-checked
+`clauses.p` and `drinker.p`, and `nonunit.p`, where it must give up, and
+six runs of `eres`: the same four (`nonunit.p` refuted), `factor.p`,
+which needs factoring, and `unitdel.p`, where unit clauses delete
+literals (both also with the default portfolio). Every proof must be a well-formed derivation with a re-checked
 refutation. The proofs of the examples without raw epsilon terms also
 pass `tools/check-proof.py` with Vampire 5.0.1: the 42 of the default
 portfolio in each of the three forms (the model-guided search proves these

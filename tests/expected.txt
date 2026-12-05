@@ -103,3 +103,12 @@ nonunit.p                    GaveUp               --strategies unit
 nonunit.p                    Unsatisfiable        --strategies fifo,cost
 clauses.p                    Unsatisfiable        --strategies unit
 drinker.p                    Theorem              --strategies unit
+# eres: epsilon resolution on clauses (ordered, with selection).
+cd.p                         Unsatisfiable        --strategies eres
+nonunit.p                    Unsatisfiable        --strategies eres
+clauses.p                    Unsatisfiable        --strategies eres
+drinker.p                    Theorem              --strategies eres
+factor.p                     Unsatisfiable        --strategies eres
+unitdel.p                    Unsatisfiable        --strategies eres
+factor.p                     Unsatisfiable
+unitdel.p                    Unsatisfiable

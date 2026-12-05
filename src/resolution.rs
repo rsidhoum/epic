@@ -587,7 +587,7 @@ fn undo(bind: &mut [Option<TermId>], trail: &mut Vec<u32>, to: usize) {
 /// match a different literal of `c` (multiset subsumption): matching two of
 /// them to one literal would merge literals, which this calculus only does
 /// for clauses without negative literals, and loses completeness.
-fn subsumes(
+pub(crate) fn subsumes(
     st: &Store,
     d: &[Lit],
     dn: u32,

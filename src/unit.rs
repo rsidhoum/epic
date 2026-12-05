@@ -625,7 +625,7 @@ fn lemma_terms(st: &mut Store, atom: AtomId, val: bool, n: u32) -> Vec<(u32, Ter
 
 /// The clauses of `f` (of `~f` if not `pos`) by distribution, literals as
 /// (atom, sign), without tautologies; None if there are more than `max`.
-fn cnf(st: &Store, f: FId, pos: bool, max: usize) -> Option<Vec<Vec<(AtomId, bool)>>> {
+pub(crate) fn cnf(st: &Store, f: FId, pos: bool, max: usize) -> Option<Vec<Vec<(AtomId, bool)>>> {
     let concat = |xs: &[FId], p: bool| -> Option<Vec<Vec<(AtomId, bool)>>> {
         let mut out = Vec::new();
         for &x in xs {
@@ -702,7 +702,7 @@ fn cnf(st: &Store, f: FId, pos: bool, max: usize) -> Option<Vec<Vec<(AtomId, boo
 }
 
 /// The variables of `t`, in order of first occurrence, added to `out`.
-fn vars_of(st: &Store, t: TermId, out: &mut Vec<u32>) {
+pub(crate) fn vars_of(st: &Store, t: TermId, out: &mut Vec<u32>) {
     if st.terms[t as usize].ground {
         return;
     }
@@ -760,7 +760,7 @@ fn term_weight_under(st: &Store, u: &Unifier, t: TermId, b: u8, limit: u32) -> u
     }
 }
 
-fn unify_atoms(st: &Store, u: &mut Unifier, a: AtomId, ba: u8, b: AtomId, bb: u8) -> bool {
+pub(crate) fn unify_atoms(st: &Store, u: &mut Unifier, a: AtomId, ba: u8, b: AtomId, bb: u8) -> bool {
     let (x, y) = (&st.atoms[a as usize], &st.atoms[b as usize]);
     x.pred == y.pred && x.args.iter().zip(y.args.iter()).all(|(&s, &t)| u.unify(st, s, ba, t, bb))
 }
@@ -845,7 +845,7 @@ fn eq_under(st: &Store, u: &Unifier, x: TermId, xb: u8, y: TermId, yb: u8) -> bo
 }
 
 /// `t` (bank `b`) under the unifier, its open variables at `bot`.
-fn ground_under(
+pub(crate) fn ground_under(
     st: &mut Store,
     u: &Unifier,
     t: TermId,
@@ -873,7 +873,7 @@ fn ground_under(
 
 /// Atom `x` (bank `b`) under the unifier, its variables renumbered as in
 /// `Unifier::resolve`.
-fn resolve_atom(
+pub(crate) fn resolve_atom(
     st: &mut Store,
     u: &Unifier,
     x: AtomId,

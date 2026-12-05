@@ -97,6 +97,10 @@ pub struct Options {
     pub unit_weight: u32,
     pub unit_ratio: usize,
     pub unit_neg: bool,
+    /// Epsilon resolution (`eres`, see `crate::eres`): the heaviest clause
+    /// kept.
+    pub eres: bool,
+    pub eres_weight: u32,
 }
 
 /// The form of the proof of a resolution refutation.
@@ -554,6 +558,8 @@ pub struct Search<'a> {
     learned: FxHashSet<TermId>,
     /// `unit`: epsilon resolution on unit lemmas.
     unit: Option<Box<crate::unit::Units>>,
+    /// `eres`: epsilon resolution on clauses.
+    eres: Option<Box<crate::eres::Eres>>,
 }
 
 impl<'a> Search<'a> {
@@ -628,6 +634,7 @@ impl<'a> Search<'a> {
             lemma_result: None,
             learned: FxHashSet::default(),
             unit: None,
+            eres: None,
         }
     }
 
@@ -691,7 +698,7 @@ impl<'a> Search<'a> {
     /// Does this strategy run model rounds? Only those need the activity
     /// records and schemas of the terms (`register_term`).
     fn model_guided(&self) -> bool {
-        !self.opts.ground && !self.opts.unit && (self.opts.mix || !self.opts.resolution)
+        !self.opts.ground && !self.opts.unit && !self.opts.eres && (self.opts.mix || !self.opts.resolution)
     }
 
     fn register_term(&mut self, t: TermId) {
@@ -1609,6 +1616,54 @@ impl<'a> Search<'a> {
         true
     }
 
+    /// Epsilon resolution on clauses (`eres`). Refused if the lifted
+    /// formulas do not match the input formulas.
+    pub fn set_eres(&mut self, lifted: Vec<Lifted>) -> bool {
+        if lifted.len() != self.inputs.len() || lifted.iter().zip(self.inputs.iter()).any(|(l, i)| l.orig != i.form) {
+            return false;
+        }
+        let e = crate::eres::Eres::new(self.st, &lifted, self.bot, self.opts.eres_weight);
+        self.gvars = lifted.into_iter().map(|l| l.gvars).collect();
+        self.eres = Some(Box::new(e));
+        true
+    }
+
+    pub fn eres_stats(&self) -> Option<String> {
+        self.eres.as_ref().map(|u| format!("{:?}", u.stats))
+    }
+
+    /// A slice of `eres`, as `unit_step`.
+    fn eres_step(&mut self) -> Step {
+        if self.expired() {
+            return Step::Done(Outcome::Timeout);
+        }
+        self.stats.rounds += 1;
+        let slice = Instant::now() + std::time::Duration::from_millis(20);
+        let until = self.opts.deadline.map_or(slice, |d| d.min(slice));
+        let st = &mut *self.st;
+        let e = self.eres.as_mut().unwrap();
+        match e.step(st, until) {
+            crate::eres::EStatus::Running => Step::Continue,
+            crate::eres::EStatus::Saturated => Step::Stopped,
+            crate::eres::EStatus::Refuted(pairs) => {
+                for (e, t) in pairs {
+                    self.add_instance(e, t);
+                }
+                let t0 = Instant::now();
+                let r = self.sat.solve();
+                self.stats.sat_ms += t0.elapsed().as_millis();
+                match r {
+                    Some(false) => Step::Done(Outcome::Proved),
+                    None => Step::Done(Outcome::Timeout),
+                    Some(true) => {
+                        eprintln!("% eres: refutation, but its critical instances are satisfiable (a bug)");
+                        Step::Stopped
+                    }
+                }
+            }
+        }
+    }
+
     pub fn unit_stats(&self) -> Option<String> {
         self.unit.as_ref().map(|u| format!("{:?}", u.stats))
     }
@@ -2123,6 +2178,9 @@ impl<'a> Search<'a> {
         }
         if self.unit.is_some() {
             return self.unit_step();
+        }
+        if self.eres.is_some() {
+            return self.eres_step();
         }
         if self.res.is_some() && !self.opts.mix {
             return self.res_step();
