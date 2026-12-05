@@ -3,7 +3,9 @@
 //! a stored list keeps its identity (numbered in order of first
 //! occurrence), and retrieval checks that a repeated variable meets equal
 //! subterms of the query. Every item found is a generalization of the
-//! query, with no matching left to the caller.
+//! query, with no matching left to the caller. Instances are retrieved
+//! too: a variable of the query skips one stored term, and a repeated one
+//! must meet the same keys again.
 
 use crate::store::{Store, TermId, TermNode};
 
@@ -150,6 +152,107 @@ impl PDTree {
         self.any_generalization_by(st, args, 0, &|t, b| (t, b), found)
     }
 
+    /// Every item stored under an instance of `args` (whose variables are
+    /// numbered `0..`), into `out`.
+    pub fn instances(&self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
+        let mut q = Vec::new();
+        let mut vmap = Vec::new();
+        for &a in args {
+            pattern(st, a, &mut q, &mut vmap);
+        }
+        let mut qbind: Vec<Option<(u32, u32)>> = vec![None; vmap.len()];
+        self.inst(st, 0, &q, 0, &mut qbind, &mut Vec::new(), out);
+    }
+
+    /// The query from position `i` on, at node `n`. A query variable is
+    /// bound to the keys of a stored term, kept in `buf` (start, length):
+    /// the keys of the terms skipped so far, a stack.
+    #[allow(clippy::too_many_arguments)]
+    fn inst(
+        &self,
+        st: &Store,
+        n: u32,
+        q: &[u32],
+        i: usize,
+        qbind: &mut Vec<Option<(u32, u32)>>,
+        buf: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        let node = &self.nodes[n as usize];
+        if i == q.len() {
+            out.extend_from_slice(&node.items);
+            return;
+        }
+        let key = q[i];
+        if key & VAR == 0 {
+            // a symbol of the query: the same symbol stored (a stored
+            // variable here would be more general)
+            if let Ok(x) = node.keys.binary_search(&key) {
+                self.inst(st, node.kids[x], q, i + 1, qbind, buf, out);
+            }
+            return;
+        }
+        let k = (key & !VAR) as usize;
+        if let Some((s, l)) = qbind[k] {
+            // a repeated variable: the keys of its first term again
+            if let Some(m) = self.follow(n, &buf[s as usize..(s + l) as usize]) {
+                self.inst(st, m, q, i + 1, qbind, buf, out);
+            }
+        } else {
+            // its first occurrence: any one stored term
+            let start = buf.len() as u32;
+            self.skip(st, n, 1, (start, k), q, i, qbind, buf, out);
+            qbind[k] = None;
+        }
+    }
+
+    /// `need` stored terms below `n`, their keys pushed on `buf`; then
+    /// query variable `var.1` stands for the keys from `var.0` on, and the
+    /// query goes on after position `i`.
+    #[allow(clippy::too_many_arguments)]
+    fn skip(
+        &self,
+        st: &Store,
+        n: u32,
+        need: usize,
+        var: (u32, usize),
+        q: &[u32],
+        i: usize,
+        qbind: &mut Vec<Option<(u32, u32)>>,
+        buf: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        if need == 0 {
+            qbind[var.1] = Some((var.0, buf.len() as u32 - var.0));
+            self.inst(st, n, q, i + 1, qbind, buf, out);
+            return;
+        }
+        let node = &self.nodes[n as usize];
+        for &(k, child) in &node.vars {
+            buf.push(VAR | k);
+            self.skip(st, child, need - 1, var, q, i, qbind, buf, out);
+            buf.pop();
+        }
+        for (x, &f) in node.keys.iter().enumerate() {
+            buf.push(f);
+            self.skip(st, node.kids[x], need - 1 + st.syms[f as usize].arity as usize, var, q, i, qbind, buf, out);
+            buf.pop();
+        }
+    }
+
+    /// The node reached from `n` by the keys `seq`, if any.
+    fn follow(&self, mut n: u32, seq: &[u32]) -> Option<u32> {
+        for &key in seq {
+            let node = &self.nodes[n as usize];
+            n = if key & VAR != 0 {
+                node.vars.iter().find(|&&(k, _)| k == key & !VAR).map(|&(_, c)| c)?
+            } else {
+                node.kids[node.keys.binary_search(&key).ok()?]
+            };
+        }
+        Some(n)
+    }
+
     /// Are the query subterms at positions `i` and `j` equal?
     fn same(&self, i: u32, j: u32) -> bool {
         let (i, j) = (i as usize, j as usize);
@@ -234,5 +337,33 @@ mod tests {
         assert_eq!(all(&mut t, fa_b), vec![1, 3]);
         assert_eq!(all(&mut t, fyy), vec![1, 2, 3]); // query variables are constants
         assert_eq!(all(&mut t, fxy), vec![1, 3]);
+        let fxa = st.app(f, vec![x, a]);
+        // three occurrences of one variable: h(X,X,X) against h(a,a,b)
+        let h3 = st.sym("h3", 3, false);
+        let hxxx = st.app(h3, vec![x, x, x]);
+        let haab = st.app(h3, vec![a, a, b]);
+        let haaa = st.app(h3, vec![a, a, a]);
+        let inst = |t: &PDTree, q: TermId| {
+            let mut out = Vec::new();
+            t.instances(&st, &[q], &mut out);
+            out.sort();
+            out
+        };
+        let mut u = PDTree::new();
+        u.insert(&st, &[fga_a], 1); // f(g(a),a)
+        u.insert(&st, &[fa_a], 2); // f(a,a)
+        u.insert(&st, &[fa_b], 3); // f(a,b)
+        u.insert(&st, &[fyy], 4); // f(Y,Y)
+        u.insert(&st, &[fxy], 5); // f(X,Y)
+        u.insert(&st, &[ga], 6); // g(a)
+        assert_eq!(inst(&u, fxy), vec![1, 2, 3, 4, 5]);
+        assert_eq!(inst(&u, fxx), vec![2, 4]); // equal arguments only
+        assert_eq!(inst(&u, fa_a), vec![2]);
+        assert_eq!(inst(&u, x), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(inst(&u, fxa), vec![1, 2]);
+        let mut w = PDTree::new();
+        w.insert(&st, &[haab], 1);
+        w.insert(&st, &[haaa], 2);
+        assert_eq!(inst(&w, hxxx), vec![2]);
     }
 }

@@ -558,12 +558,11 @@ impl Units {
         let pred = st.atoms[a as usize].pred;
         let fp = index::fingerprint(st, &st.atoms[a as usize].args);
         // retire the active facts that `g` subsumes
-        if let Some(ix) = self.index.get(&(pred, v)) {
+        if let Some(dt) = self.gens.get(&(pred, v)) {
             let mut cands = Vec::new();
-            ix.unifiable(&fp, &mut cands);
-            let gn = self.facts[g as usize].nvars;
+            dt.instances(st, &st.atoms[a as usize].args, &mut cands);
             for f in cands {
-                if !self.facts[f as usize].dead && match_atoms(st, a, gn, self.facts[f as usize].atom) {
+                if !self.facts[f as usize].dead {
                     self.facts[f as usize].dead = true;
                     self.stats.retired += 1;
                 }
@@ -994,33 +993,6 @@ fn term_weight_under(st: &Store, u: &Unifier, t: TermId, b: u8, limit: u32) -> u
 pub(crate) fn unify_atoms(st: &Store, u: &mut Unifier, a: AtomId, ba: u8, b: AtomId, bb: u8) -> bool {
     let (x, y) = (&st.atoms[a as usize], &st.atoms[b as usize]);
     x.pred == y.pred && x.args.iter().zip(y.args.iter()).all(|(&s, &t)| u.unify(st, s, ba, t, bb))
-}
-
-/// Is atom `b` an instance of atom `a` (with `n` variables)? The variables
-/// of `b` are constants here.
-fn match_atoms(st: &Store, a: AtomId, n: u32, b: AtomId) -> bool {
-    let mut bind: Vec<Option<TermId>> = vec![None; n as usize];
-    let (x, y) = (&st.atoms[a as usize], &st.atoms[b as usize]);
-    x.pred == y.pred && x.args.iter().zip(y.args.iter()).all(|(&p, &t)| match_term(st, p, t, &mut bind))
-}
-
-fn match_term(st: &Store, p: TermId, t: TermId, bind: &mut [Option<TermId>]) -> bool {
-    if st.terms[p as usize].ground {
-        return p == t;
-    }
-    match &st.terms[p as usize].node {
-        TermNode::Var(v) => match bind[*v as usize] {
-            Some(x) => x == t,
-            None => {
-                bind[*v as usize] = Some(t);
-                true
-            }
-        },
-        TermNode::App(f, ps) => match &st.terms[t as usize].node {
-            TermNode::App(g, ts) if f == g => ps.iter().zip(ts.iter()).all(|(&p, &t)| match_term(st, p, t, bind)),
-            _ => false,
-        },
-    }
 }
 
 /// `t` (bank `b`) under the unifier, its open variables at `bot`.
