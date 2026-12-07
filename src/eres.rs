@@ -25,9 +25,9 @@
 //! heaviest; a clause without resolves and factors only on its maximal
 //! literals. Without selection (`nosel`), every clause resolves and factors
 //! on its maximal literals: on Horn rules whose head is the largest
-//! literal, that chains backward from the goal. This is complete (ordered resolution with selection), up to
-//! the weight bound. Given-clause loop as in `res`: the input clauses
-//! first, then in every nine picks the oldest clause once, the lightest
+//! literal, that chains backward from the goal. This is complete
+//! (ordered resolution with selection), up to the weight bound. The
+//! given-clause loop takes the input clauses first, then in every nine picks the oldest clause once, the lightest
 //! negative clause four times, the lightest other clause four times.
 //! Forward subsumption against every kept clause, the last subsumers
 //! first. A new clause of at most six literals asks perfect discrimination

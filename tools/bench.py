@@ -8,15 +8,14 @@ rating is above 0 (by default). Ctrl-C any time: the same command resumes.
   tools/bench.py --equality              the problems with equality instead
   tools/bench.py --list                  count the problems, run nothing
 
-Each problem runs in its own systemd scope capped at --mem. Results go to
-~/work/epic-bench/<settings>/: results.csv, and one output file per problem.
+The TPTP library is at --tptp, or $TPTP. Each problem runs in its own systemd scope capped at --mem. Results go to
+bench-results/<settings>/: results.csv, and one output file per problem.
 """
 import argparse, csv, os, re, shutil, subprocess, sys, threading, time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-HOME = Path.home()
 REPO = Path(__file__).resolve().parent.parent
 GOOD = {"Theorem", "Unsatisfiable", "ContradictoryAxioms"}
 BAD = {"CounterSatisfiable", "Satisfiable"}
@@ -56,7 +55,7 @@ def problems(a):
 
 def run(a, epic, out, p):
     cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={a.mem}", "-p", "MemorySwapMax=0",
-           str(epic), "-t", str(a.time), "--no-proof", "-v", "--strategies", a.strategies,
+           str(epic), "-t", str(a.time), *([] if a.proofs else ["--no-proof"]), "-v", "--strategies", a.strategies,
            "--tptp-root", str(a.tptp), str(p)]
     log = out / "out" / (p.stem + ".out")
     t = time.time()
@@ -123,10 +122,13 @@ def main():
     ap.add_argument("--equality", action="store_true", help="the problems with equality instead")
     ap.add_argument("--limit", type=int, help="only this many, evenly spread over the ratings")
     ap.add_argument("--out", type=Path, help="results folder")
-    ap.add_argument("--tptp", type=Path, default=HOME / "work/TPTP-v10.0.0")
+    ap.add_argument("--tptp", type=Path, default=os.environ.get("TPTP"), help="the TPTP library (default $TPTP)")
+    ap.add_argument("--proofs", action="store_true", help="print the proofs to the output files")
     ap.add_argument("--list", action="store_true", help="count the problems and stop")
     a = ap.parse_args()
 
+    if not a.tptp or not (a.tptp / "Problems").is_dir():
+        ap.error("no TPTP library: give --tptp DIR, or set TPTP")
     ps = problems(a)
     if a.list:
         for k, v in sorted(Counter("_".join(s.split("_")[:3]) for _, s, _ in ps).items()):
@@ -136,8 +138,8 @@ def main():
 
     git = lambda *x: subprocess.run(["git", "-C", str(REPO), *x], capture_output=True, text=True).stdout.strip()
     commit = git("rev-parse", "--short", "HEAD") + ("-dirty" if git("status", "--porcelain", "src") else "")
-    name = f"{commit}-{a.strategies.replace(',', '_').replace(':', '-')}-{a.time}s-{a.mem}-j{a.jobs}{'-eq' if a.equality else ''}"
-    out = (a.out or HOME / "work/epic-bench" / name).resolve()
+    name = f"{commit}-{a.strategies.replace(',', '_').replace(':', '-')}-{a.time}s-{a.mem}-j{a.jobs}{'-eq' if a.equality else ''}{'-proofs' if a.proofs else ''}"
+    out = (a.out or REPO / "bench-results" / name).resolve()
     (out / "out").mkdir(parents=True, exist_ok=True)
     epic = out / "epic"  # a copy: rebuilding meanwhile changes nothing
     if not epic.exists():
