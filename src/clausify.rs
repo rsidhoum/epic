@@ -1,0 +1,323 @@
+//! The clausal form of lifted input formulas, for `eres`.
+
+use crate::store::{AtomId, FId, FNode, Store, SymId, TermId, TermNode};
+use crate::translate::Lifted;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// A literal: an atom and its sign (`true` is positive).
+pub type Lit = (AtomId, bool);
+
+/// A clause of the clausal form of a lifted input formula, its variables
+/// numbered `0..nvars` in order of occurrence: variable `k` is the lifted
+/// variable `vmap[k]` of its input formula.
+pub struct InputClause {
+    pub lits: Vec<Lit>,
+    pub nvars: u32,
+    pub vmap: Box<[u32]>,
+}
+
+/// The definitions of the atoms `$defN(vars)` that the clausal form
+/// introduces: by predicate, the variables and the formula it stands for.
+pub type Defs = FxHashMap<SymId, (Box<[u32]>, FId)>;
+
+/// The clauses of the lifted input formulas, with the definitions of the
+/// atoms they introduce, numbered from `$def{start}` on; also the number
+/// after the last one.
+pub fn clausify_from(st: &mut Store, inputs: &[Lifted], start: usize) -> (Vec<InputClause>, Defs, usize) {
+    let mut defs = start;
+    let mut all = Vec::new();
+    let mut bodies = Defs::default();
+    for l in inputs {
+        let mut cnf = Cnf { st, defs, extra: Vec::new(), bodies: &mut bodies };
+        let mut cs = cnf.clauses(l.lifted, true);
+        cs.extend(std::mem::take(&mut cnf.extra));
+        defs = cnf.defs;
+        for c in cs {
+            // number the variables in order of occurrence
+            let mut vars = Vec::new();
+            let mut seen = FxHashSet::default();
+            for &(a, _) in &c {
+                for &t in st.atoms[a as usize].args.clone().iter() {
+                    collect_vars(st, t, &mut vars, &mut seen);
+                }
+            }
+            // (substitution is simultaneous: no capture)
+            let targets: Vec<TermId> = (0..vars.len() as u32).map(|k| st.var(k)).collect();
+            let map: FxHashMap<u32, TermId> =
+                vars.iter().zip(targets.iter()).map(|(&v, &t)| (v, t)).collect();
+            let env = |v: u32| map.get(&v).copied();
+            let mut memo = FxHashMap::default();
+            let lits: Vec<Lit> = c.into_iter().map(|(a, s)| (st.subst_atom(a, &env, &mut memo), s)).collect();
+            all.push(InputClause { lits, nvars: vars.len() as u32, vmap: vars.into_boxed_slice() });
+        }
+    }
+    (all, bodies, defs)
+}
+
+/// `f` with every atom `$defN(args)` replaced by what it stands for.
+pub fn expand_defs(st: &mut Store, defs: &Defs, f: FId, memo: &mut FxHashMap<FId, FId>) -> FId {
+    if defs.is_empty() {
+        return f;
+    }
+    if let Some(&r) = memo.get(&f) {
+        return r;
+    }
+    let r = match st.forms[f as usize].clone() {
+        FNode::True | FNode::False => f,
+        FNode::Atom(a) => match defs.get(&st.atoms[a as usize].pred) {
+            None => f,
+            Some((vars, body)) => {
+                let args = st.atoms[a as usize].args.clone();
+                let map: FxHashMap<u32, TermId> = vars.iter().copied().zip(args.iter().copied()).collect();
+                let env = |v: u32| map.get(&v).copied();
+                let inst = st.subst_form(*body, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
+                expand_defs(st, defs, inst, memo)
+            }
+        },
+        FNode::Not(a) => {
+            let x = expand_defs(st, defs, a, memo);
+            st.f_not(x)
+        }
+        FNode::And(xs) | FNode::Or(xs) => {
+            let ys: Vec<FId> = xs.iter().map(|&x| expand_defs(st, defs, x, memo)).collect();
+            if matches!(st.forms[f as usize], FNode::And(_)) { st.f_and(ys) } else { st.f_or(ys) }
+        }
+        FNode::Imp(a, b) => {
+            let (x, y) = (expand_defs(st, defs, a, memo), expand_defs(st, defs, b, memo));
+            st.f_imp(x, y)
+        }
+        FNode::Iff(a, b) => {
+            let (x, y) = (expand_defs(st, defs, a, memo), expand_defs(st, defs, b, memo));
+            st.f_iff(x, y)
+        }
+    };
+    memo.insert(f, r);
+    r
+}
+
+/// The disjunction of the literals.
+pub fn clause_form(st: &mut Store, lits: &[Lit]) -> FId {
+    let ls: Vec<FId> = lits
+        .iter()
+        .map(|&(a, s)| {
+            let x = st.f_atom(a);
+            if s { x } else { st.f_not(x) }
+        })
+        .collect();
+    st.f_or(ls)
+}
+
+/// Clause sets above this size are named by a definition when they would be
+/// multiplied out.
+const NAME_ABOVE: usize = 16;
+
+struct Cnf<'a> {
+    st: &'a mut Store,
+    defs: usize,
+    /// Definition clauses produced on the way.
+    extra: Vec<Vec<Lit>>,
+    /// What each definition stands for.
+    bodies: &'a mut Defs,
+}
+
+impl<'a> Cnf<'a> {
+    fn clauses(&mut self, f: FId, pos: bool) -> Vec<Vec<Lit>> {
+        match self.st.forms[f as usize].clone() {
+            FNode::True => {
+                if pos {
+                    vec![]
+                } else {
+                    vec![vec![]]
+                }
+            }
+            FNode::False => {
+                if pos {
+                    vec![vec![]]
+                } else {
+                    vec![]
+                }
+            }
+            FNode::Atom(a) => vec![vec![(a, pos)]],
+            FNode::Not(a) => self.clauses(a, !pos),
+            FNode::And(xs) => {
+                if pos {
+                    xs.iter().flat_map(|&x| self.clauses(x, true)).collect()
+                } else {
+                    self.product(xs.iter().map(|&x| (x, false)).collect())
+                }
+            }
+            FNode::Or(xs) => {
+                if pos {
+                    self.product(xs.iter().map(|&x| (x, true)).collect())
+                } else {
+                    xs.iter().flat_map(|&x| self.clauses(x, false)).collect()
+                }
+            }
+            FNode::Imp(a, b) => {
+                if pos {
+                    self.product(vec![(a, false), (b, true)])
+                } else {
+                    let mut v = self.clauses(a, true);
+                    v.extend(self.clauses(b, false));
+                    v
+                }
+            }
+            FNode::Iff(a, b) => {
+                // not produced by `lift`, but harmless
+                let (na, nb) = (self.st.f_not(a), self.st.f_not(b));
+                let x = self.st.f_or(vec![na, b]);
+                let y = self.st.f_or(vec![a, nb]);
+                let g = self.st.f_and(vec![x, y]);
+                self.clauses(g, pos)
+            }
+        }
+    }
+
+    /// The clauses of a disjunction of the parts (formula, polarity).
+    fn product(&mut self, parts: Vec<(FId, bool)>) -> Vec<Vec<Lit>> {
+        let mut acc: Vec<Vec<Lit>> = vec![vec![]];
+        for (f, pos) in parts {
+            let mut cs = self.clauses(f, pos);
+            if cs.is_empty() {
+                return vec![]; // a true disjunct
+            }
+            if acc.len() * cs.len() > NAME_ABOVE && cs.len() > 1 {
+                cs = vec![vec![self.name(cs)]];
+            }
+            if acc.len() * cs.len() > NAME_ABOVE && acc.len() > 1 {
+                acc = vec![vec![self.name(acc)]];
+            }
+            let mut next = Vec::with_capacity(acc.len() * cs.len());
+            for a in &acc {
+                for c in &cs {
+                    let mut x = a.clone();
+                    x.extend_from_slice(c);
+                    next.push(x);
+                }
+            }
+            acc = next;
+        }
+        acc
+    }
+
+    /// A new atom `d(vars)` that implies the conjunction of `cs`.
+    fn name(&mut self, cs: Vec<Vec<Lit>>) -> Lit {
+        let mut vars = Vec::new();
+        let mut seen = FxHashSet::default();
+        for c in &cs {
+            for &(a, _) in c {
+                for &t in self.st.atoms[a as usize].args.clone().iter() {
+                    collect_vars(self.st, t, &mut vars, &mut seen);
+                }
+            }
+        }
+        let p = self.st.sym(&format!("$def{}", self.defs), vars.len() as u32, true);
+        self.defs += 1;
+        let conj: Vec<FId> = cs.iter().map(|c| clause_form(self.st, c)).collect();
+        let body = self.st.f_and(conj);
+        self.bodies.insert(p, (vars.clone().into_boxed_slice(), body));
+        let args: Vec<TermId> = vars.iter().map(|&v| self.st.var(v)).collect();
+        let d = self.st.atom(p, args);
+        for mut c in cs {
+            c.push((d, false));
+            self.extra.push(c);
+        }
+        (d, true)
+    }
+}
+
+fn collect_vars(st: &Store, t: TermId, out: &mut Vec<u32>, seen: &mut FxHashSet<TermId>) {
+    if st.is_ground(t) || !seen.insert(t) {
+        return;
+    }
+    match &st.terms[t as usize].node {
+        TermNode::Var(v) => {
+            if !out.contains(v) {
+                out.push(*v)
+            }
+        }
+        TermNode::App(_, args) => {
+            for &a in args.iter() {
+                collect_vars(st, a, out, seen);
+            }
+        }
+    }
+}
+
+/// The clauses of `f` (of `~f` if not `pos`) by distribution, literals as
+/// (atom, sign), without tautologies; None if there are more than `max`.
+pub fn distribute(st: &Store, f: FId, pos: bool, max: usize) -> Option<Vec<Vec<Lit>>> {
+    let concat = |xs: &[FId], p: bool| -> Option<Vec<Vec<Lit>>> {
+        let mut out = Vec::new();
+        for &x in xs {
+            out.extend(distribute(st, x, p, max)?);
+            if out.len() > max {
+                return None;
+            }
+        }
+        Some(out)
+    };
+    let product = |xs: &[(FId, bool)]| -> Option<Vec<Vec<Lit>>> {
+        let mut acc: Vec<Vec<Lit>> = vec![Vec::new()];
+        for &(x, p) in xs {
+            let cs = distribute(st, x, p, max)?;
+            let mut next = Vec::new();
+            for a in &acc {
+                for c in &cs {
+                    let mut d = a.clone();
+                    d.extend(c.iter().copied());
+                    d.sort_unstable();
+                    d.dedup();
+                    if d.windows(2).any(|w| w[0].0 == w[1].0) {
+                        continue; // a tautology: an atom with both signs
+                    }
+                    next.push(d);
+                    if next.len() > max {
+                        return None;
+                    }
+                }
+            }
+            acc = next;
+        }
+        Some(acc)
+    };
+    match &st.forms[f as usize] {
+        FNode::True => Some(if pos { Vec::new() } else { vec![Vec::new()] }),
+        FNode::False => Some(if pos { vec![Vec::new()] } else { Vec::new() }),
+        FNode::Atom(a) => Some(vec![vec![(*a, pos)]]),
+        FNode::Not(x) => distribute(st, *x, !pos, max),
+        FNode::And(xs) => {
+            if pos {
+                concat(xs, true)
+            } else {
+                product(&xs.iter().map(|&x| (x, false)).collect::<Vec<_>>())
+            }
+        }
+        FNode::Or(xs) => {
+            if pos {
+                product(&xs.iter().map(|&x| (x, true)).collect::<Vec<_>>())
+            } else {
+                concat(xs, false)
+            }
+        }
+        FNode::Imp(a, b) => {
+            if pos {
+                product(&[(*a, false), (*b, true)])
+            } else {
+                let mut out = distribute(st, *a, true, max)?;
+                out.extend(distribute(st, *b, false, max)?);
+                (out.len() <= max).then_some(out)
+            }
+        }
+        FNode::Iff(a, b) => {
+            let (x, y) = if pos {
+                (product(&[(*a, false), (*b, true)])?, product(&[(*a, true), (*b, false)])?)
+            } else {
+                (product(&[(*a, true), (*b, true)])?, product(&[(*a, false), (*b, false)])?)
+            };
+            let mut out = x;
+            out.extend(y);
+            (out.len() <= max).then_some(out)
+        }
+    }
+}

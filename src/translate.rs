@@ -10,7 +10,7 @@
 //! term behaves like a Skolem term that never needs critical instances.
 
 use crate::store::{FId, Store, TermId};
-use crate::tptp::{PForm, PTerm, Role, Statement};
+use crate::tptp::{PForm, PTerm, Role, Statement, free_vars, has_eps};
 
 pub struct Input {
     pub role: Role,
@@ -34,8 +34,6 @@ pub struct Lifted {
     /// Those free variables, outer ones first, each with the epsilon term it
     /// stands for in `orig` (in which outer variables are free).
     pub gvars: Vec<(u32, TermId)>,
-    /// From the conjecture or a negated conjecture: the set of support.
-    pub goal: bool,
 }
 
 pub struct Translator<'a> {
@@ -45,6 +43,9 @@ pub struct Translator<'a> {
     /// Types translated with existential force so far (see `Input::choice`).
     choice: Vec<u32>,
 }
+
+/// `Lifted::orig`, `lifted` and `gvars`.
+type LiftedForm = (FId, FId, Vec<(u32, TermId)>);
 
 /// Polarity in the refutation set: 1 asserted, -1 denied, 0 both.
 type Pol = i8;
@@ -119,11 +120,7 @@ impl<'a> Translator<'a> {
                 for x in xs {
                     ys.push(self.form(x, pol)?);
                 }
-                if matches!(f, PForm::And(_)) {
-                    self.st.f_and(ys)
-                } else {
-                    self.st.f_or(ys)
-                }
+                if matches!(f, PForm::And(_)) { self.st.f_and(ys) } else { self.st.f_or(ys) }
             }
             PForm::Imp(a, b) => {
                 let x = self.form(a, -pol)?;
@@ -165,7 +162,7 @@ impl<'a> Translator<'a> {
     /// `(orig, lifted, gvars)` of `f` (see `Lifted`), where `opol` is the
     /// polarity used for the original translation (0 under an equivalence)
     /// and `lpol` the definite polarity of this copy.
-    fn lift(&mut self, f: &PForm, opol: Pol, lpol: Pol) -> Result<(FId, FId, Vec<(u32, TermId)>), String> {
+    fn lift(&mut self, f: &PForm, opol: Pol, lpol: Pol) -> Result<LiftedForm, String> {
         Ok(match f {
             PForm::True => (Store::TRUE, Store::TRUE, Vec::new()),
             PForm::False => (Store::FALSE, Store::FALSE, Vec::new()),
@@ -259,7 +256,7 @@ impl<'a> Translator<'a> {
 pub fn lift(st: &mut Store, statements: &[Statement]) -> Result<Vec<Lifted>, String> {
     let mut out = Vec::new();
     let mut tr = Translator::new(st);
-    let mut conjectures: Vec<(FId, FId, Vec<(u32, TermId)>)> = Vec::new();
+    let mut conjectures: Vec<LiftedForm> = Vec::new();
     for s in statements {
         let mut fv = Vec::new();
         free_vars(&s.form, &mut Vec::new(), &mut fv);
@@ -268,7 +265,7 @@ pub fn lift(st: &mut Store, statements: &[Statement]) -> Result<Vec<Lifted>, Str
             conjectures.push(tr.lift(&closed, -1, -1)?);
         } else {
             let (orig, lifted, gvars) = tr.lift(&closed, 1, 1)?;
-            out.push(Lifted { orig, lifted, gvars, goal: s.role == Role::NegatedConjecture });
+            out.push(Lifted { orig, lifted, gvars });
         }
     }
     if !conjectures.is_empty() {
@@ -277,68 +274,9 @@ pub fn lift(st: &mut Store, statements: &[Statement]) -> Result<Vec<Lifted>, Str
         let all = tr.st.f_and(conjectures.iter().map(|c| c.1).collect());
         let lifted = tr.st.f_not(all);
         let gvars = conjectures.into_iter().flat_map(|c| c.2).collect();
-        out.push(Lifted { orig, lifted, gvars, goal: true });
+        out.push(Lifted { orig, lifted, gvars });
     }
     Ok(out)
-}
-
-fn has_eps_term(t: &PTerm) -> bool {
-    match t {
-        PTerm::Var(_) => false,
-        PTerm::App(_, args) => args.iter().any(has_eps_term),
-        PTerm::Eps(..) => true,
-    }
-}
-
-pub fn has_eps(f: &PForm) -> bool {
-    match f {
-        PForm::True | PForm::False => false,
-        PForm::Atom(_, args) => args.iter().any(has_eps_term),
-        PForm::Eq(a, b) => has_eps_term(a) || has_eps_term(b),
-        PForm::Not(a) => has_eps(a),
-        PForm::And(xs) | PForm::Or(xs) => xs.iter().any(has_eps),
-        PForm::Imp(a, b) | PForm::Iff(a, b) => has_eps(a) || has_eps(b),
-        PForm::Forall(_, b) | PForm::Exists(_, b) => has_eps(b),
-    }
-}
-
-fn free_vars_term(t: &PTerm, bound: &mut Vec<String>, out: &mut Vec<String>) {
-    match t {
-        PTerm::Var(v) => {
-            if !bound.contains(v) && !out.contains(v) {
-                out.push(v.clone());
-            }
-        }
-        PTerm::App(_, args) => args.iter().for_each(|a| free_vars_term(a, bound, out)),
-        PTerm::Eps(x, body) => {
-            bound.push(x.clone());
-            free_vars(body, bound, out);
-            bound.pop();
-        }
-    }
-}
-
-fn free_vars(f: &PForm, bound: &mut Vec<String>, out: &mut Vec<String>) {
-    match f {
-        PForm::True | PForm::False => {}
-        PForm::Atom(_, args) => args.iter().for_each(|a| free_vars_term(a, bound, out)),
-        PForm::Eq(a, b) => {
-            free_vars_term(a, bound, out);
-            free_vars_term(b, bound, out);
-        }
-        PForm::Not(a) => free_vars(a, bound, out),
-        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| free_vars(x, bound, out)),
-        PForm::Imp(a, b) | PForm::Iff(a, b) => {
-            free_vars(a, bound, out);
-            free_vars(b, bound, out);
-        }
-        PForm::Forall(vs, b) | PForm::Exists(vs, b) => {
-            let n = bound.len();
-            bound.extend(vs.iter().cloned());
-            free_vars(b, bound, out);
-            bound.truncate(n);
-        }
-    }
 }
 
 fn sorted(mut v: Vec<u32>) -> Vec<u32> {
@@ -349,9 +287,8 @@ fn sorted(mut v: Vec<u32>) -> Vec<u32> {
 
 /// Translate the statements into the refutation set. Free variables are
 /// universally closed (this is the meaning of CNF clauses).
-pub fn translate(st: &mut Store, statements: &[Statement]) -> Result<(Vec<Input>, bool), String> {
+pub fn translate(st: &mut Store, statements: &[Statement]) -> Result<Vec<Input>, String> {
     let mut inputs = Vec::new();
-    let mut has_conjecture = false;
     // epsilon terms in the input are identified as in the epsilon calculus,
     // which needs one parameter per occurrence (see `store`)
     st.per_occurrence = statements.iter().any(|s| has_eps(&s.form));
@@ -364,7 +301,6 @@ pub fn translate(st: &mut Store, statements: &[Statement]) -> Result<(Vec<Input>
         let closed = if fv.is_empty() { s.form.clone() } else { PForm::Forall(fv, Box::new(s.form.clone())) };
         tr.choice.clear();
         if s.role == Role::Conjecture {
-            has_conjecture = true;
             let f = tr.form(&closed, -1).map_err(|e| format!("{}: {}", s.name, e))?;
             conjectures.push((i, f));
             conj_choice.append(&mut tr.choice);
@@ -382,5 +318,5 @@ pub fn translate(st: &mut Store, statements: &[Statement]) -> Result<(Vec<Input>
         let sources = conjectures.iter().map(|c| c.0).collect();
         inputs.push(Input { role: Role::Conjecture, form, sources, choice: sorted(conj_choice) });
     }
-    Ok((inputs, has_conjecture))
+    Ok(inputs)
 }

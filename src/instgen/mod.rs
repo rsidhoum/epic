@@ -1,0 +1,520 @@
+//! `fifo` and `cost`: model-guided instance generation, in the style of
+//! Inst-Gen but over epsilon terms.
+//!
+//! The SAT problem holds the translated refutation set and the critical
+//! instances found so far. Given a propositional model M, a closed epsilon
+//! term `e = eps x. A` is *active* when `A(e)` is false in M: then every
+//! critical instance `A(t) => A(e)` demands `~A(t)`, so M relies on
+//! `forall x. ~A(x)`.
+//!
+//! Each such term is the root of a *schema*: the atoms of `A`, where `x`
+//! becomes the variable `V0` and every nested epsilon term that depends on
+//! the variables and may itself need instances becomes a further variable.
+//!
+//! An *instance* of a schema is a substitution of its variables by terms
+//! that may still contain variables. Every instance is represented in the
+//! SAT problem by its grounding with the designated closed term `bot`, as a
+//! chain of critical formulas. Whether a nested epsilon term currently acts
+//! as a universal quantifier (it is active, so its variable is kept) or as a
+//! witness (it is not, so the variable is put back to the nested term)
+//! depends on M: this gives the *variants* of an instance.
+//!
+//! For the current variant of an instance of an active schema we *select*
+//! literals that justify its matrix in M; so we do for the input formulas
+//! and for the bodies of the terms that are not active (those are
+//! witnesses). A *conflict* is a pair of selected literals of opposite sign
+//! that unify, and asks for a more specific instance. Which literals unify
+//! is computed once, when a literal is first met. Each round looks only at
+//! literals that are newly selected (or selected by a new instance), and
+//! each (instance, literal, partner) triple is recorded once, as a pending
+//! conflict in a pool. The pool is consumed in batches, alternately the
+//! cheapest and the oldest pending conflict, and a pending conflict is only
+//! turned into an instance when it is taken.
+//!
+//! Without conflicts the search would give up. Before it does, it gives a
+//! schema to the active terms that no instance looks after, and tracks the
+//! activity of every term (normally only roots of blocks, nested terms of
+//! instances and targets of critical instances are tracked); only when that
+//! changes nothing is the search saturated.
+
+mod conflict;
+mod schema;
+mod shape;
+
+use crate::index::fingerprint::Index;
+use crate::refutation::{Pair, Refutation};
+use crate::store::{AtomId, FId, FNode, TermId};
+use crate::strategy::{Outcome, Search, Step};
+use crate::unify::Unifier;
+use conflict::{Lit, Pending};
+use rustc_hash::{FxHashMap, FxHashSet};
+use schema::{Act, Inst, Key, Schema, TypeInfo};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The most instances added per round.
+    pub batch: usize,
+    /// The heaviest witness of a critical formula.
+    pub max_weight: u32,
+    /// Cheapest conflicts taken per oldest one.
+    pub age_ratio: usize,
+    /// Expand queued literals cheapest first (alternating with the oldest,
+    /// as for conflicts), instead of in the order they were selected.
+    pub cheapest_first: bool,
+}
+
+#[derive(Default, Debug)]
+struct Stats {
+    scanned: usize,
+    specialized: usize,
+    unifications: usize,
+}
+
+pub struct InstGen<'a> {
+    r: Refutation<'a>,
+    opts: Options,
+    stats: Stats,
+
+    // Epsilon terms and their schemas (see `schema`).
+    type_info: FxHashMap<u32, TypeInfo>,
+    /// Types whose closed terms head a block of their own (the others only
+    /// occur as generalizable nested terms of another type).
+    root_type: Vec<bool>,
+    acts: Vec<Act>,
+    act_of: FxHashMap<TermId, u32>,
+    schemas: Vec<Schema>,
+    insts: Vec<Inst>,
+    inst_keys: FxHashSet<Key>,
+    /// Nested terms of a schema at its root: generic elements.
+    default_chain: FxHashSet<TermId>,
+    seen_terms: FxHashSet<TermId>,
+    /// The input formulas are being added.
+    initial: bool,
+    /// Set when the fallback has tracked the activity of all terms; new
+    /// terms are tracked as they come from then on.
+    all_tracked: bool,
+
+    // The current model.
+    /// Active terms without a schema.
+    uncovered: Vec<usize>,
+    /// Atoms about the generic element of an active term.
+    generic: Vec<bool>,
+    form_memo: FormMemo,
+
+    // Selected literals and their conflicts (see `conflict`).
+    lits: Vec<Lit>,
+    lit_of: FxHashMap<(AtomId, bool), u32>,
+    /// Literals by predicate and sign, indexed by their fingerprints.
+    lit_index: FxHashMap<(u32, bool), Index>,
+    unifier: Unifier,
+    /// Fresh literals not yet expanded into pending conflicts, by age and
+    /// by cost (a literal is in both; `Lit::queued` says it still waits).
+    queue: VecDeque<u32>,
+    queue_by_cost: BinaryHeap<Reverse<(u32, u32)>>,
+    queue_picks: usize,
+    /// Pending conflicts, `None` once taken; and their numbers by cost.
+    pool: Vec<Option<Pending>>,
+    pool_by_cost: BinaryHeap<Reverse<(u32, usize)>>,
+    /// Those not taken yet.
+    pool_live: usize,
+    /// Where the oldest one is to be looked for.
+    pool_oldest: usize,
+    pool_picks: usize,
+}
+
+/// Values of closed formulas in the current model, valid for one round.
+#[derive(Default)]
+struct FormMemo {
+    stamp: Vec<u32>,
+    val: Vec<bool>,
+    round: u32,
+}
+
+impl FormMemo {
+    fn begin(&mut self, nforms: usize) {
+        self.round += 1;
+        if self.stamp.len() < nforms {
+            self.stamp.resize(nforms, 0);
+            self.val.resize(nforms, false);
+        }
+    }
+
+    fn get(&self, f: FId) -> Option<bool> {
+        (self.stamp.get(f as usize) == Some(&self.round)).then(|| self.val[f as usize])
+    }
+
+    fn set(&mut self, f: FId, v: bool) {
+        let i = f as usize;
+        if i >= self.stamp.len() {
+            self.stamp.resize(i + 1, 0);
+            self.val.resize(i + 1, false);
+        }
+        self.stamp[i] = self.round;
+        self.val[i] = v;
+    }
+}
+
+impl<'a> Search<'a> for InstGen<'a> {
+    fn step(&mut self) -> Step {
+        if self.r.config.expired() {
+            return Step::Done(Outcome::Timeout);
+        }
+        self.round()
+    }
+
+    fn refutation(&mut self) -> &mut Refutation<'a> {
+        &mut self.r
+    }
+
+    fn statistics(&self) -> String {
+        format!(
+            "schemas {} instances {} conflicts {} {:?}",
+            self.schemas.len(),
+            self.insts.len(),
+            self.pool.len(),
+            self.stats
+        )
+    }
+}
+
+impl<'a> InstGen<'a> {
+    pub fn new(r: Refutation<'a>, opts: Options) -> Self {
+        let mut me = InstGen {
+            r,
+            opts,
+            stats: Stats::default(),
+            type_info: FxHashMap::default(),
+            root_type: Vec::new(),
+            acts: Vec::new(),
+            act_of: FxHashMap::default(),
+            schemas: Vec::new(),
+            insts: Vec::new(),
+            inst_keys: FxHashSet::default(),
+            default_chain: FxHashSet::default(),
+            seen_terms: FxHashSet::default(),
+            initial: true,
+            all_tracked: false,
+            uncovered: Vec::new(),
+            generic: Vec::new(),
+            form_memo: FormMemo::default(),
+            lits: Vec::new(),
+            lit_of: FxHashMap::default(),
+            lit_index: FxHashMap::default(),
+            unifier: Unifier::default(),
+            queue: VecDeque::new(),
+            queue_by_cost: BinaryHeap::new(),
+            queue_picks: 0,
+            pool: Vec::new(),
+            pool_by_cost: BinaryHeap::new(),
+            pool_live: 0,
+            pool_oldest: 0,
+            pool_picks: 0,
+        };
+        me.find_root_types();
+        let atoms = me.r.add_inputs();
+        me.register(atoms);
+        me.initial = false;
+        me
+    }
+
+    /// Which types head a block of their own.
+    fn find_root_types(&mut self) {
+        let n = self.r.st.types.len();
+        let (mut lifted, mut opaque) = (vec![false; n], vec![false; n]);
+        for k in 0..n as u32 {
+            if !self.r.st.types[k as usize].gamma {
+                continue;
+            }
+            self.type_info(k);
+            let info = &self.type_info[&k];
+            for &t in &info.nested {
+                let j = self.r.st.eps_type(t).unwrap() as usize;
+                if info.liftable.contains(&t) {
+                    lifted[j] = true;
+                } else {
+                    opaque[j] = true;
+                }
+            }
+        }
+        self.root_type = (0..n).map(|k| !lifted[k] || opaque[k]).collect();
+    }
+
+    /// Add a critical formula to the SAT problem.
+    fn add_critical(&mut self, (e, t): Pair) {
+        if self.r.contains((e, t)) {
+            return;
+        }
+        self.ensure_act(e);
+        let atoms = self.r.add((e, t));
+        self.register(atoms);
+    }
+
+    /// Register the terms of atoms new to the SAT problem.
+    fn register(&mut self, atoms: Vec<AtomId>) {
+        for a in atoms {
+            for &t in self.r.st.atoms[a as usize].args.clone().iter() {
+                self.register_term(t);
+            }
+        }
+    }
+
+    /// One round: a SAT call, then the instances its model asks for.
+    fn round(&mut self) -> Step {
+        self.r.stats.rounds += 1;
+        match self.r.solve() {
+            None => return Step::Done(Outcome::Timeout),
+            Some(false) => return Step::Done(Outcome::Proved),
+            Some(true) => self.r.read_model(),
+        }
+        if self.select_literals() {
+            return Step::Continue;
+        }
+        // the batch starts small and doubles every round up to its limit
+        let batch = self.opts.batch.min(16usize << self.r.stats.rounds.min(20));
+        let want = 2 * batch + 256;
+        self.process_queue(want);
+        let mut added = 0;
+        while added < batch && !self.r.config.expired() {
+            let next = self.pop_pending().or_else(|| {
+                self.process_queue(want);
+                self.pop_pending()
+            });
+            let Some(p) = next else { break };
+            let Some(key) = self.resolve_pending(p) else { continue };
+            let size = (self.r.instances(), self.insts.len());
+            self.add_inst(key);
+            if (self.r.instances(), self.insts.len()) != size {
+                added += 1;
+            }
+        }
+        if added > 0 || self.r.config.expired() || self.widen() {
+            Step::Continue
+        } else {
+            // no conflict left proves nothing: the weight bound and the
+            // selection make this search incomplete
+            Step::Stopped
+        }
+    }
+
+    /// Without conflicts, look at more epsilon terms; false if there are
+    /// none.
+    fn widen(&mut self) -> bool {
+        if !self.uncovered.is_empty() {
+            for i in std::mem::take(&mut self.uncovered) {
+                let Act { term, ty, .. } = self.acts[i];
+                self.add_schema(term, ty, i as u32);
+            }
+            return true;
+        }
+        if self.all_tracked {
+            return false;
+        }
+        self.all_tracked = true;
+        let n = self.acts.len();
+        let terms: Vec<TermId> = self.seen_terms.iter().copied().collect();
+        for t in terms {
+            if self.r.st.needs_instances(t) {
+                self.ensure_act(t);
+            }
+        }
+        self.acts.len() != n
+    }
+
+    /// Select the literals that justify the current model, and queue the new
+    /// ones. True if critical formulas were added on the way, so that the
+    /// model is out of date.
+    fn select_literals(&mut self) -> bool {
+        let active = self.active_terms();
+        let before = self.r.instances();
+        let Some(variants) = self.choose_variants(&active) else { return false };
+        if self.r.instances() != before {
+            return true;
+        }
+        let mut selected = Vec::new();
+        self.select_in_inputs(&mut selected);
+        self.select_in_witnesses(&active, &mut selected);
+        self.select_in_instances(&variants, &mut selected);
+        if self.r.config.trace {
+            self.trace_round(&active, &selected);
+        }
+        // fresh literals wait in a queue; they are expanded into pending
+        // conflicts when the pool runs low
+        for &a in &selected {
+            let l = &self.lits[a as usize];
+            if l.fresh && !l.queued && !(l.ground && l.partners.is_empty()) {
+                if self.opts.cheapest_first {
+                    self.queue_by_cost.push(Reverse((self.atom_cost(l.atom), a)));
+                }
+                self.lits[a as usize].queued = true;
+                self.queue.push_back(a);
+            }
+        }
+        false
+    }
+
+    /// Which epsilon terms are active, per activity record. Also marks the
+    /// atoms about the generic element of an active term.
+    fn active_terms(&mut self) -> Vec<bool> {
+        let active: Vec<bool> = self
+            .acts
+            .iter()
+            .map(|s| {
+                let vals: Vec<bool> = s.ground.iter().map(|&a| self.r.atom_value(a)).collect();
+                !self.type_info[&s.ty].shape.eval(&vals)
+            })
+            .collect();
+        self.generic.clear();
+        self.generic.resize(self.r.st.atoms.len(), false);
+        for (act, _) in self.acts.iter().zip(&active).filter(|&(_, &a)| a) {
+            for &a in &act.own {
+                self.generic[a as usize] = true;
+            }
+        }
+        active
+    }
+
+    /// The variant that fits the model of each instance of an active schema
+    /// (`None` for the others); `None` at the deadline.
+    fn choose_variants(&mut self, active: &[bool]) -> Option<Vec<Option<usize>>> {
+        let n = self.insts.len();
+        let mut variants = vec![None; n];
+        let mut covered: FxHashSet<TermId> = FxHashSet::default();
+        for (i, variant) in variants.iter_mut().enumerate() {
+            if i % 256 == 0 && self.r.config.expired() {
+                return None;
+            }
+            let root = self.schemas[self.insts[i].schema as usize].act;
+            if active.get(root as usize).copied().unwrap_or(false) {
+                let v = self.variant(i, active);
+                *variant = Some(v);
+                covered.extend(self.insts[i].variants[v].nested[1..].iter().copied());
+            }
+        }
+        // an active term that no instance of an active block looks after
+        // (it is nested in a block whose root is not active) gets a schema
+        // when there is nothing else to do
+        self.uncovered = (0..active.len())
+            .filter(|&i| active[i] && !self.acts[i].has_schema && !covered.contains(&self.acts[i].term))
+            .collect();
+        Some(variants)
+    }
+
+    fn select_in_inputs(&mut self, selected: &mut Vec<u32>) {
+        let mut memo = std::mem::take(&mut self.form_memo);
+        memo.begin(self.r.st.forms.len());
+        let mut lits = Vec::new();
+        for input in self.r.inputs {
+            self.justify_form(input.form, &mut memo, &mut lits);
+        }
+        self.form_memo = memo;
+        for (a, v) in lits {
+            self.select(a, v, None, selected);
+        }
+    }
+
+    /// The literals of the bodies of the terms that are not active.
+    fn select_in_witnesses(&mut self, active: &[bool], selected: &mut Vec<u32>) {
+        for (i, _) in active.iter().enumerate().filter(|&(_, &a)| !a) {
+            let act = &self.acts[i];
+            let vals: Vec<bool> = act.ground.iter().map(|&a| self.r.atom_value(a)).collect();
+            let none = vec![false; vals.len()];
+            let just = self.type_info[&act.ty].shape.justify(&vals, &none);
+            let lits: Vec<(AtomId, bool)> =
+                just.into_iter().map(|(occ, v)| (act.ground[occ as usize], v)).collect();
+            for (a, v) in lits {
+                self.select(a, v, None, selected);
+            }
+        }
+    }
+
+    fn select_in_instances(&mut self, variants: &[Option<usize>], selected: &mut Vec<u32>) {
+        for (i, variant) in variants.iter().enumerate() {
+            if i % 256 == 0 && self.r.config.expired() {
+                return;
+            }
+            let Some(k) = *variant else { continue };
+            let inst = &self.insts[i];
+            let var = &inst.variants[k];
+            let vals: Vec<bool> = var.gnd.iter().map(|&a| self.r.atom_value(a)).collect();
+            let shape = &self.type_info[&self.schemas[inst.schema as usize].ty].shape;
+            if shape.eval(&vals) {
+                continue; // not (yet) constrained by the SAT problem
+            }
+            let mut just = shape.justify(&vals, &var.open);
+            just.sort_unstable();
+            just.dedup();
+            let lits: Vec<(AtomId, bool)> =
+                just.into_iter().map(|(occ, v)| (var.pats[occ as usize], v)).collect();
+            for (a, v) in lits {
+                self.select(a, v, Some((i as u32, k as u32)), selected);
+            }
+        }
+    }
+
+    fn trace_round(&self, active: &[bool], selected: &[u32]) {
+        eprintln!(
+            "% round {}: {} of {} epsilon terms active, {} instances, {} selected literals",
+            self.r.stats.rounds,
+            active.iter().filter(|&&a| a).count(),
+            active.len(),
+            self.insts.len(),
+            selected.len()
+        );
+        for &l in selected {
+            let l = &self.lits[l as usize];
+            eprintln!("%   {}{}", if l.val { "" } else { "~" }, self.r.st.show_atom(l.atom));
+        }
+    }
+
+    fn form_value(&self, f: FId, memo: &mut FormMemo) -> bool {
+        if let Some(v) = memo.get(f) {
+            return v;
+        }
+        let v = match &self.r.st.forms[f as usize] {
+            FNode::True => true,
+            FNode::False => false,
+            FNode::Atom(a) => self.r.atom_value(*a),
+            FNode::Not(a) => !self.form_value(*a, memo),
+            FNode::And(xs) => xs.iter().all(|&x| self.form_value(x, memo)),
+            FNode::Or(xs) => xs.iter().any(|&x| self.form_value(x, memo)),
+            FNode::Imp(a, b) => !self.form_value(*a, memo) || self.form_value(*b, memo),
+            FNode::Iff(a, b) => self.form_value(*a, memo) == self.form_value(*b, memo),
+        };
+        memo.set(f, v);
+        v
+    }
+
+    /// Literals that justify the value of a closed formula.
+    fn justify_form(&self, f: FId, memo: &mut FormMemo, out: &mut Vec<(AtomId, bool)>) {
+        let v = self.form_value(f, memo);
+        match &self.r.st.forms[f as usize] {
+            FNode::True | FNode::False => {}
+            FNode::Atom(a) => out.push((*a, v)),
+            FNode::Not(a) => self.justify_form(*a, memo, out),
+            FNode::And(xs) | FNode::Or(xs) => {
+                let all = matches!(&self.r.st.forms[f as usize], FNode::And(_)) == v;
+                if all {
+                    xs.iter().for_each(|&x| self.justify_form(x, memo, out));
+                } else if let Some(&x) = xs.iter().find(|&&x| self.form_value(x, memo) == v) {
+                    self.justify_form(x, memo, out);
+                }
+            }
+            FNode::Imp(a, b) => {
+                if !v {
+                    self.justify_form(*a, memo, out);
+                    self.justify_form(*b, memo, out);
+                } else if self.form_value(*b, memo) {
+                    self.justify_form(*b, memo, out);
+                } else {
+                    self.justify_form(*a, memo, out);
+                }
+            }
+            FNode::Iff(a, b) => {
+                self.justify_form(*a, memo, out);
+                self.justify_form(*b, memo, out);
+            }
+        }
+    }
+}

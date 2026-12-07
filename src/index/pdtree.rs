@@ -122,7 +122,13 @@ impl Node {
 
 impl PDTree {
     pub fn new() -> Self {
-        PDTree { nodes: vec![Node::default()], flat: Vec::new(), vid: Vec::new(), skip: Vec::new(), bind: Vec::new() }
+        PDTree {
+            nodes: vec![Node::default()],
+            flat: Vec::new(),
+            vid: Vec::new(),
+            skip: Vec::new(),
+            bind: Vec::new(),
+        }
     }
 
     pub fn insert(&mut self, st: &Store, args: &[TermId], item: u32) {
@@ -166,7 +172,11 @@ impl PDTree {
                 }
                 None => {
                     let c = self.nodes.len() as u32;
-                    self.nodes.push(Node { tail: keys[i + 1..].to_vec(), items: vec![item], ..Default::default() });
+                    self.nodes.push(Node {
+                        tail: keys[i + 1..].to_vec(),
+                        items: vec![item],
+                        ..Default::default()
+                    });
                     self.nodes[n].add_child(keys[i], c);
                     return;
                 }
@@ -205,7 +215,12 @@ impl PDTree {
     }
 
     /// `any_generalization_by` of `args` as they are.
-    pub fn any_generalization(&mut self, st: &Store, args: &[TermId], found: &mut dyn FnMut(u32) -> bool) -> bool {
+    pub fn any_generalization(
+        &mut self,
+        st: &Store,
+        args: &[TermId],
+        found: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
         self.any_generalization_by(st, args, 0, &|t, b| (t, b), found)
     }
 
@@ -455,7 +470,12 @@ mod tests {
             seed ^= seed << 17;
             seed % m
         };
-        fn random_term(st: &mut Store, next: &mut dyn FnMut(u64) -> u64, syms: (u32, u32, u32, u32), d: u32) -> TermId {
+        fn random_term(
+            st: &mut Store,
+            next: &mut dyn FnMut(u64) -> u64,
+            syms: (u32, u32, u32, u32),
+            d: u32,
+        ) -> TermId {
             let (f, g, a0, b0) = syms;
             match if d == 0 { 3 + next(3) } else { next(6) } {
                 0 | 1 => {
@@ -480,7 +500,9 @@ mod tests {
             match &st.terms[p as usize].node {
                 TermNode::Var(v) => *b.entry(*v).or_insert(t) == t,
                 TermNode::App(pf, ps) => match &st.terms[t as usize].node {
-                    TermNode::App(tf, ts) if tf == pf => ps.iter().zip(ts.iter()).all(|(&x, &y)| mat(st, x, y, b)),
+                    TermNode::App(tf, ts) if tf == pf => {
+                        ps.iter().zip(ts.iter()).all(|(&x, &y)| mat(st, x, y, b))
+                    }
                     _ => false,
                 },
             }

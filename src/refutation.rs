@@ -1,0 +1,344 @@
+//! The refutation under construction: the SAT problem made of the input
+//! formulas and the critical formulas found so far, and the certified proof
+//! once it is unsatisfiable. Every strategy ends here.
+
+use crate::cnf::Encoder;
+use crate::store::{AtomId, FId, Store, SymKind, TermId, TermNode};
+use crate::translate::Input;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::time::{Duration, Instant};
+
+/// (epsilon term `e = eps x. A`, witness `t`): the critical formula
+/// `A(t) => A(e)`.
+pub type Pair = (TermId, TermId);
+
+/// The most time spent on making a proof smaller.
+const SHRINK_TIME: Duration = Duration::from_millis(1000);
+
+/// The most conflicts spent on checking a propositional refutation.
+const CHECK_CONFLICTS: usize = 2_000_000;
+
+/// What every strategy needs to know.
+#[derive(Clone)]
+pub struct Config {
+    pub deadline: Option<Instant>,
+    /// Check the propositional refutation independently of the SAT solver.
+    pub certify: bool,
+    /// Reduce the critical formulas to a small core first, for a printed
+    /// proof (else all of them are checked).
+    pub minimize: bool,
+    /// Print every critical formula as it is added (stderr).
+    pub trace: bool,
+}
+
+impl Config {
+    pub fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// The end of a slice of `time`, at most the deadline.
+    pub fn until(&self, time: Duration) -> Instant {
+        let end = Instant::now() + time;
+        self.deadline.map_or(end, |d| d.min(end))
+    }
+}
+
+pub struct Terminate {
+    deadline: Option<Instant>,
+}
+
+impl cadical::Callbacks for Terminate {
+    fn terminate(&mut self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+}
+
+type Solver = cadical::Solver<Terminate>;
+
+fn new_solver(deadline: Option<Instant>) -> Solver {
+    let mut sat: Solver = cadical::Solver::new();
+    sat.set_callbacks(Some(Terminate { deadline }));
+    sat
+}
+
+pub struct Proof {
+    /// The input formulas used, by index.
+    pub inputs: Vec<usize>,
+    /// (epsilon term, witness, critical formula) of the instances used.
+    pub core: Vec<(TermId, TermId, FId)>,
+    /// The number of critical formulas generated.
+    pub generated: usize,
+    /// The number of clauses of the propositional refutation.
+    pub clauses: usize,
+    /// `Some(n)`: refutation verified by the RUP checker with n lemmas.
+    pub checked: Option<usize>,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub rounds: usize,
+    pub sat_ms: u128,
+    pub certify_ms: u128,
+}
+
+pub struct Refutation<'a> {
+    pub st: &'a mut Store,
+    pub inputs: &'a [Input],
+    pub config: &'a Config,
+    /// The closed term that stands for "any value": the first constant of
+    /// the problem, if there is one.
+    pub bot: TermId,
+    pub stats: Stats,
+    enc: Encoder,
+    sat: Solver,
+    /// The model of the last satisfiable call, by SAT variable.
+    model: Vec<bool>,
+    added: FxHashSet<Pair>,
+    instances: Vec<(TermId, TermId, FId)>,
+}
+
+impl<'a> Refutation<'a> {
+    pub fn new(st: &'a mut Store, inputs: &'a [Input], config: &'a Config) -> Self {
+        let constant = (0..st.terms.len() as TermId).find(|&t| match &st.terms[t as usize].node {
+            TermNode::App(f, args) => args.is_empty() && st.syms[*f as usize].kind == SymKind::Func,
+            _ => false,
+        });
+        let bot = constant.unwrap_or_else(|| {
+            let c = st.sym("bot", 0, false);
+            st.app(c, Vec::new())
+        });
+        Refutation {
+            st,
+            inputs,
+            config,
+            bot,
+            stats: Stats::default(),
+            enc: Encoder::new(),
+            sat: new_solver(config.deadline),
+            model: Vec::new(),
+            added: FxHashSet::default(),
+            instances: Vec::new(),
+        }
+    }
+
+    /// Add the input formulas; the atoms new to the SAT problem.
+    pub fn add_inputs(&mut self) -> Vec<AtomId> {
+        for input in self.inputs {
+            self.enc.assert(self.st, input.form, true, None);
+        }
+        self.flush()
+    }
+
+    /// Has the critical formula of `pair` been added?
+    pub fn contains(&self, pair: Pair) -> bool {
+        self.added.contains(&pair)
+    }
+
+    /// Add a critical formula; the atoms new to the SAT problem.
+    pub fn add(&mut self, (e, t): Pair) -> Vec<AtomId> {
+        if !self.added.insert((e, t)) {
+            return Vec::new();
+        }
+        let f = self.st.critical(e, t);
+        if self.config.trace {
+            let st = &self.st;
+            eprintln!(
+                "% [{}] {} := {}   {}",
+                self.stats.rounds,
+                st.show_term(e),
+                st.show_term(t),
+                st.show_form(f)
+            );
+        }
+        self.instances.push((e, t, f));
+        self.enc.assert(self.st, f, true, None);
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Vec<AtomId> {
+        for c in self.enc.out.drain(..) {
+            self.sat.add_clause(c);
+        }
+        std::mem::take(&mut self.enc.new_atoms)
+    }
+
+    /// Is the SAT problem satisfiable? `None` at the deadline.
+    pub fn solve(&mut self) -> Option<bool> {
+        let t0 = Instant::now();
+        let r = self.sat.solve();
+        self.stats.sat_ms += t0.elapsed().as_millis();
+        r
+    }
+
+    /// Read the model off the solver, after a satisfiable call.
+    pub fn read_model(&mut self) {
+        self.model.clear();
+        self.model.push(false);
+        for v in 1..=self.enc.nvars {
+            self.model.push(self.sat.value(v).unwrap_or(false));
+        }
+    }
+
+    /// Is the atom in the SAT problem?
+    pub fn has_atom(&self, a: AtomId) -> bool {
+        self.enc.atom_var(a).is_some()
+    }
+
+    /// The value of an atom in the model: false if it is outside the SAT
+    /// problem, or newer than the model.
+    pub fn atom_value(&self, a: AtomId) -> bool {
+        self.enc.atom_var(a).is_some_and(|v| self.model.get(v as usize).copied().unwrap_or(false))
+    }
+
+    pub fn instances(&self) -> usize {
+        self.instances.len()
+    }
+
+    pub fn atoms(&self) -> usize {
+        self.enc.natoms()
+    }
+
+    pub fn clauses(&self) -> usize {
+        self.enc.nclauses
+    }
+
+    /// The certified proof, once the SAT problem is unsatisfiable.
+    pub fn proof(&mut self) -> Proof {
+        let t0 = Instant::now();
+        let mut proof = if self.config.minimize { self.core() } else { None }.unwrap_or_else(|| Proof {
+            inputs: (0..self.inputs.len()).collect(),
+            core: self.instances.clone(),
+            generated: self.instances.len(),
+            clauses: 0,
+            checked: None,
+        });
+        if self.config.certify {
+            self.check(&mut proof);
+        }
+        self.stats.certify_ms = t0.elapsed().as_millis();
+        proof
+    }
+
+    /// The inputs and instances that a refutation uses, found by a fresh
+    /// solver under assumptions, then reduced while time allows.
+    fn core(&self) -> Option<Proof> {
+        let mut enc = Encoder::new();
+        let mut guarded = |f: FId| {
+            let g = enc.new_var();
+            enc.assert(self.st, f, true, Some(g));
+            g
+        };
+        let input_guards: Vec<i32> = self.inputs.iter().map(|i| guarded(i.form)).collect();
+        let instance_guards: Vec<i32> = self.instances.iter().map(|i| guarded(i.2)).collect();
+        let mut sat = new_solver(self.config.deadline);
+        for c in enc.out.drain(..) {
+            sat.add_clause(c);
+        }
+        let all: Vec<i32> = input_guards.iter().chain(&instance_guards).copied().collect();
+        let on = failed(&mut sat, &all)?;
+        let on: FxHashSet<i32> = shrink(&mut sat, on, self.config.until(SHRINK_TIME)).into_iter().collect();
+        Some(Proof {
+            inputs: (0..self.inputs.len()).filter(|&i| on.contains(&input_guards[i])).collect(),
+            core: (0..self.instances.len())
+                .filter(|&i| on.contains(&instance_guards[i]))
+                .map(|i| self.instances[i])
+                .collect(),
+            generated: self.instances.len(),
+            clauses: 0,
+            checked: None,
+        })
+    }
+
+    /// Rebuild the proof's critical formulas, encode them afresh, and refute
+    /// them again, trusting only the unit-propagation checker. At the
+    /// deadline the proof stays unchecked.
+    fn check(&mut self, proof: &mut Proof) {
+        let config = self.config;
+        let mut enc = Encoder::new();
+        for &i in &proof.inputs {
+            enc.assert(self.st, self.inputs[i].form, true, None);
+        }
+        for &(e, t, f) in &proof.core {
+            if config.expired() {
+                return;
+            }
+            let again = self.st.critical(e, t);
+            assert_eq!(again, f, "critical formula is not reproduced by the constructor");
+            enc.assert(self.st, again, true, None);
+        }
+        let clauses = std::mem::take(&mut enc.out);
+        proof.clauses = clauses.len();
+        proof.checked = crate::check::refute(&clauses, CHECK_CONFLICTS, &|| config.expired());
+    }
+}
+
+/// The critical formulas that take a formula from the epsilon terms of its
+/// variables `own` (outer ones first, each with the outer variables free)
+/// to the values `vals` (a variable without one keeps its epsilon term),
+/// outer ones first.
+pub fn chain(st: &mut Store, own: &[(u32, TermId)], vals: &FxHashMap<u32, TermId>) -> Vec<Pair> {
+    let mut out = Vec::new();
+    let mut cur: FxHashMap<u32, TermId> = FxHashMap::default();
+    for &(v, e) in own {
+        let e = st.subst_term(e, &|x| cur.get(&x).copied(), &mut FxHashMap::default());
+        debug_assert!(st.is_ground(e), "outer variables come first");
+        match vals.get(&v) {
+            Some(&t) if t != e => {
+                out.push((e, t));
+                cur.insert(v, t);
+            }
+            _ => {
+                cur.insert(v, e);
+            }
+        }
+    }
+    out
+}
+
+/// The assumptions that the solver used to refute `on`, if it is refuted.
+fn failed(sat: &mut Solver, on: &[i32]) -> Option<Vec<i32>> {
+    if sat.solve_with(on.iter().copied()) == Some(false) {
+        Some(on.iter().copied().filter(|&g| sat.failed(g)).collect())
+    } else {
+        None
+    }
+}
+
+/// A smaller refuted set of assumptions than `on`, until `until`: the core
+/// of the core, then without each member in turn that is not needed.
+fn shrink(sat: &mut Solver, mut on: Vec<i32>, until: Instant) -> Vec<i32> {
+    while Instant::now() < until {
+        match failed(sat, &on) {
+            Some(f) if f.len() < on.len() => on = f,
+            _ => break,
+        }
+    }
+    let cands = on.clone();
+    for x in cands {
+        if Instant::now() >= until {
+            break;
+        }
+        if !on.contains(&x) {
+            continue;
+        }
+        let rest: Vec<i32> = on.iter().copied().filter(|&y| y != x).collect();
+        if let Some(f) = failed(sat, &rest) {
+            on = f;
+        }
+    }
+    on
+}
+
+/// The epsilon terms of `! [y0..y(n-1)] : form`, outer variables first, each
+/// with its variable.
+pub fn own_terms(st: &mut Store, mut form: FId, n: u32) -> Vec<(u32, TermId)> {
+    let mut gv = Vec::with_capacity(n as usize);
+    for x in (0..n).rev() {
+        let neg = st.f_not(form);
+        let e = st.epsilon(x, neg, true);
+        form = st.subst1(form, x, e);
+        gv.push((x, e));
+    }
+    gv.reverse();
+    gv
+}

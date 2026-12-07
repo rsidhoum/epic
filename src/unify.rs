@@ -171,7 +171,8 @@ impl Unifier {
                 if f != g || (st.is_ground(a) && st.is_ground(b)) {
                     return false; // distinct ground terms, or symbol clash
                 }
-                let big = st.terms[a as usize].weight >= MEMO_WEIGHT || st.terms[b as usize].weight >= MEMO_WEIGHT;
+                let big =
+                    st.terms[a as usize].weight >= MEMO_WEIGHT || st.terms[b as usize].weight >= MEMO_WEIGHT;
                 if big && !self.unified.insert((a, ba, b, bb)) {
                     return true; // done before, and its bindings are still there
                 }
@@ -179,23 +180,6 @@ impl Unifier {
             }
             _ => false,
         }
-    }
-
-    /// The bindings of banks `0..n`, to rebuild the substitution later.
-    pub(crate) fn snapshot(&self, n: usize) -> Box<[Box<[Option<(TermId, u8)>]>]> {
-        self.bind[..n].iter().map(|b| b.clone().into_boxed_slice()).collect()
-    }
-
-    pub(crate) fn from_snapshot(banks: &[Box<[Option<(TermId, u8)>]>]) -> Self {
-        let nbound = banks.iter().map(|b| b.iter().filter(|x| x.is_some()).count() as u32).collect();
-        let mut into = vec![0u32; banks.len()];
-        for &(_, b2) in banks.iter().flat_map(|b| b.iter().flatten()) {
-            if into.len() <= b2 as usize {
-                into.resize(b2 as usize + 1, 0);
-            }
-            into[b2 as usize] += 1;
-        }
-        Unifier { bind: banks.iter().map(|b| b.to_vec()).collect(), nbound, into, ..Default::default() }
     }
 
     /// `resolve`, building each subterm once: `memo` holds the subterms
@@ -241,7 +225,13 @@ impl Unifier {
 
     /// `t` (of bank `b`) under the unifier, with the remaining variables
     /// renumbered in order of first occurrence.
-    pub(crate) fn resolve(&self, st: &mut Store, t: TermId, b: u8, names: &mut FxHashMap<(u32, u8), u32>) -> TermId {
+    pub(crate) fn resolve(
+        &self,
+        st: &mut Store,
+        t: TermId,
+        b: u8,
+        names: &mut FxHashMap<(u32, u8), u32>,
+    ) -> TermId {
         if st.is_ground(t) {
             return t;
         }

@@ -108,24 +108,6 @@ struct Canon {
     forms: FxHashMap<FId, FId>,
 }
 
-/// The sizes of the tables of a store at some point (see `import_term`).
-#[derive(Clone, Copy)]
-pub struct Mark {
-    syms: usize,
-    terms: usize,
-    forms: usize,
-    types: usize,
-}
-
-/// What `import_term` has rebuilt so far: old id to new id.
-#[derive(Default)]
-pub struct Imported {
-    syms: FxHashMap<SymId, SymId>,
-    terms: FxHashMap<TermId, TermId>,
-    forms: FxHashMap<FId, FId>,
-    types: FxHashMap<u32, u32>,
-}
-
 #[derive(Default, Clone)]
 pub struct Store {
     pub syms: Vec<Symbol>,
@@ -178,6 +160,11 @@ impl Store {
             SymKind::Eps(k) => Some(k),
             _ => None,
         }
+    }
+
+    /// Is `t` an epsilon term that may need critical formulas?
+    pub fn needs_instances(&self, t: TermId) -> bool {
+        self.eps_type(t).is_some_and(|k| self.types[k as usize].gamma)
     }
 
     /// The epsilon type of a term, if it is an epsilon term.
@@ -245,10 +232,10 @@ impl Store {
         };
         let id = self.terms.len() as TermId;
         self.terms.push(TermInfo { node, ground, weight, eps_depth });
-        if self.term_map.contains_key(&h) {
-            self.term_more.entry(h).or_default().push(id);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.term_map.entry(h) {
+            e.insert(id);
         } else {
-            self.term_map.insert(h, id);
+            self.term_more.entry(h).or_default().push(id);
         }
         id
     }
@@ -268,11 +255,6 @@ impl Store {
             Some(id) => id,
             None => self.insert_node(h, TermNode::App(f, args.into_boxed_slice())),
         }
-    }
-
-    /// The application `f(args)` if the store has it; never creates it.
-    pub fn find_app(&self, f: SymId, args: &[TermId]) -> Option<TermId> {
-        self.find_node(Self::node_hash(Some(f), 0, args), Some(f), 0, args)
     }
 
     /// `app`, without allocating when the term exists already.
@@ -342,8 +324,8 @@ impl Store {
                 let n = args.len();
                 if n <= 8 {
                     let mut buf = [0 as TermId; 8];
-                    for i in 0..n {
-                        buf[i] = self.subst_term(self.arg(t, i), env, memo);
+                    for (i, slot) in buf.iter_mut().enumerate().take(n) {
+                        *slot = self.subst_term(self.arg(t, i), env, memo);
                     }
                     self.app_slice(f, &buf[..n])
                 } else {
@@ -371,11 +353,6 @@ impl Store {
         self.atoms.push(AtomInfo { pred, args: key.1.clone(), ground });
         self.atom_map.insert(key, id);
         id
-    }
-
-    /// The atom `pred(args)` if the store has it; never creates it.
-    pub fn find_atom(&self, pred: SymId, args: &[TermId]) -> Option<AtomId> {
-        self.atom_map.get(&(pred, Box::<[TermId]>::from(args))).copied()
     }
 
     pub fn subst_atom(
@@ -535,126 +512,14 @@ impl Store {
 
     // ---- import from a copy
 
-    /// The sizes of the tables, for `import_term`.
-    pub fn mark(&self) -> Mark {
-        Mark { syms: self.syms.len(), terms: self.terms.len(), forms: self.forms.len(), types: self.types.len() }
-    }
-
-    /// The term `t` of `from` rebuilt in this store, where `from` began as
-    /// a copy of this store when its tables had the sizes `mark`. Tables
-    /// only grow, so an id below the mark means the same in both, and
-    /// only the newer terms, atoms, formulas, symbols and types are
-    /// rebuilt (`memo` keeps those done). Staged cuts (`--cuts`) keep the
-    /// critical instances of a stage so, without the rest of its store.
-    pub fn import_term(&mut self, from: &Store, mark: Mark, t: TermId, memo: &mut Imported) -> TermId {
-        if (t as usize) < mark.terms {
-            return t;
-        }
-        if let Some(&u) = memo.terms.get(&t) {
-            return u;
-        }
-        let u = match &from.terms[t as usize].node {
-            TermNode::Var(v) => self.var(*v),
-            TermNode::App(f, args) => {
-                let g = self.import_sym(from, mark, *f, memo);
-                let mut xs = Vec::with_capacity(args.len());
-                for &a in args.iter() {
-                    xs.push(self.import_term(from, mark, a, memo));
-                }
-                self.app(g, xs)
-            }
-        };
-        memo.terms.insert(t, u);
-        u
-    }
-
-    fn import_sym(&mut self, from: &Store, mark: Mark, f: SymId, memo: &mut Imported) -> SymId {
-        if (f as usize) < mark.syms {
-            return f;
-        }
-        if let Some(&g) = memo.syms.get(&f) {
-            return g;
-        }
-        let s = &from.syms[f as usize];
-        let g = match s.kind {
-            SymKind::Eps(k) => {
-                let k = self.import_type(from, mark, k, memo);
-                self.types[k as usize].sym
-            }
-            SymKind::Pred => self.sym(&s.name, s.arity, true),
-            SymKind::Func => self.sym(&s.name, s.arity, false),
-        };
-        memo.syms.insert(f, g);
-        g
-    }
-
-    fn import_type(&mut self, from: &Store, mark: Mark, k: u32, memo: &mut Imported) -> u32 {
-        if (k as usize) < mark.types {
-            return k;
-        }
-        if let Some(&j) = memo.types.get(&k) {
-            return j;
-        }
-        let ty = &from.types[k as usize];
-        let body = self.import_form(from, mark, ty.body, memo);
-        let j = self.intern_type(body, ty.nparams, ty.gamma);
-        memo.types.insert(k, j);
-        j
-    }
-
-    fn import_form(&mut self, from: &Store, mark: Mark, f: FId, memo: &mut Imported) -> FId {
-        if (f as usize) < mark.forms {
-            return f;
-        }
-        if let Some(&g) = memo.forms.get(&f) {
-            return g;
-        }
-        let node = match &from.forms[f as usize] {
-            FNode::True => FNode::True,
-            FNode::False => FNode::False,
-            FNode::Atom(a) => {
-                let a = &from.atoms[*a as usize];
-                let pred = self.import_sym(from, mark, a.pred, memo);
-                let mut xs = Vec::with_capacity(a.args.len());
-                for &x in a.args.iter() {
-                    xs.push(self.import_term(from, mark, x, memo));
-                }
-                FNode::Atom(self.atom(pred, xs))
-            }
-            FNode::Not(a) => FNode::Not(self.import_form(from, mark, *a, memo)),
-            FNode::And(xs) | FNode::Or(xs) => {
-                let mut ys = Vec::with_capacity(xs.len());
-                for &x in xs.iter() {
-                    ys.push(self.import_form(from, mark, x, memo));
-                }
-                if matches!(from.forms[f as usize], FNode::And(_)) {
-                    FNode::And(ys.into_boxed_slice())
-                } else {
-                    FNode::Or(ys.into_boxed_slice())
-                }
-            }
-            FNode::Imp(a, b) => {
-                let (a, b) = (self.import_form(from, mark, *a, memo), self.import_form(from, mark, *b, memo));
-                FNode::Imp(a, b)
-            }
-            FNode::Iff(a, b) => {
-                let (a, b) = (self.import_form(from, mark, *a, memo), self.import_form(from, mark, *b, memo));
-                FNode::Iff(a, b)
-            }
-        };
-        let g = self.form(node);
-        memo.forms.insert(f, g);
-        g
-    }
-
     fn canon_term(&mut self, t: TermId, c: &mut Canon) -> TermId {
         if self.is_var(t) == Some(c.x) {
             return self.var(0);
         }
-        if !self.per_occurrence {
-            if let Some(&r) = c.terms.get(&t) {
-                return r;
-            }
+        if !self.per_occurrence
+            && let Some(&r) = c.terms.get(&t)
+        {
+            return r;
         }
         let r = if !self.contains_var(t, c.x, &mut c.has_x) {
             // one parameter per distinct maximal subterm without x
@@ -676,10 +541,10 @@ impl Store {
     }
 
     fn canon_form(&mut self, f: FId, c: &mut Canon) -> FId {
-        if !self.per_occurrence {
-            if let Some(&r) = c.forms.get(&f) {
-                return r;
-            }
+        if !self.per_occurrence
+            && let Some(&r) = c.forms.get(&f)
+        {
+            return r;
         }
         let r = match self.forms[f as usize].clone() {
             FNode::True | FNode::False => f,
@@ -774,11 +639,7 @@ impl Store {
         let body = self.types[k as usize].body;
         let args: Vec<TermId> = self.args(e).to_vec();
         let env = move |v: u32| {
-            if v == 0 {
-                Some(x0)
-            } else {
-                args.get(v as usize - 1).copied()
-            }
+            if v == 0 { Some(x0) } else { args.get(v as usize - 1).copied() }
         };
         self.subst_form(body, &env, &mut FxHashMap::default(), &mut FxHashMap::default())
     }

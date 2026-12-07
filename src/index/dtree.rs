@@ -225,7 +225,12 @@ mod tests {
             seed ^= seed << 17;
             seed % m
         };
-        fn random_term(st: &mut Store, next: &mut dyn FnMut(u64) -> u64, syms: (u32, u32, u32, u32), d: u32) -> TermId {
+        fn random_term(
+            st: &mut Store,
+            next: &mut dyn FnMut(u64) -> u64,
+            syms: (u32, u32, u32, u32),
+            d: u32,
+        ) -> TermId {
             let (f, g, a0, b0) = syms;
             match if d == 0 { 3 + next(3) } else { next(6) } {
                 0 | 1 => {

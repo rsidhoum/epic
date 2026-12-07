@@ -1,0 +1,185 @@
+//! The strategies: their names and settings on the command line, and what
+//! they have in common.
+
+use crate::eres::{self, Eres};
+use crate::instgen::{self, InstGen};
+use crate::problem::Problem;
+use crate::refutation::{Config, Pair, Refutation};
+use crate::store::Store;
+use crate::unit::{self, Units};
+use std::fmt;
+use std::time::{Duration, Instant};
+
+/// The time that `unit` and `eres` run before they give way.
+const SLICE: Duration = Duration::from_millis(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Proved,
+    /// Every strategy stopped without an answer.
+    GaveUp,
+    Timeout,
+}
+
+/// The result of one step of a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Continue,
+    Done(Outcome),
+    /// This search can do nothing more, which proves nothing.
+    Stopped,
+}
+
+/// A running search for a refutation.
+pub trait Search<'a> {
+    fn step(&mut self) -> Step;
+    fn refutation(&mut self) -> &mut Refutation<'a>;
+    /// Statistics, for `--verbose`.
+    fn statistics(&self) -> String;
+}
+
+/// The strategies run side by side by default. Each `unit` setting proves
+/// condensed-detachment problems that the others miss.
+pub const DEFAULT: [&str; 8] =
+    ["fifo", "cost", "eres", "eres:nosel", "unit:w32:r8", "unit:neg", "unit:r16", "unit:v5"];
+
+/// A strategy with its settings, written as `unit:neg:w48:r8`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strategy {
+    name: String,
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    InstGen { cheapest_first: bool },
+    Unit(unit::Options),
+    Eres(eres::Options),
+}
+
+impl Strategy {
+    pub fn parse(name: &str) -> Option<Self> {
+        let (base, settings) = name.split_once(':').map_or((name, None), |(b, s)| (b, Some(s)));
+        let mut kind = match base {
+            "fifo" => Kind::InstGen { cheapest_first: false },
+            "cost" => Kind::InstGen { cheapest_first: true },
+            "unit" => Kind::Unit(unit::Options::default()),
+            "eres" => Kind::Eres(eres::Options::default()),
+            _ => return None,
+        };
+        for s in settings.into_iter().flat_map(|s| s.split(':')) {
+            let number = s.get(1..).and_then(|n| n.parse::<u32>().ok());
+            match (&mut kind, s.chars().next()?, number) {
+                (Kind::Unit(o), _, None) => match s {
+                    "neg" => o.negative = true,
+                    "size" => o.by_size = true,
+                    "lazy" => o.lazy = true,
+                    _ => return None,
+                },
+                (Kind::Unit(o), 'w', Some(n)) => o.max_weight = n,
+                (Kind::Unit(o), 'r', Some(n)) => o.ratio = n as usize,
+                (Kind::Unit(o), 'v', Some(n)) => o.max_vars = n,
+                (Kind::Eres(o), _, None) if s == "nosel" => o.select = false,
+                (Kind::Eres(o), 'w', Some(n)) => o.max_weight = n,
+                _ => return None,
+            }
+        }
+        Some(Strategy { name: name.to_string(), kind })
+    }
+
+    /// Start the strategy; `None` if it does not apply to the problem.
+    pub fn start<'a>(
+        &self,
+        st: &'a mut Store,
+        problem: &'a Problem,
+        config: &'a Config,
+        options: instgen::Options,
+    ) -> Option<Box<dyn Search<'a> + 'a>> {
+        match self.kind {
+            Kind::InstGen { cheapest_first } => {
+                let r = Refutation::new(st, &problem.inputs, config);
+                Some(Box::new(InstGen::new(r, instgen::Options { cheapest_first, ..options })))
+            }
+            Kind::Unit(o) => {
+                let lifted = problem.lift(st)?;
+                let r = Refutation::new(st, &problem.inputs, config);
+                let units = Units::new(r.st, &lifted, r.bot, o);
+                Some(Box::new(Saturation::new(r, units)))
+            }
+            Kind::Eres(o) => {
+                let lifted = problem.lift(st)?;
+                let r = Refutation::new(st, &problem.inputs, config);
+                let eres = Eres::new(r.st, &lifted, r.bot, o);
+                Some(Box::new(Saturation::new(r, eres)))
+            }
+        }
+    }
+}
+
+impl fmt::Display for Strategy {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// What a saturation procedure (`unit`, `eres`) has come to.
+pub enum Status {
+    Running,
+    Saturated,
+    /// Refuted: the critical formulas that refute the input.
+    Refuted(Vec<Pair>),
+}
+
+/// A saturation procedure: it derives facts or clauses until `until`, a
+/// refutation, or saturation.
+pub trait Saturate {
+    fn saturate(&mut self, st: &mut Store, until: Instant) -> Status;
+    fn statistics(&self) -> String;
+}
+
+/// The search of a saturation procedure: the critical formulas of its
+/// refutation make the SAT problem unsatisfiable.
+struct Saturation<'a, S> {
+    r: Refutation<'a>,
+    procedure: S,
+}
+
+impl<'a, S: Saturate> Saturation<'a, S> {
+    fn new(mut r: Refutation<'a>, procedure: S) -> Self {
+        r.add_inputs();
+        Saturation { r, procedure }
+    }
+}
+
+impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
+    fn step(&mut self) -> Step {
+        if self.r.config.expired() {
+            return Step::Done(Outcome::Timeout);
+        }
+        self.r.stats.rounds += 1;
+        let pairs = match self.procedure.saturate(self.r.st, self.r.config.until(SLICE)) {
+            Status::Running => return Step::Continue,
+            Status::Saturated => return Step::Stopped,
+            Status::Refuted(pairs) => pairs,
+        };
+        for p in pairs {
+            self.r.add(p);
+        }
+        match self.r.solve() {
+            Some(false) => Step::Done(Outcome::Proved),
+            None => Step::Done(Outcome::Timeout),
+            Some(true) => {
+                eprintln!("% the critical formulas of a refutation are satisfiable (a bug)");
+                Step::Stopped
+            }
+        }
+    }
+
+    fn refutation(&mut self) -> &mut Refutation<'a> {
+        &mut self.r
+    }
+
+    fn statistics(&self) -> String {
+        self.procedure.statistics()
+    }
+}

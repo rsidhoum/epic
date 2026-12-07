@@ -61,20 +61,14 @@ fn feature(st: &Store, args: &[TermId], path: &[usize]) -> u32 {
     }
 }
 
-/// The fingerprint of the arguments of a function-free atom at the given
-/// argument positions (at most `LEN`), for atoms too wide for `fingerprint`,
-/// which only looks at the first three arguments.
-pub fn fingerprint_flat(st: &Store, args: &[TermId], positions: &[u32]) -> Fingerprint {
-    let mut fp = [NONE; LEN];
-    for (k, &p) in positions.iter().take(LEN).enumerate() {
-        fp[k] = feature(st, args, &[p as usize]);
-    }
-    fp
-}
-
 /// The fingerprint of `args` (variables of bank `bank`) under a
 /// substitution, given as `deref`, which follows bound variables.
-pub fn fingerprint_by(st: &Store, args: &[TermId], bank: u8, deref: &dyn Fn(TermId, u8) -> (TermId, u8)) -> Fingerprint {
+pub fn fingerprint_by(
+    st: &Store,
+    args: &[TermId],
+    bank: u8,
+    deref: &dyn Fn(TermId, u8) -> (TermId, u8),
+) -> Fingerprint {
     let mut fp = [NONE; LEN];
     'pos: for (k, path) in POSITIONS.iter().enumerate() {
         let Some(&first) = args.get(path[0]) else { continue };
@@ -101,11 +95,7 @@ pub fn fingerprint_by(st: &Store, args: &[TermId], bank: u8, deref: &dyn Fn(Term
 
 /// May two atoms with these features at one position unify?
 fn compatible(x: u32, y: u32) -> bool {
-    x == y
-        || x == BELOW
-        || y == BELOW
-        || (x == VAR && y != NONE)
-        || (y == VAR && x != NONE)
+    x == y || x == BELOW || y == BELOW || (x == VAR && y != NONE) || (y == VAR && x != NONE)
 }
 
 struct Node {

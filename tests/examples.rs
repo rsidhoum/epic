@@ -28,12 +28,14 @@ fn examples_have_the_expected_status() {
         count += 1;
         if got != want {
             failures.push(format!("{}: expected {}, got {}", file, want, got));
-        } else if (got == "Theorem" || got == "Unsatisfiable") && !stdout.contains("checked by reverse unit propagation") {
+        } else if (got == "Theorem" || got == "Unsatisfiable")
+            && !stdout.contains("checked by reverse unit propagation")
+        {
             failures.push(format!("{}: proof not checked", file));
-        } else if got == "Theorem" || got == "Unsatisfiable" {
-            if let Err(e) = check_derivation(&stdout) {
-                failures.push(format!("{}: {}", file, e));
-            }
+        } else if (got == "Theorem" || got == "Unsatisfiable")
+            && let Err(e) = check_derivation(&stdout)
+        {
+            failures.push(format!("{}: {}", file, e));
         }
     }
     assert!(count > 0, "no examples listed");

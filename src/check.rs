@@ -24,7 +24,14 @@ fn idx(l: i32) -> usize {
 
 impl Rup {
     pub fn new() -> Self {
-        Rup { clauses: Vec::new(), watches: Vec::new(), assign: Vec::new(), trail: Vec::new(), qhead: 0, inconsistent: false }
+        Rup {
+            clauses: Vec::new(),
+            watches: Vec::new(),
+            assign: Vec::new(),
+            trail: Vec::new(),
+            qhead: 0,
+            inconsistent: false,
+        }
     }
 
     fn grow(&mut self, l: i32) {
@@ -37,11 +44,7 @@ impl Rup {
 
     fn value(&self, l: i32) -> i8 {
         let a = self.assign[l.unsigned_abs() as usize];
-        if l < 0 {
-            -a
-        } else {
-            a
-        }
+        if l < 0 { -a } else { a }
     }
 
     fn enqueue(&mut self, l: i32) {
@@ -194,11 +197,7 @@ const NOT_IN: u32 = u32::MAX;
 impl Cdcl {
     fn value(&self, l: i32) -> i8 {
         let a = self.val[l.unsigned_abs() as usize];
-        if l < 0 {
-            -a
-        } else {
-            a
-        }
+        if l < 0 { -a } else { a }
     }
 
     fn enqueue(&mut self, l: i32, reason: u32) {
@@ -406,7 +405,11 @@ impl Cdcl {
 /// Search for a refutation of `clauses`; on success return the learned
 /// clauses in the order they were derived. `None` if the clauses were not
 /// refuted within `max_conflicts` conflicts (or are satisfiable).
-pub fn propose_lemmas(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn() -> bool) -> Option<Vec<Vec<i32>>> {
+pub fn propose_lemmas(
+    clauses: &[Vec<i32>],
+    max_conflicts: usize,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<Vec<i32>>> {
     let nvars = clauses.iter().flatten().map(|l| l.unsigned_abs() as usize).max().unwrap_or(0);
     let mut s = Cdcl {
         cls: Vec::new(),
@@ -452,7 +455,7 @@ pub fn propose_lemmas(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn(
     let mut ticks = 0u32;
     loop {
         ticks = ticks.wrapping_add(1);
-        if ticks % 16 == 0 && stop() {
+        if ticks.is_multiple_of(16) && stop() {
             return None;
         }
         if let Some(c) = s.propagate() {
@@ -506,11 +509,7 @@ pub fn refute(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn() -> boo
             used += 1;
         }
     }
-    if rup.inconsistent {
-        Some(used)
-    } else {
-        None
-    }
+    if rup.inconsistent { Some(used) } else { None }
 }
 
 #[cfg(test)]

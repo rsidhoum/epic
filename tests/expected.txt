@@ -1,22 +1,19 @@
 # file                       expected SZS status   [options]
 # Every Theorem/Unsatisfiable answer must also carry an RUP-checked refutation.
-# GaveUp is the right answer for a non-theorem, except on function-free
-# problems, where a saturated epr answers Satisfiable or CounterSatisfiable.
 alpha.p                      Theorem
 chain.p                      Theorem
 clauses.p                    Unsatisfiable
 drinker.p                    Theorem
 distinct-objects.p           Theorem
-epr.p                        Unsatisfiable        --strategies epr
-epr-sat.p                    Satisfiable          --strategies epr
-epr-countersat.p             CounterSatisfiable
-epr-countersat-eq.p          CounterSatisfiable
+epr.p                        Unsatisfiable
+epr-sat.p                    GaveUp               --strategies fifo
+epr-countersat.p             GaveUp
+epr-countersat-eq.p          Timeout              -t 2
 eps-alpha.p                  Theorem
 eps-critical.p               Theorem
 eps-intensional.p            GaveUp
 eps-equality.p               Theorem
 eps-equality-nested.p        Theorem
-eps-equality-intensional.p   GaveUp               --strategies res
 eps-nested.p                 Theorem
 eps-subst.p                  Theorem
 eps-subst-other.p            GaveUp
@@ -25,11 +22,11 @@ equality.p                   Theorem
 equality-congruence.p        Theorem
 invalid-alternation.p        GaveUp
 nested.p                     Theorem
-numbers-equality.p           GaveUp               --strategies epr
+numbers-equality.p           GaveUp               --strategies fifo
 new-atom.p                   Theorem
 propositional.p              Theorem
 typed.p                      Inappropriate
-unconstrained.p              CounterSatisfiable
+unconstrained.p              GaveUp
 valid-alternation.p          Theorem
 worked.p                     Theorem
 pelletier/p18.p              Theorem
@@ -56,47 +53,14 @@ pelletier/p39.p              Theorem
 pelletier/p40.p              Theorem
 pelletier/p41.p              Theorem
 pelletier/p42.p              Theorem
-pelletier/p43-nonthm.p       CounterSatisfiable
+pelletier/p43-nonthm.p       GaveUp
 pelletier/p44.p              Theorem
 pelletier/p45.p              Theorem
 pelletier/p46.p              Theorem
-# The proof forms of resolution refutations (each step checked by RUP).
 empty-clause.p               Unsatisfiable
-empty-clause.p               Unsatisfiable        --strategies res --proof-form lemmas
-chain.p                      Theorem              --strategies sos --proof-form lemmas
-epr.p                        Unsatisfiable        --strategies res --proof-form lemmas
-pelletier/p29.p              Theorem              --strategies res --proof-form lemmas
-pelletier/p34.p              Theorem              --strategies res --proof-form compact
-pelletier/p46.p              Theorem              --strategies sos --proof-form compact
-eps-equality-nested.p        Theorem              --strategies mix --proof-form compact
 lemma.p                      Theorem
-lemma.p                      Theorem              --strategies res --proof-form lemmas
-lemma.p                      Theorem              --strategies res --proof-form compact
-# mix with lemma terms: a derived unit clause with epsilon terms of its own.
 lattice-lemma.p Unsatisfiable
-lattice-lemma.p Unsatisfiable --strategies mix --lemma-terms
-lattice-lemma.p Unsatisfiable --strategies mix --lemma-terms --lemma-lits 3
-pelletier/p34.p Theorem --strategies mix --lemma-terms
-# fifo learning lemmas from conflicts (--learn): proofs whose core has
-# critical formulas of lemma terms; and a satisfiable problem on which the
-# learning must stop (a lemma about a witness would lead to the next one).
-pelletier/p20.p              Theorem              --strategies fifo --learn 4
-pelletier/p36.p              Theorem              --strategies cost --learn 4
-equality-congruence.p        Theorem              --strategies fifo --learn 4
-lattice-lemma.p              Unsatisfiable        --strategies fifo --learn 4
-epr-sat.p                    GaveUp               --strategies fifo --learn 4
-# staged cuts (--cuts): each cut proved in turn, then the problem from
-# them; the proof is one flat refutation of the problem from the critical
-# instances of all the stages. One strategy alone (a stage on this thread),
-# and a false cut, whose stage times out and which is dropped.
 orevkov.p                    Theorem
-orevkov.p                    Theorem              --cuts examples/orevkov-cuts.p
-orevkov.p                    Theorem              --strategies fifo --cuts examples/orevkov-cuts.p
-orevkov.p                    Theorem              -t 6 --cuts examples/orevkov-cuts-false.p
-# cuts that name their premises (inference parents); and a cut naming an
-# unknown premise, which is rejected
-orevkov.p                    Theorem              --cuts examples/orevkov-cuts-named.p
-orevkov.p                    SyntaxError          --cuts examples/orevkov-cuts-badname.p
 cd.p                         Unsatisfiable        --strategies unit
 cd.p                         Unsatisfiable
 nonunit.p                    GaveUp               --strategies unit
