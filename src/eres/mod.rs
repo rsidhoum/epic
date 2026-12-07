@@ -37,7 +37,10 @@
 //! whole; a longer new clause asks a discrimination tree by one literal,
 //! as the pairs grow as the square of its length. Unit deletion by the
 //! active unit clauses (a literal whose complement is an instance of one
-//! goes, and the unit counts as a premise).
+//! goes, and the unit counts as a premise). On problems with equality,
+//! superposition and rewriting (`equality`).
+
+mod equality;
 
 use crate::clausify::{Defs, Lit, clause_form, clausify_from, distribute, expand_defs};
 use crate::index::dtree::DTree;
@@ -46,10 +49,11 @@ use crate::index::pdtree::PDTree;
 use crate::refutation::{Pair, chain, own_terms};
 use crate::store::{AtomId, Store, SymId, TermId};
 use crate::strategy::{Saturate, Status};
-use crate::subsume::{clause_mask, features, match_atom, undo};
+use crate::subsume::{clause_mask, features, match_atom, match_term, undo};
 use crate::translate::Lifted;
-use crate::under::{resolve_atom, unify_atoms, vars_of};
+use crate::under::{MAX_SIZE, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
+use equality::{Equality, Simplified, tidy};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -97,6 +101,8 @@ struct Clause {
     /// The pairs that justify it at its own terms, once it is made.
     just: Option<Box<[Pair]>>,
     active: bool,
+    /// Replaced by a simplified clause: no more inferences.
+    dead: bool,
 }
 
 #[derive(Default, Debug)]
@@ -113,6 +119,13 @@ struct Stats {
     pub res_tries: usize,
     pub res_unified: usize,
     pub factors: usize,
+    pub sup_tries: usize,
+    pub superpositions: usize,
+    /// Rewrite steps, and active clauses rewritten.
+    pub rewritten: usize,
+    pub back_rewritten: usize,
+    /// Equality lemmas of the refutation.
+    pub lemmas: usize,
     pub lemma_terms: usize,
     /// Time (µs) making given clauses (epsilon terms, justification), and
     /// in forward subsumption.
@@ -134,11 +147,13 @@ pub struct Options {
     pub max_weight: u32,
     /// Select a negative literal in each clause that has one.
     pub select: bool,
+    /// Reason about equality with its axioms, not natively.
+    pub axioms: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_weight: 1000, select: true }
+        Options { max_weight: 1000, select: true, axioms: false }
     }
 }
 
@@ -149,6 +164,12 @@ enum Task {
     Resolve(u32, u32, u32, u32),
     /// Clause, literals: the second goes.
     Factor(u32, u32, u32),
+    /// From a clause, literal and side, into a clause, literal and subterm.
+    Superpose(u32, u32, u32, u32, u32, TermId),
+    /// Equality resolution: clause, literal.
+    Reflect(u32, u32),
+    /// Equality factoring: clause, literals.
+    EqFactor(u32, u32, u32),
 }
 
 pub struct Eres {
@@ -195,7 +216,9 @@ pub struct Eres {
     bot: TermId,
     u: Unifier,
     tasks: VecDeque<Task>,
-    refuted: Option<Vec<Pair>>,
+    /// Native equality, if the problem has equality.
+    eq: Option<Equality>,
+    refuted: Option<(Vec<Pair>, Vec<Vec<Lit>>)>,
     cand: Vec<u32>,
     /// Per clause, the last subsumption test it took part in (`round`): each
     /// candidate is tested once per new clause.
@@ -226,17 +249,25 @@ impl Saturate for Eres {
     fn saturate(&mut self, st: &mut Store, until: Instant) -> Status {
         let mut ticks = 0u32;
         loop {
-            if let Some(p) = self.refuted.take() {
-                return Status::Refuted(p);
+            if let Some((pairs, lemmas)) = self.refuted.take() {
+                return Status::Refuted(pairs, lemmas);
             }
             ticks = ticks.wrapping_add(1);
             if ticks.is_multiple_of(16) && Instant::now() >= until {
                 return Status::Running;
             }
             if let Some(t) = self.tasks.pop_front() {
+                let dead = |c: u32| self.clauses[c as usize].dead;
                 match t {
+                    Task::Resolve(a, _, b, _) | Task::Superpose(a, _, _, b, _, _) if dead(a) || dead(b) => {}
+                    Task::Factor(c, ..) | Task::Reflect(c, _) | Task::EqFactor(c, ..) if dead(c) => {}
                     Task::Resolve(a, i, b, j) => self.resolve(st, a, i as usize, b, j as usize),
                     Task::Factor(c, i, j) => self.factor(st, c, i as usize, j as usize),
+                    Task::Superpose(f, i, k, c, j, t) => {
+                        self.superpose(st, f, i as usize, k as usize, c, j as usize, t)
+                    }
+                    Task::Reflect(c, i) => self.reflect(st, c, i as usize),
+                    Task::EqFactor(c, i, j) => self.eq_factor(st, c, i as usize, j as usize),
                 }
                 continue;
             }
@@ -251,7 +282,15 @@ impl Saturate for Eres {
 }
 
 impl Eres {
-    pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, opts: Options) -> Self {
+    /// `replaced`: equality is native, and these inputs are the axioms that
+    /// it replaces.
+    pub fn new(
+        st: &mut Store,
+        lifted: &[Lifted],
+        bot: TermId,
+        opts: Options,
+        replaced: Option<&[bool]>,
+    ) -> Self {
         let mut me = Eres {
             gvars: Vec::new(),
             defs: Defs::default(),
@@ -275,6 +314,7 @@ impl Eres {
             bot,
             u: Unifier::default(),
             tasks: VecDeque::new(),
+            eq: replaced.map(|_| Equality::new(st.sym("=", 2, true))),
             refuted: None,
             cand: Vec::new(),
             stamp: Vec::new(),
@@ -288,6 +328,9 @@ impl Eres {
         };
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
+            if replaced.is_some_and(|r| r[i]) {
+                continue;
+            }
             // the lifted variables, as 0..k
             let map: FxHashMap<u32, TermId> =
                 l.gvars.iter().enumerate().map(|(k, &(v, _))| (v, st.var(k as u32))).collect();
@@ -297,7 +340,7 @@ impl Eres {
                 Some(clauses) => {
                     for c in clauses {
                         if c.is_empty() {
-                            me.refuted = Some(Vec::new()); // the input is false: the SAT solver sees it
+                            me.refuted = Some(Default::default()); // the input is false: the SAT solver sees it
                         } else {
                             me.input_clause(st, i as u32, c);
                         }
@@ -310,7 +353,10 @@ impl Eres {
                     me.defs.extend(defs);
                     for c in cs {
                         if c.lits.is_empty() {
-                            me.refuted = Some(Vec::new());
+                            me.refuted = Some(Default::default());
+                            continue;
+                        }
+                        if tree_size(st, &c.lits) > MAX_SIZE {
                             continue;
                         }
                         let own = me.gvars[i].clone().into_boxed_slice();
@@ -327,6 +373,9 @@ impl Eres {
     /// A clause of input `input` (literals over its lifted variables
     /// `0..k`): it stands at the input's own terms.
     fn input_clause(&mut self, st: &mut Store, input: u32, lits: Vec<Lit>) {
+        if tree_size(st, &lits) > MAX_SIZE {
+            return;
+        }
         // number its variables in order of occurrence
         let mut order: Vec<u32> = Vec::new();
         for &(a, _) in &lits {
@@ -386,7 +435,15 @@ impl Eres {
         if lits.len() == 1 {
             let (a, s) = lits[0];
             let info = &st.atoms[a as usize];
-            self.sub1.entry((info.pred, s)).or_insert_with(PDTree::new).insert(st, &info.args, id);
+            let tree = self.sub1.entry((info.pred, s)).or_insert_with(PDTree::new);
+            tree.insert(st, &info.args, id);
+            if let Some([x, y]) = self.sides(st, a) {
+                self.sub1.entry((st.atoms[a as usize].pred, s)).or_insert_with(PDTree::new).insert(
+                    st,
+                    &[y, x],
+                    id,
+                );
+            }
         } else {
             let (mut x, mut y) = if lits.len() == 2 { (lits[0], lits[1]) } else { (by[0], by[1]) };
             if lit_key(st, x) > lit_key(st, y) {
@@ -410,6 +467,7 @@ impl Eres {
             ids,
             just,
             active: false,
+            dead: false,
         });
         id
     }
@@ -440,6 +498,9 @@ impl Eres {
     /// Take clause `g`: make it, index the literals it infers on, and
     /// queue its inferences with the active clauses.
     fn given(&mut self, st: &mut Store, g: u32) {
+        if self.eq.is_some() && self.resimplify(st, g) {
+            return;
+        }
         let t0 = Instant::now();
         self.make(st, g);
         self.stats.us_make += t0.elapsed().as_micros() as u64;
@@ -453,16 +514,18 @@ impl Eres {
         }
         let sel = self.clauses[g as usize].sel;
         // the literals it infers on: the selected one, else the maximal ones
+        let eq = self.eq_pred();
         let elig: Vec<usize> = if sel != NONE {
             vec![sel as usize]
         } else {
-            (0..lits.len()).filter(|&i| crate::order::maximal(st, &lits, i)).collect()
+            (0..lits.len()).filter(|&i| crate::order::maximal(st, eq, &lits, i)).collect()
         };
         if sel == NONE {
             for &i in &elig {
                 let (pi, si) = (st.atoms[lits[i].0 as usize].pred, lits[i].1);
                 for j in 0..lits.len() {
                     if j == i
+                        || Some(pi) == eq
                         || lits[j].1 != si
                         || st.atoms[lits[j].0 as usize].pred != pi
                         || (j < i && elig.contains(&j))
@@ -475,12 +538,20 @@ impl Eres {
         }
         for &i in &elig {
             let (a, s) = lits[i];
+            if Some(st.atoms[a as usize].pred) == eq {
+                continue;
+            }
             for (c, j) in self.partners(st, a, !s) {
                 self.tasks.push_back(Task::Resolve(g, i as u32, c, j));
             }
         }
         for &i in &elig {
-            self.index_lit(st, g, i as u32, lits[i].0, lits[i].1);
+            if Some(st.atoms[lits[i].0 as usize].pred) != eq {
+                self.index_lit(st, g, i as u32, lits[i].0, lits[i].1);
+            }
+        }
+        if eq.is_some() {
+            self.given_equality(st, g, &elig);
         }
     }
 
@@ -498,7 +569,8 @@ impl Eres {
         let Some(idx) = self.act.get(&(pred, sign)) else { return Vec::new() };
         self.cand.clear();
         idx.unifiable(&fingerprint(st, &st.atoms[a as usize].args), &mut self.cand);
-        self.cand.iter().map(|&s| self.slots[s as usize]).collect()
+        let live = |&(c, _): &(u32, u32)| !self.clauses[c as usize].dead;
+        self.cand.iter().map(|&s| self.slots[s as usize]).filter(live).collect()
     }
 
     fn resolve(&mut self, st: &mut Store, a: u32, i: usize, b: u32, j: usize) {
@@ -561,22 +633,14 @@ impl Eres {
     ) {
         self.stats.generated += 1;
         // duplicates and tautologies
-        let mut i = 0;
-        while i < lits.len() {
-            if lits[..i].contains(&lits[i]) {
-                lits.remove(i);
-                continue;
-            }
-            if lits[..i].contains(&(lits[i].0, !lits[i].1)) {
-                self.stats.tautologies += 1;
-                return;
-            }
-            i += 1;
+        if tidy(&mut lits) {
+            self.stats.tautologies += 1;
+            return;
         }
         let n0 = names.len() as u32;
         // the premises at the values of their variables, over the names of
         // the clause's variables (and further ones, which stand for `bot`)
-        let mut pv: Vec<(u32, Box<[TermId]>)> = prem
+        let pv: Vec<(u32, Box<[TermId]>)> = prem
             .iter()
             .map(|&(p, b)| {
                 let vals: Box<[TermId]> = (0..self.clauses[p as usize].nvars)
@@ -588,9 +652,20 @@ impl Eres {
                 (p, vals)
             })
             .collect();
+        self.derive(st, lits, pv, n0);
+    }
+
+    /// A derived clause from its premises at the values of their variables,
+    /// over its variables `0..n0`, all in `lits`, and further ones. With
+    /// native equality any of them may be missing from `lits`.
+    fn derive(&mut self, st: &mut Store, mut lits: Vec<Lit>, mut pv: Vec<(u32, Box<[TermId]>)>, n0: u32) {
+        if let Simplified::Tautology = self.simplify(st, &mut lits, &mut pv) {
+            self.stats.tautologies += 1;
+            return;
+        }
         // unit deletion: a literal whose complement is an instance of an
         // active unit clause goes, and the unit is a premise
-        let mut deleted = false;
+        let mut deleted = self.eq.is_some();
         let mut k = 0;
         while k < lits.len() {
             let (a, s) = lits[k];
@@ -631,11 +706,11 @@ impl Eres {
             n0
         };
         if lits.is_empty() {
-            self.refute(st, &pv);
+            self.refute(st, pv);
             return;
         }
         let weight = clause_weight(st, &lits);
-        if weight > self.opts.max_weight {
+        if weight > self.opts.max_weight || tree_size(st, &lits) > MAX_SIZE {
             self.stats.heavy += 1;
             return;
         }
@@ -853,15 +928,31 @@ impl Eres {
     /// the values of its variables.
     fn unit_match(&mut self, st: &Store, a: AtomId, s: bool) -> Option<(u32, Box<[TermId]>)> {
         let pred = st.atoms[a as usize].pred;
+        let found = self.unit_match_args(st, pred, &st.atoms[a as usize].args, s);
+        match self.sides(st, a) {
+            Some([x, y]) if found.is_none() => self.unit_match_args(st, pred, &[y, x], s),
+            _ => found,
+        }
+    }
+
+    fn unit_match_args(
+        &mut self,
+        st: &Store,
+        pred: SymId,
+        args: &[TermId],
+        s: bool,
+    ) -> Option<(u32, Box<[TermId]>)> {
         let dt = self.units.get_mut(&(pred, s))?;
         self.cand.clear();
-        dt.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
+        dt.generalizations(st, args, &mut self.cand);
         for &uc in &self.cand {
             let x = &self.clauses[uc as usize];
             self.mbind.clear();
             self.mbind.resize(x.nvars as usize, None);
             self.mtrail.clear();
-            if match_atom(st, x.lits[0].0, a, &mut self.mbind, &mut self.mtrail) {
+            let atom = &st.atoms[x.lits[0].0 as usize];
+            let (mbind, mtrail) = (&mut self.mbind, &mut self.mtrail);
+            if atom.args.iter().zip(args).all(|(&p, &t)| match_term(st, p, t, mbind, mtrail)) {
                 let bot = self.bot;
                 return Some((uc, self.mbind.iter().map(|b| b.unwrap_or(bot)).collect()));
             }
@@ -871,12 +962,12 @@ impl Eres {
 
     /// The empty clause from the premises at their values (variables
     /// standing for `bot`): the refutation's pairs.
-    fn refute(&mut self, st: &mut Store, pv: &[(u32, Box<[TermId]>)]) {
+    fn refute(&mut self, st: &mut Store, pv: Vec<(u32, Box<[TermId]>)>) {
         let bot = self.bot;
         let env = |_: u32| Some(bot);
         let mut memo = FxHashMap::default();
         let mut pairs = Vec::new();
-        for (p, vals) in pv {
+        for (p, vals) in &pv {
             let x = &self.clauses[*p as usize];
             let mut m: FxHashMap<u32, TermId> = FxHashMap::default();
             for (j, &t) in vals.iter().enumerate() {
@@ -885,13 +976,16 @@ impl Eres {
             pairs.extend(chain(st, &x.own, &m));
         }
         let roots: Vec<u32> = pv.iter().map(|&(p, _)| p).collect();
-        pairs.extend(self.dag_pairs(&roots));
+        let mut lemmas = self.step_lemmas(st, &[], &pv, &env);
+        pairs.extend(self.dag_pairs(st, &roots, &mut lemmas));
         self.stats.proof_pairs = pairs.len();
-        self.refuted = Some(pairs);
+        self.stats.lemmas = lemmas.len();
+        self.refuted = Some((pairs, lemmas));
     }
 
-    /// The pairs of the clauses that `roots` depend on, `roots` included.
-    fn dag_pairs(&mut self, roots: &[u32]) -> Vec<Pair> {
+    /// The pairs of the clauses that `roots` depend on, `roots` included;
+    /// `lemmas` gets their equality lemmas.
+    fn dag_pairs(&mut self, st: &mut Store, roots: &[u32], lemmas: &mut Vec<Vec<Lit>>) -> Vec<Pair> {
         let mut seen = FxHashSet::default();
         let mut todo = roots.to_vec();
         let mut out = Vec::new();
@@ -905,6 +999,12 @@ impl Eres {
             }
             if let Origin::Derived { prem } = &x.origin {
                 todo.extend(prem.iter().map(|&(p, _)| p));
+                if self.eq.is_some() {
+                    let vals = closed_values(st, &x.own);
+                    let bot = self.bot;
+                    let env = |w: u32| Some(vals.get(w as usize).copied().unwrap_or(bot));
+                    lemmas.extend(self.step_lemmas(st, &x.lits, prem, &env));
+                }
             }
         }
         self.stats.proof_clauses = seen.len();
@@ -925,14 +1025,7 @@ impl Eres {
         let own = own_terms(st, form, n);
         self.stats.lemma_terms += own.len();
         // the closed values of its variables
-        let mut vals: Vec<TermId> = Vec::with_capacity(n as usize);
-        for &(_, e) in &own {
-            let t = {
-                let env = |w: u32| vals.get(w as usize).copied();
-                st.subst_term(e, &env, &mut FxHashMap::default())
-            };
-            vals.push(t);
-        }
+        let vals = closed_values(st, &own);
         let bot = self.bot;
         let env = |w: u32| Some(vals.get(w as usize).copied().unwrap_or(bot));
         let mut memo = FxHashMap::default();
@@ -952,6 +1045,17 @@ impl Eres {
         x.own = own.into_boxed_slice();
         x.just = Some(pairs.into_boxed_slice());
     }
+}
+
+/// The closed values of a clause's variables: its own epsilon terms, each
+/// with the outer ones in place of their variables.
+fn closed_values(st: &mut Store, own: &[(u32, TermId)]) -> Vec<TermId> {
+    let mut vals: Vec<TermId> = Vec::with_capacity(own.len());
+    for &(_, e) in own {
+        let t = st.subst_term(e, &|w| vals.get(w as usize).copied(), &mut FxHashMap::default());
+        vals.push(t);
+    }
+    vals
 }
 
 /// A literal's predicate and sign: the order of the two literals of a key

@@ -62,6 +62,8 @@ pub struct TermInfo {
     /// Size of the term, where an epsilon term counts as one symbol over
     /// its largest argument (saturating).
     pub weight: u32,
+    /// Size of the term as a tree (saturating).
+    pub size: u32,
     /// Nesting depth of epsilon symbols.
     pub eps_depth: u32,
 }
@@ -207,8 +209,8 @@ impl Store {
     }
 
     fn insert_node(&mut self, h: u64, node: TermNode) -> TermId {
-        let (ground, weight, eps_depth) = match &node {
-            TermNode::Var(_) => (false, 1, 0),
+        let (ground, weight, size, eps_depth) = match &node {
+            TermNode::Var(_) => (false, 1, 1, 0),
             TermNode::App(s, args) => {
                 // An epsilon term counts as one symbol over its largest
                 // argument: the arguments of the terms of one quantifier
@@ -217,21 +219,23 @@ impl Store {
                 let eps = self.eps_type_of_sym(*s).is_some();
                 let mut g = true;
                 let mut w = 0u32;
+                let mut n = 1u32;
                 let mut d = 0u32;
                 for &a in args.iter() {
                     let i = &self.terms[a as usize];
                     g &= i.ground;
                     w = if eps { w.max(i.weight) } else { w.saturating_add(i.weight) };
+                    n = n.saturating_add(i.size);
                     d = d.max(i.eps_depth);
                 }
                 if eps {
                     d += 1;
                 }
-                (g, w.saturating_add(1), d)
+                (g, w.saturating_add(1), n, d)
             }
         };
         let id = self.terms.len() as TermId;
-        self.terms.push(TermInfo { node, ground, weight, eps_depth });
+        self.terms.push(TermInfo { node, ground, weight, size, eps_depth });
         if let std::collections::hash_map::Entry::Vacant(e) = self.term_map.entry(h) {
             e.insert(id);
         } else {

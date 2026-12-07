@@ -1,6 +1,7 @@
 //! The strategies: their names and settings on the command line, and what
 //! they have in common.
 
+use crate::clausify::Lit;
 use crate::eres::{self, Eres};
 use crate::instgen::{self, InstGen};
 use crate::problem::Problem;
@@ -79,7 +80,11 @@ impl Strategy {
                 (Kind::Unit(o), 'w', Some(n)) => o.max_weight = n,
                 (Kind::Unit(o), 'r', Some(n)) => o.ratio = n as usize,
                 (Kind::Unit(o), 'v', Some(n)) => o.max_vars = n,
-                (Kind::Eres(o), _, None) if s == "nosel" => o.select = false,
+                (Kind::Eres(o), _, None) => match s {
+                    "nosel" => o.select = false,
+                    "axioms" => o.axioms = true,
+                    _ => return None,
+                },
                 (Kind::Eres(o), 'w', Some(n)) => o.max_weight = n,
                 _ => return None,
             }
@@ -109,7 +114,8 @@ impl Strategy {
             Kind::Eres(o) => {
                 let lifted = problem.lift(st)?;
                 let r = Refutation::new(st, &problem.inputs, config);
-                let eres = Eres::new(r.st, &lifted, r.bot, o);
+                let replaced = if o.axioms { None } else { problem.replaced_axioms(r.st) };
+                let eres = Eres::new(r.st, &lifted, r.bot, o, replaced.as_deref());
                 Some(Box::new(Saturation::new(r, eres)))
             }
         }
@@ -126,8 +132,9 @@ impl fmt::Display for Strategy {
 pub enum Status {
     Running,
     Saturated,
-    /// Refuted: the critical formulas that refute the input.
-    Refuted(Vec<Pair>),
+    /// Refuted: the critical formulas that refute the input, and the
+    /// equality lemmas they need.
+    Refuted(Vec<Pair>, Vec<Vec<Lit>>),
 }
 
 /// A saturation procedure: it derives facts or clauses until `until`, a
@@ -157,13 +164,16 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
             return Step::Done(Outcome::Timeout);
         }
         self.r.stats.rounds += 1;
-        let pairs = match self.procedure.saturate(self.r.st, self.r.config.until(SLICE)) {
+        let (pairs, lemmas) = match self.procedure.saturate(self.r.st, self.r.config.until(SLICE)) {
             Status::Running => return Step::Continue,
             Status::Saturated => return Step::Stopped,
-            Status::Refuted(pairs) => pairs,
+            Status::Refuted(pairs, lemmas) => (pairs, lemmas),
         };
         for p in pairs {
             self.r.add(p);
+        }
+        for l in lemmas {
+            self.r.add_lemma(l);
         }
         match self.r.solve() {
             Some(false) => Step::Done(Outcome::Proved),

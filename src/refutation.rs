@@ -2,7 +2,9 @@
 //! formulas and the critical formulas found so far, and the certified proof
 //! once it is unsatisfiable. Every strategy ends here.
 
+use crate::clausify::{Lit, clause_form};
 use crate::cnf::Encoder;
+use crate::euf;
 use crate::store::{AtomId, FId, Store, SymKind, TermId, TermNode};
 use crate::translate::Input;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -66,6 +68,8 @@ pub struct Proof {
     pub inputs: Vec<usize>,
     /// (epsilon term, witness, critical formula) of the instances used.
     pub core: Vec<(TermId, TermId, FId)>,
+    /// The equality lemmas used: clauses valid in logic with equality.
+    pub lemmas: Vec<(Vec<Lit>, FId)>,
     /// The number of critical formulas generated.
     pub generated: usize,
     /// The number of clauses of the propositional refutation.
@@ -95,6 +99,8 @@ pub struct Refutation<'a> {
     model: Vec<bool>,
     added: FxHashSet<Pair>,
     instances: Vec<(TermId, TermId, FId)>,
+    lemmas: Vec<(Vec<Lit>, FId)>,
+    has_lemma: FxHashSet<FId>,
 }
 
 impl<'a> Refutation<'a> {
@@ -118,6 +124,8 @@ impl<'a> Refutation<'a> {
             model: Vec::new(),
             added: FxHashSet::default(),
             instances: Vec::new(),
+            lemmas: Vec::new(),
+            has_lemma: FxHashSet::default(),
         }
     }
 
@@ -153,6 +161,20 @@ impl<'a> Refutation<'a> {
         self.instances.push((e, t, f));
         self.enc.assert(self.st, f, true, None);
         self.flush()
+    }
+
+    /// Add a ground clause valid in logic with equality.
+    pub fn add_lemma(&mut self, lits: Vec<Lit>) {
+        let f = clause_form(self.st, &lits);
+        if !self.has_lemma.insert(f) {
+            return;
+        }
+        if self.config.trace {
+            eprintln!("% [{}] equality   {}", self.stats.rounds, self.st.show_form(f));
+        }
+        self.lemmas.push((lits, f));
+        self.enc.assert(self.st, f, true, None);
+        self.flush();
     }
 
     fn flush(&mut self) -> Vec<AtomId> {
@@ -208,6 +230,7 @@ impl<'a> Refutation<'a> {
         let mut proof = if self.config.minimize { self.core() } else { None }.unwrap_or_else(|| Proof {
             inputs: (0..self.inputs.len()).collect(),
             core: self.instances.clone(),
+            lemmas: self.lemmas.clone(),
             generated: self.instances.len(),
             clauses: 0,
             checked: None,
@@ -230,11 +253,13 @@ impl<'a> Refutation<'a> {
         };
         let input_guards: Vec<i32> = self.inputs.iter().map(|i| guarded(i.form)).collect();
         let instance_guards: Vec<i32> = self.instances.iter().map(|i| guarded(i.2)).collect();
+        let lemma_guards: Vec<i32> = self.lemmas.iter().map(|l| guarded(l.1)).collect();
         let mut sat = new_solver(self.config.deadline);
         for c in enc.out.drain(..) {
             sat.add_clause(c);
         }
-        let all: Vec<i32> = input_guards.iter().chain(&instance_guards).copied().collect();
+        let all: Vec<i32> =
+            input_guards.iter().chain(&instance_guards).chain(&lemma_guards).copied().collect();
         let on = failed(&mut sat, &all)?;
         let on: FxHashSet<i32> = shrink(&mut sat, on, self.config.until(SHRINK_TIME)).into_iter().collect();
         Some(Proof {
@@ -243,13 +268,18 @@ impl<'a> Refutation<'a> {
                 .filter(|&i| on.contains(&instance_guards[i]))
                 .map(|i| self.instances[i])
                 .collect(),
+            lemmas: (0..self.lemmas.len())
+                .filter(|&i| on.contains(&lemma_guards[i]))
+                .map(|i| self.lemmas[i].clone())
+                .collect(),
             generated: self.instances.len(),
             clauses: 0,
             checked: None,
         })
     }
 
-    /// Rebuild the proof's critical formulas, encode them afresh, and refute
+    /// Rebuild the proof's critical formulas, check its equality lemmas by
+    /// congruence closure, encode them afresh, and refute
     /// them again, trusting only the unit-propagation checker. At the
     /// deadline the proof stays unchecked.
     fn check(&mut self, proof: &mut Proof) {
@@ -265,6 +295,15 @@ impl<'a> Refutation<'a> {
             let again = self.st.critical(e, t);
             assert_eq!(again, f, "critical formula is not reproduced by the constructor");
             enc.assert(self.st, again, true, None);
+        }
+        for (lits, f) in &proof.lemmas {
+            if config.expired() {
+                return;
+            }
+            let eq = self.st.sym("=", 2, true);
+            assert!(euf::valid(self.st, eq, lits), "an equality lemma is not valid");
+            assert_eq!(clause_form(self.st, lits), *f, "an equality lemma is not its clause");
+            enc.assert(self.st, *f, true, None);
         }
         let clauses = std::mem::take(&mut enc.out);
         proof.clauses = clauses.len();

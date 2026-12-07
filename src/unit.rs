@@ -35,7 +35,9 @@ use crate::refutation::{Pair, chain, own_terms};
 use crate::store::{AtomId, Store, SymId, TermId};
 use crate::strategy::{Saturate, Status};
 use crate::translate::Lifted;
-use crate::under::{atom_weight_under, canon_under, ground_under, resolve_atom, unify_atoms, vars_of};
+use crate::under::{
+    MAX_SIZE, atom_weight_under, canon_under, ground_under, resolve_atom, tree_size, unify_atoms, vars_of,
+};
 use crate::unify::Unifier;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
@@ -174,7 +176,7 @@ pub struct Units {
 impl Saturate for Units {
     fn saturate(&mut self, st: &mut Store, until: Instant) -> Status {
         if let Some(p) = self.refuted.take() {
-            return Status::Refuted(p);
+            return Status::Refuted(p, Vec::new());
         }
         loop {
             let g = match self.inputs_left.pop_front() {
@@ -188,7 +190,7 @@ impl Saturate for Units {
                 },
             };
             if self.given(st, g) {
-                return Status::Refuted(self.refuted.take().unwrap_or_default());
+                return Status::Refuted(self.refuted.take().unwrap_or_default(), Vec::new());
             }
             if Instant::now() >= until {
                 return Status::Running;
@@ -236,6 +238,9 @@ impl Units {
             let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
             let Some(clauses) = distribute(st, f, true, MAX_CLAUSES) else { continue };
             for c in clauses {
+                if tree_size(st, &c) > MAX_SIZE {
+                    continue;
+                }
                 match c.len() {
                     0 => me.refuted = Some(Vec::new()), // the input is false: the SAT solver sees it
                     1 => me.input_fact(st, i as u32, c[0]),
@@ -360,6 +365,9 @@ impl Units {
         let mut memo = FxHashMap::default();
         let atom = resolve_atom(st, &self.u, a, 0, &mut names, &mut memo);
         let n = names.len() as u32;
+        if tree_size(st, &[(atom, s)]) > MAX_SIZE {
+            return None;
+        }
         if self.fact_of.contains_key(&(atom, s)) {
             self.stats.duplicate += 1;
             return None;

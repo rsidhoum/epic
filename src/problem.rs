@@ -31,8 +31,8 @@ pub fn load(file: &Path, root: Option<PathBuf>) -> Result<Vec<Statement>, Reject
 }
 
 impl Problem {
-    /// The problem, translated in `st`. Equality is an ordinary predicate
-    /// with its axioms.
+    /// The problem, translated in `st`, with the equality axioms if it
+    /// uses equality.
     pub fn new(name: String, mut statements: Vec<Statement>, st: &mut Store) -> Result<Self, Rejected> {
         if tptp::uses_equality(&statements) {
             statements.extend(tptp::equality_axioms(&statements));
@@ -44,6 +44,19 @@ impl Problem {
 
     pub fn has_conjecture(&self) -> bool {
         self.statements.iter().any(|s| s.role == Role::Conjecture)
+    }
+
+    /// Per input formula, is it an equality axiom that native equality
+    /// replaces? `None` if equality stays a predicate: the problem has none,
+    /// or it has epsilon terms, which equality does not see through.
+    pub fn replaced_axioms(&self, st: &Store) -> Option<Vec<bool>> {
+        let eq = |s: &Statement| &*s.file == tptp::EQUALITY_AXIOMS;
+        if st.per_occurrence || !self.statements.iter().any(eq) {
+            return None;
+        }
+        // (the inequality of distinct objects is no theorem)
+        let replaced = |s: &Statement| eq(s) && !s.name.starts_with("epic_equality_distinct");
+        Some(self.inputs.iter().map(|i| i.sources.iter().all(|&k| replaced(&self.statements[k]))).collect())
     }
 
     /// The formulas with their epsilon terms of universal force read as

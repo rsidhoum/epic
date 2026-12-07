@@ -14,6 +14,8 @@
 //!   of existential force: a quantifier of universal force instantiates).
 //! - Each critical instance `A(t) => A(epsK(..))` used follows from the
 //!   choice axiom of `epsK` (`thm`).
+//! - Each equality lemma used, a ground clause, is valid in logic with
+//!   equality (after the definitions of the terms it names).
 //! - `$false` follows propositionally from those formulas (`thm`; the
 //!   refutation is checked by reverse unit propagation).
 
@@ -574,6 +576,9 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof) {
         proof.core.len(),
         proof.generated
     );
+    if !proof.lemmas.is_empty() {
+        println!("% It uses {} equality lemmas, checked by congruence closure.", proof.lemmas.len());
+    }
     match proof.checked {
         Some(l) => println!(
             "% The last step is a propositional refutation of {} clauses, checked by reverse unit propagation ({} lemmas).",
@@ -600,6 +605,7 @@ fn printed_formulas(st: &Store, inputs: &[Input], proof: &Proof) -> Vec<(FId, u6
         roots.push((f, 1));
         types.extend(st.eps_type(e));
     }
+    roots.extend(proof.lemmas.iter().map(|l| (l.1, 1)));
     // the types those mention, and the types theirs mention
     let mut seen_t: FxHashSet<TermId> = FxHashSet::default();
     let mut stack: Vec<TermId> = Vec::new();
@@ -695,6 +701,25 @@ impl Printer<'_> {
             let mut u = Uses::default();
             let formula = p.form(f, None, &mut u);
             let r = p.step("critical_instance", formula, u, vec![axiom]);
+            premises.push(r);
+        }
+        for &(_, f) in &proof.lemmas {
+            let mut u = Uses::default();
+            let formula = p.form(f, None, &mut u);
+            // valid in itself, unless it names terms
+            let r = if u.defs.is_empty() {
+                p.add(Rec {
+                    lang: "fof",
+                    name: None,
+                    role: "plain",
+                    formula,
+                    source: Source::Fixed("introduced(theory(equality),[])".into()),
+                    parents: Vec::new(),
+                    uses: u,
+                })
+            } else {
+                p.step("equality_lemma", formula, u, Vec::new())
+            };
             premises.push(r);
         }
         premises

@@ -34,6 +34,7 @@ Strategies:
                           unit:lazy   subsumption only when a fact is taken
                           eres:wN     heaviest clause kept (1000)
                           eres:nosel  no literal selection
+                          eres:axioms equality by its axioms
                         default, also called epsilon:
                           fifo,cost,eres,eres:nosel,unit:w32:r8,unit:neg,
                           unit:r16,unit:v5

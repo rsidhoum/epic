@@ -11,6 +11,7 @@ mod clausify;
 mod cli;
 mod cnf;
 mod eres;
+mod euf;
 mod index;
 mod instgen;
 mod order;

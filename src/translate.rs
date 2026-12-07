@@ -103,7 +103,7 @@ impl<'a> Translator<'a> {
                 let atom = self.st.atom(s, a);
                 self.st.f_atom(atom)
             }
-            // an ordinary predicate: `main` adds the equality axioms
+            // a predicate: `Problem::new` adds the equality axioms
             PForm::Eq(a, b) => {
                 let x = self.term(a)?;
                 let y = self.term(b)?;

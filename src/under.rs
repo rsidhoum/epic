@@ -1,8 +1,20 @@
 //! Terms and atoms under a unifier: their weight, hash and instances.
 
+use crate::clausify::Lit;
 use crate::store::{AtomId, Store, SymKind, TermId, TermNode};
 use crate::unify::Unifier;
 use rustc_hash::FxHashMap;
+
+/// Clauses larger than this as trees are dropped: the arguments of epsilon
+/// terms repeat each other, and a small term can be a huge tree, which the
+/// indexes walk.
+pub const MAX_SIZE: u32 = 50_000;
+
+/// The size of the literals as trees.
+pub fn tree_size(st: &Store, lits: &[Lit]) -> u32 {
+    let args = lits.iter().flat_map(|l| st.atoms[l.0 as usize].args.iter());
+    args.fold(0u32, |n, &t| n.saturating_add(st.terms[t as usize].size))
+}
 
 /// The variables of `t`, in order of first occurrence, added to `out`.
 pub fn vars_of(st: &Store, t: TermId, out: &mut Vec<u32>) {

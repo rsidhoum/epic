@@ -84,3 +84,9 @@ counter.p                    Unsatisfiable        --strategies epsilon
 cd.p                         Unsatisfiable        --strategies unit:lazy
 cd.p                         GaveUp               --strategies unit:v1
 cd.p                         Unsatisfiable        --strategies unit:v2
+# native equality
+group.p                      Unsatisfiable        --strategies eres
+group.p                      Unsatisfiable        --strategies eres:nosel
+equality.p                   Theorem              --strategies eres
+equality-congruence.p        Theorem              --strategies eres
+distinct-objects.p           Theorem              --strategies eres
