@@ -5,6 +5,7 @@ rating is above 0 (by default). Ctrl-C any time: the same command resumes.
   tools/bench.py                         all of them, 10 s each, epsilon preset
   tools/bench.py --max-rating 0.3        only the easier ones
   tools/bench.py -t 30 --limit 100       30 s each, 100 problems evenly spread
+  tools/bench.py --equality              the problems with equality instead
   tools/bench.py --list                  count the problems, run nothing
 
 Each problem runs in its own systemd scope capped at --mem. Results go to
@@ -39,11 +40,12 @@ def header(path):
 
 def problems(a):
     out = []
+    eq = "[SP]EQ" if a.equality else "NEQ"  # SEQ, PEQ: some, only equality
     for p in sorted((a.tptp / "Problems").glob("*/*.p")):
         if not re.search(r"\d[-+]\d", p.name):  # CNF (-) or FOF (+)
             continue
         spc, r = header(p)
-        if spc and r is not None and re.match(r"(FOF|CNF)_(THM|UNS|CAX)_(RFO|EPR)_NEQ", spc) \
+        if spc and r is not None and re.match(rf"(FOF|CNF)_(THM|UNS|CAX)_(RFO|EPR)_{eq}", spc) \
                 and a.min_rating <= r <= a.max_rating:
             out.append((p, spc, r))
     out.sort(key=lambda x: (x[2], x[0].name))
@@ -69,7 +71,7 @@ def run(a, epic, out, p):
     # -9 / 137: killed, by the memory cap
     status = m.group(1) if m else "MemoryOut" if rc in (-9, 137) else "Timeout" if rc is None else f"Error({rc})"
     w = re.search(r"% strategy: ([\w:]+)", s)
-    c = re.search(r"checked (\w+)", s)
+    c = re.search(r"^% stats: .*checked (\w+)", s, re.M)
     ok = status in GOOD
     return rc, status, wall, w.group(1) if ok and w else "", c.group(1) if ok and c else ""
 
@@ -118,6 +120,7 @@ def main():
     ap.add_argument("--strategies", default="epsilon", help="as for epic (epsilon)")
     ap.add_argument("--min-rating", type=float, default=0.01)
     ap.add_argument("--max-rating", type=float, default=1.0)
+    ap.add_argument("--equality", action="store_true", help="the problems with equality instead")
     ap.add_argument("--limit", type=int, help="only this many, evenly spread over the ratings")
     ap.add_argument("--out", type=Path, help="results folder")
     ap.add_argument("--tptp", type=Path, default=HOME / "work/TPTP-v10.0.0")
@@ -133,7 +136,7 @@ def main():
 
     git = lambda *x: subprocess.run(["git", "-C", str(REPO), *x], capture_output=True, text=True).stdout.strip()
     commit = git("rev-parse", "--short", "HEAD") + ("-dirty" if git("status", "--porcelain", "src") else "")
-    name = f"{commit}-{a.strategies.replace(',', '_').replace(':', '-')}-{a.time}s-{a.mem}-j{a.jobs}"
+    name = f"{commit}-{a.strategies.replace(',', '_').replace(':', '-')}-{a.time}s-{a.mem}-j{a.jobs}{'-eq' if a.equality else ''}"
     out = (a.out or HOME / "work/epic-bench" / name).resolve()
     (out / "out").mkdir(parents=True, exist_ok=True)
     epic = out / "epic"  # a copy: rebuilding meanwhile changes nothing
