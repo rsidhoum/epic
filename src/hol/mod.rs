@@ -2,9 +2,11 @@
 
 mod elab;
 mod encode;
+mod heads;
 mod sorts;
 mod templates;
 mod term;
 
-pub use encode::{DEFINITIONS, TEMPLATES, encode};
-pub use sorts::{Sorting, Sorts};
+pub use encode::{DEFINITIONS, EXTENSIONALITY, TEMPLATES, encode};
+pub use heads::{Applied, Heads};
+pub use sorts::{Head, Sorting, Sorts};

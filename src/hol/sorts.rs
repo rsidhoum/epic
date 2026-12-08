@@ -9,7 +9,8 @@
 
 use super::term::Ty;
 use crate::store::{AtomId, FId, FNode, Store, SymId, TermId, TermNode};
-use rustc_hash::FxHashMap;
+use crate::tptp::{PForm, PTerm};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// By name and arity: the types of the arguments, and of the value. The
 /// variables of quantifiers have different names.
@@ -18,6 +19,51 @@ pub struct Sorts {
     pub funs: FxHashMap<(String, usize), (Vec<Ty>, Ty)>,
     pub preds: FxHashMap<(String, usize), Vec<Ty>>,
     pub vars: FxHashMap<String, Ty>,
+    /// The predicate that makes a formula of a term, and the functions that
+    /// apply one to an argument.
+    pub holds: String,
+    pub aps: FxHashSet<String>,
+}
+
+/// What a definition defines: a symbol, of some arity, applied to so many
+/// further arguments.
+#[derive(Clone, Debug)]
+pub struct Head {
+    pub symbol: String,
+    pub arity: usize,
+    pub applied: u32,
+}
+
+impl Sorts {
+    /// What the axiom `f` of a symbol or of a lambda term defines.
+    pub fn defines(&self, f: &PForm) -> Option<Head> {
+        let mut f = f;
+        while let PForm::Forall(_, g) = f {
+            f = g;
+        }
+        let f = match f {
+            PForm::Iff(a, _) | PForm::Not(a) => a,
+            f => f,
+        };
+        let mut t = match f {
+            PForm::Atom(p, args) if *p == self.holds => args.first()?,
+            PForm::Eq(l, _) => l,
+            _ => return None,
+        };
+        let mut applied = 0;
+        loop {
+            match t {
+                PTerm::App(f, args) if args.len() == 2 && self.aps.contains(f) => {
+                    applied += 1;
+                    t = &args[0];
+                }
+                PTerm::App(f, args) => {
+                    return Some(Head { symbol: f.clone(), arity: args.len(), applied });
+                }
+                _ => return None,
+            }
+        }
+    }
 }
 
 /// What is known of the types of the variables `X0..Xn` of an epsilon type.

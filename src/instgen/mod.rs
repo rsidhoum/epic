@@ -42,17 +42,19 @@
 
 mod conflict;
 mod equality;
+mod lambda;
 mod schema;
 mod shape;
 
 use crate::index::fingerprint::Index;
-use crate::problem::Using;
+use crate::problem::{Problem, Using};
 use crate::refutation::{Pair, Refutation};
 use crate::store::{AtomId, FId, FNode, TermId};
 use crate::strategy::{Outcome, Search, Step};
 use crate::unify::Unifier;
 use conflict::{Lit, Pending};
 use equality::Equality;
+use lambda::Lambdas;
 use rustc_hash::{FxHashMap, FxHashSet};
 use schema::{Act, Inst, Key, Schema, TypeInfo};
 use std::cmp::Reverse;
@@ -85,6 +87,8 @@ pub struct InstGen<'a> {
     eq: Option<Equality>,
     /// The input formulas not used.
     left_out: Vec<bool>,
+    /// Lambda terms as witnesses.
+    lambdas: Option<Lambdas>,
     stats: Stats,
 
     // Epsilon terms and their schemas (see `schema`).
@@ -185,17 +189,23 @@ impl<'a> Search<'a> for InstGen<'a> {
             self.insts.len(),
             self.pool.len(),
             self.stats
-        ) + &self.eq.as_ref().map_or_else(String::new, Equality::statistics)
+        ) + &self
+            .lambdas
+            .as_ref()
+            .map_or_else(String::new, |l| format!(" guesses {} unfoldings {}", l.guesses, l.unfoldings))
+            + &self.eq.as_ref().map_or_else(String::new, Equality::statistics)
     }
 }
 
 impl<'a> InstGen<'a> {
-    pub fn new(r: Refutation<'a>, opts: Options, using: Using) -> Self {
+    /// `lambdas`: the lambda terms of the problem are witnesses.
+    pub fn new(r: Refutation<'a>, opts: Options, using: Using, problem: &Problem, lambdas: bool) -> Self {
         let mut me = InstGen {
             r,
             opts,
             eq: None,
             left_out: Vec::new(),
+            lambdas: None,
             stats: Stats::default(),
             type_info: FxHashMap::default(),
             root_type: Vec::new(),
@@ -225,6 +235,9 @@ impl<'a> InstGen<'a> {
             pool_picks: 0,
         };
         me.left_out = using.left_out;
+        if let (Some((sorts, heads)), true) = (&using.higher, lambdas) {
+            me.lambdas = Some(Lambdas::new(me.r.st, problem, sorts, heads));
+        }
         if using.native {
             let kept = me.r.inputs.iter().zip(&me.left_out).filter(|x| !x.1).map(|x| x.0.form);
             me.eq = Some(Equality::new(me.r.st, kept, opts.max_weight));
@@ -263,13 +276,18 @@ impl<'a> InstGen<'a> {
         if self.r.contains((e, t)) {
             return;
         }
-        self.ensure_act(e);
+        if !self.r.st.eps_type(e).is_some_and(|k| self.quiet(k)) {
+            self.ensure_act(e);
+        }
         let atoms = self.r.add((e, t));
         self.register(atoms);
     }
 
     /// Register the terms of atoms new to the SAT problem.
     fn register(&mut self, atoms: Vec<AtomId>) {
+        if let Some(l) = &mut self.lambdas {
+            l.note(self.r.st, &atoms);
+        }
         for a in atoms {
             if let Some([s, t]) = self.eq.as_ref().and_then(|eq| eq.sides(self.r.st, a))
                 && s == t
@@ -285,6 +303,7 @@ impl<'a> InstGen<'a> {
     /// One round: a SAT call, then the instances its model asks for.
     fn round(&mut self) -> Step {
         self.r.stats.rounds += 1;
+        self.unfold_atoms();
         match self.r.solve() {
             None => return Step::Done(Outcome::Timeout),
             Some(false) if self.r.well_sorted() => return Step::Done(Outcome::Proved),
@@ -340,7 +359,7 @@ impl<'a> InstGen<'a> {
         let n = self.acts.len();
         let terms: Vec<TermId> = self.seen_terms.iter().copied().collect();
         for t in terms {
-            if self.r.st.needs_instances(t) {
+            if self.r.st.needs_instances(t) && !self.r.st.eps_type(t).is_some_and(|k| self.quiet(k)) {
                 self.ensure_act(t);
             }
         }
@@ -431,7 +450,8 @@ impl<'a> InstGen<'a> {
         memo.begin(self.r.st.forms.len());
         let mut lits = Vec::new();
         for (i, input) in self.r.inputs.iter().enumerate() {
-            if self.left_out.get(i) == Some(&true) {
+            let defines = self.lambdas.as_ref().is_some_and(|l| l.inputs.contains(&i));
+            if self.left_out.get(i) == Some(&true) || defines {
                 continue;
             }
             self.justify_form(input.form, &mut memo, &mut lits);

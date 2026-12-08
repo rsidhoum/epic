@@ -40,6 +40,7 @@
 //! goes, and the unit counts as a premise). On problems with equality,
 //! superposition and rewriting (`equality`).
 
+mod beta;
 mod equality;
 
 use crate::clausify::{Defs, Lit, clause_form, clausify_from, distribute, expand_defs};
@@ -55,6 +56,7 @@ use crate::subsume::{clause_mask, features, match_atom, match_term, undo};
 use crate::translate::Lifted;
 use crate::under::{MAX_SIZE, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
+use beta::Beta;
 use equality::{Equality, Simplified};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
@@ -71,6 +73,10 @@ const RECENT: usize = 8;
 /// of their literals, longer ones by single literals: the pairs grow as the
 /// square of the length.
 const PAIR_MAX: usize = 6;
+
+/// What a primitive substitution adds to the weight of a clause when it is
+/// picked.
+const GUESS_COST: u32 = 5;
 
 enum Origin {
     /// A clause of an input formula: it stands at the input's terms.
@@ -92,8 +98,12 @@ struct Clause {
     /// every bucket.
     fv: [u8; 32],
     /// The selected (negative) literal, or `NONE` for a clause without
-    /// negative literals.
+    /// negative literals; of a definition, the literal it defines.
     sel: u32,
+    /// Does it define its selected literal (see `beta`)?
+    definition: bool,
+    /// The most primitive substitutions on a path of its derivation.
+    guesses: u32,
     origin: Origin,
     /// The epsilon terms it stands at, outer first, each with the variable
     /// it replaces (outer variables free in it), as `chain` takes them.
@@ -123,6 +133,8 @@ struct Stats {
     pub factors: usize,
     pub sup_tries: usize,
     pub superpositions: usize,
+    /// Clauses with literals unfolded by their definitions.
+    pub unfolded: usize,
     /// Rewrite steps, and active clauses rewritten.
     pub rewritten: usize,
     pub back_rewritten: usize,
@@ -220,6 +232,10 @@ pub struct Eres {
     tasks: VecDeque<Task>,
     /// Native equality, if the problem has equality.
     eq: Option<Equality>,
+    /// Definitions, in a higher-order problem.
+    beta: Option<Beta>,
+    /// Is the inference being made a primitive substitution?
+    guess: bool,
     refuted: Option<(Vec<Pair>, Vec<Vec<Lit>>)>,
     cand: Vec<u32>,
     /// Per clause, the last subsumption test it took part in (`round`): each
@@ -263,10 +279,16 @@ impl Saturate for Eres {
                 match t {
                     Task::Resolve(a, _, b, _) | Task::Superpose(a, _, _, b, _, _) if dead(a) || dead(b) => {}
                     Task::Factor(c, ..) | Task::Reflect(c, _) | Task::EqFactor(c, ..) if dead(c) => {}
-                    Task::Resolve(a, i, b, j) => self.resolve(st, a, i as usize, b, j as usize),
+                    Task::Resolve(a, i, b, j) => {
+                        self.guess = self.definition(a) || self.definition(b);
+                        self.resolve(st, a, i as usize, b, j as usize);
+                        self.guess = false;
+                    }
                     Task::Factor(c, i, j) => self.factor(st, c, i as usize, j as usize),
                     Task::Superpose(f, i, k, c, j, t) => {
-                        self.superpose(st, f, i as usize, k as usize, c, j as usize, t)
+                        self.guess = self.definition(f);
+                        self.superpose(st, f, i as usize, k as usize, c, j as usize, t);
+                        self.guess = false;
                     }
                     Task::Reflect(c, i) => self.reflect(st, c, i as usize),
                     Task::EqFactor(c, i, j) => self.eq_factor(st, c, i as usize, j as usize),
@@ -315,6 +337,8 @@ impl Eres {
             u: Unifier::default(),
             tasks: VecDeque::new(),
             eq: using.native.then(|| Equality::new(st.sym("=", 2, true))),
+            guess: false,
+            beta: using.higher.as_ref().map(|(sorts, _)| Beta::new(st, sorts)),
             refuted: None,
             cand: Vec::new(),
             stamp: Vec::new(),
@@ -342,7 +366,11 @@ impl Eres {
                         if c.is_empty() {
                             me.refuted = Some(Default::default()); // the input is false: the SAT solver sees it
                         } else {
-                            me.input_clause(st, i as u32, c);
+                            let id = me.input_clause(st, i as u32, c);
+                            let head = using.higher.as_ref().and_then(|h| h.1[i].as_ref());
+                            if let (Some(id), Some(head)) = (id, head) {
+                                me.define(st, id, head);
+                            }
                         }
                     }
                 }
@@ -367,14 +395,16 @@ impl Eres {
                 }
             }
         }
+        // the definitions first
+        me.inputs_left.make_contiguous().sort_by_key(|&c| !me.clauses[c as usize].definition);
         me
     }
 
     /// A clause of input `input` (literals over its lifted variables
     /// `0..k`): it stands at the input's own terms.
-    fn input_clause(&mut self, st: &mut Store, input: u32, lits: Vec<Lit>) {
+    fn input_clause(&mut self, st: &mut Store, input: u32, lits: Vec<Lit>) -> Option<u32> {
         if tree_size(st, &lits) > MAX_SIZE {
-            return;
+            return None;
         }
         // number its variables in order of occurrence
         let mut order: Vec<u32> = Vec::new();
@@ -394,6 +424,7 @@ impl Eres {
         let id = self.push(st, lits, order.len() as u32, Origin::Input, own, ids, Some(Box::new([])));
         self.inputs_left.push_back(id);
         self.stats.input_clauses += 1;
+        Some(id)
     }
 
     /// Store a clause, indexed for forward subsumption.
@@ -415,7 +446,7 @@ impl Eres {
             lits.iter()
                 .enumerate()
                 .filter(|(_, l)| !l.1)
-                .max_by_key(|(_, l)| lit_weight(st, l.0))
+                .max_by_key(|(_, l)| (!self.flexible(st, l.0), lit_weight(st, l.0)))
                 .map_or(NONE, |(i, _)| i as u32)
         };
         let id = self.clauses.len() as u32;
@@ -462,6 +493,8 @@ impl Eres {
             mask,
             fv,
             sel,
+            definition: false,
+            guesses: 0,
             origin,
             own,
             ids,
@@ -498,7 +531,7 @@ impl Eres {
     /// Take clause `g`: make it, index the literals it infers on, and
     /// queue its inferences with the active clauses.
     fn given(&mut self, st: &mut Store, g: u32) {
-        if self.eq.is_some() && self.resimplify(st, g) {
+        if !self.clauses[g as usize].definition && (self.eq.is_some() || self.beta.is_some()) && self.resimplify(st, g) {
             return;
         }
         let t0 = Instant::now();
@@ -543,6 +576,17 @@ impl Eres {
             }
             for (c, j) in self.partners(st, a, !s) {
                 self.tasks.push_back(Task::Resolve(g, i as u32, c, j));
+            }
+        }
+        // a variable applied to arguments may be a lambda term
+        for i in (0..lits.len()).filter(|i| !elig.contains(i)) {
+            let (a, s) = lits[i];
+            if self.flexible(st, a) {
+                for (c, j) in self.partners(st, a, !s) {
+                    if self.clauses[c as usize].definition {
+                        self.tasks.push_back(Task::Resolve(g, i as u32, c, j));
+                    }
+                }
             }
         }
         for &i in &elig {
@@ -663,9 +707,15 @@ impl Eres {
             self.stats.tautologies += 1;
             return;
         }
+        if let Some(parts) = self.unfold(st, &lits, &pv) {
+            for (lits, pv) in parts {
+                self.derive(st, lits, pv, n0);
+            }
+            return;
+        }
         // unit deletion: a literal whose complement is an instance of an
         // active unit clause goes, and the unit is a premise
-        let mut deleted = self.eq.is_some();
+        let mut deleted = self.eq.is_some() || self.beta.is_some();
         let mut k = 0;
         while k < lits.len() {
             let (a, s) = lits[k];
@@ -733,6 +783,8 @@ impl Eres {
             return;
         }
         let negative = lits.iter().all(|l| !l.1);
+        let guesses = pv.iter().map(|p| self.clauses[p.0 as usize].guesses).max().unwrap_or(0);
+        let guesses = guesses + self.guess as u32;
         let id = self.push(
             st,
             lits,
@@ -742,7 +794,8 @@ impl Eres {
             Box::new([]),
             None,
         );
-        let w = self.clauses[id as usize].weight;
+        self.clauses[id as usize].guesses = guesses;
+        let w = self.clauses[id as usize].weight + GUESS_COST * guesses;
         self.fifo.push_back(id);
         if negative {
             self.neg.push(Reverse((w, id)));

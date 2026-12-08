@@ -2,6 +2,7 @@
 //! a more specific instance.
 
 use super::InstGen;
+use super::lambda::GUESS;
 use super::schema::Key;
 use crate::index::fingerprint::{self, Index};
 use crate::store::{AtomId, Store, TermId};
@@ -14,6 +15,8 @@ pub(super) struct Lit {
     pub(super) atom: AtomId,
     pub(super) val: bool,
     pub(super) ground: bool,
+    /// A variable applied to arguments (see `lambda`).
+    pub(super) flexible: bool,
     pub(super) nvars: u32,
     /// Literals of opposite sign that unify with this one (closed pairs
     /// are left out).
@@ -103,6 +106,9 @@ impl InstGen<'_> {
 
     /// The instance that a pending conflict asks for, if it is new.
     pub(super) fn resolve_pending(&mut self, p: Pending) -> Option<Key> {
+        if p.partner >= GUESS {
+            return self.resolve_guess(p);
+        }
         let (a, b) = (p.lit as usize, p.partner as usize);
         let mut u = Unifier::new(self.lits[a].nvars as usize, self.lits[b].nvars as usize);
         let aargs = self.r.st.atoms[self.lits[a].atom as usize].args.clone();
@@ -128,6 +134,7 @@ impl InstGen<'_> {
             if self.lits[a].stamp != round {
                 continue;
             }
+            self.guess(a);
             let wa = self.atom_cost(self.lits[a].atom);
             for x in 0..self.lits[a].partners.len() {
                 let b = self.lits[a].partners[x] as usize;
@@ -208,6 +215,7 @@ impl InstGen<'_> {
         }
         let st: &Store = self.r.st;
         let (pred, ground) = (st.atoms[atom as usize].pred, st.atoms[atom as usize].ground);
+        let flexible = self.lambdas.as_ref().is_some_and(|l| l.flexible(st, atom));
         let args = &st.atoms[atom as usize].args;
         let mut nvars = 0;
         for &t in args.iter() {
@@ -225,7 +233,7 @@ impl InstGen<'_> {
                     break; // the search is over anyway
                 }
                 let lb = &self.lits[b as usize];
-                if ground && lb.ground {
+                if ground && lb.ground || flexible && lb.flexible {
                     continue;
                 }
                 self.stats.unifications += 1;
@@ -244,6 +252,7 @@ impl InstGen<'_> {
             atom,
             val,
             ground,
+            flexible,
             nvars,
             partners,
             stamp: 0,
@@ -267,6 +276,9 @@ impl InstGen<'_> {
         sel: &mut Vec<u32>,
     ) {
         if self.r.st.atoms[atom as usize].ground && (self.generic[atom as usize] || !self.r.has_atom(atom)) {
+            return;
+        }
+        if self.select_unfolded((atom, val), ground, owner, sel) {
             return;
         }
         let id = self.lit(atom, val) as usize;

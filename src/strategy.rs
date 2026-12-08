@@ -51,6 +51,8 @@ pub struct Strategy {
     kind: Kind,
     /// Try the lambda templates of a higher-order problem (`lam`).
     lambdas: bool,
+    /// Leave its extensionality axioms out (`noext`).
+    noext: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,10 +72,14 @@ impl Strategy {
             "eres" => Kind::Eres(eres::Options::default()),
             _ => return None,
         };
-        let mut lambdas = false;
+        let (mut lambdas, mut noext) = (false, false);
         for s in settings.into_iter().flat_map(|s| s.split(':')) {
             if s == "lam" {
                 lambdas = true;
+                continue;
+            }
+            if s == "noext" {
+                noext = true;
                 continue;
             }
             let number = s.get(1..).and_then(|n| n.parse::<u32>().ok());
@@ -98,7 +104,7 @@ impl Strategy {
                 _ => return None,
             }
         }
-        Some(Strategy { name: name.to_string(), kind, lambdas })
+        Some(Strategy { name: name.to_string(), kind, lambdas, noext })
     }
 
     /// Start the strategy; `None` if it does not apply to the problem.
@@ -112,21 +118,21 @@ impl Strategy {
         match self.kind {
             Kind::InstGen { cheapest_first, axioms } => {
                 let r = Refutation::new(st, problem, config);
-                let using = problem.using(r.st, axioms, self.lambdas);
+                let using = problem.using(r.st, axioms, self.lambdas, self.noext);
                 let options = instgen::Options { cheapest_first, ..options };
-                Some(Box::new(InstGen::new(r, options, using)))
+                Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
             Kind::Unit(o) => {
                 let lifted = problem.lift(st)?;
                 let r = Refutation::new(st, problem, config);
-                let using = problem.using(r.st, o.axioms, self.lambdas);
+                let using = problem.using(r.st, o.axioms, self.lambdas, self.noext);
                 let units = Units::new(r.st, &lifted, r.bot, o, &using);
                 Some(Box::new(Saturation::new(r, units)))
             }
             Kind::Eres(o) => {
                 let lifted = problem.lift(st)?;
                 let r = Refutation::new(st, problem, config);
-                let using = problem.using(r.st, o.axioms, self.lambdas);
+                let using = problem.using(r.st, o.axioms, self.lambdas, self.noext);
                 let eres = Eres::new(r.st, &lifted, r.bot, o, &using);
                 Some(Box::new(Saturation::new(r, eres)))
             }

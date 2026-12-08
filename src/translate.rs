@@ -289,6 +289,31 @@ pub fn lift(st: &mut Store, statements: &[Statement], sorts: Option<&Sorts>) -> 
     Ok(out)
 }
 
+/// The statement, an axiom, without its universal quantifiers: the epsilon
+/// terms of its variables, outer ones first (each with the outer variables
+/// free), and the rest, with those variables free; with them closed, it is
+/// the input formula.
+pub fn open(st: &mut Store, s: &Statement, sorts: Option<&Sorts>) -> Result<(Vec<(u32, TermId)>, FId), String> {
+    let mut tr = Translator::new(st, sorts);
+    let (vars, body): (&[String], &PForm) = match &s.form {
+        PForm::Forall(vars, body) => (vars, body),
+        f => (&[], f),
+    };
+    let ids: Vec<u32> = vars.iter().map(|v| tr.fresh(v)).collect();
+    let open = tr.form(body, 1)?;
+    let mut closed = open;
+    let mut own = Vec::new();
+    for (&v, name) in ids.iter().zip(vars).rev() {
+        let neg = tr.st.f_not(closed);
+        let sort = tr.sort(name);
+        let e = tr.st.epsilon_sorted(v, neg, true, sort);
+        closed = tr.st.subst1(closed, v, e);
+        own.push((v, e));
+    }
+    own.reverse();
+    Ok((own, open))
+}
+
 fn sorted(mut v: Vec<u32>) -> Vec<u32> {
     v.sort_unstable();
     v.dedup();

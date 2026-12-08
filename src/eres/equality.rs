@@ -119,6 +119,7 @@ impl Eres {
             }
             let Some(eq) = &mut self.eq else { break };
             let rw = &mut eq.rewriter;
+            rw.fuel = beta::FUEL;
             let mut args: Vec<TermId> =
                 info.args.iter().map(|&t| rw.normal(st, t, bot, &mut memo, &mut used)).collect();
             self.stats.rewritten = rw.steps;
@@ -159,7 +160,8 @@ impl Eres {
         };
         match self.simplify(st, &mut lits, &mut pv) {
             Simplified::Same => {
-                if !lits.iter().any(|&(a, s)| self.unit_match(st, a, !s).is_some()) {
+                let unfolds = self.unfold(st, &lits, &pv).is_some();
+                if !unfolds && !lits.iter().any(|&(a, s)| self.unit_match(st, a, !s).is_some()) {
                     return false;
                 }
             }
@@ -195,7 +197,8 @@ impl Eres {
             match self.sides(st, a) {
                 Some(sides) => {
                     for k in 0..2 {
-                        if term_gt(st, sides[1 - k], sides[k]) {
+                        let defined = self.clauses[g as usize].definition && k == 0;
+                        if !defined && (self.clauses[g as usize].definition || term_gt(st, sides[1 - k], sides[k])) {
                             continue;
                         }
                         subterms(st, sides[k], &mut terms, &mut seen);
@@ -287,11 +290,14 @@ impl Eres {
         let Some(sides) = self.sides(st, self.clauses[g as usize].lits[0].0) else { return };
         let Some(eq) = &mut self.eq else { return };
         let mut rewritten: Vec<u32> = Vec::new();
-        for k in 0..2 {
+        let definition = self.clauses[g as usize].definition;
+        for k in 0..if definition { 1 } else { 2 } {
             let (l, r) = (sides[k], sides[1 - k]);
             let Some(f) = head(st, l) else { continue };
             let nvars = self.clauses[g as usize].nvars;
-            if eq.rewriter.add(st, g, nvars, l, r) != Some(true) {
+            if definition {
+                eq.rewriter.add_definition(st, g, nvars, l, r);
+            } else if eq.rewriter.add(st, g, nvars, l, r) != Some(true) {
                 continue;
             }
             self.cand.clear();
@@ -300,7 +306,7 @@ impl Eres {
             }
             for &s in &self.cand {
                 let (c, _, t) = eq.into_slots[s as usize];
-                if c == g || self.clauses[c as usize].dead {
+                if c == g || self.clauses[c as usize].dead || self.clauses[c as usize].definition {
                     continue;
                 }
                 if eq.rewriter.matches(st, l, nvars, t) {
@@ -342,7 +348,7 @@ impl Eres {
         let mut memo = FxHashMap::default();
         let l = self.u.resolve_memo(st, sides[k], 0, &mut names, &mut memo);
         let r = self.u.resolve_memo(st, sides[1 - k], 0, &mut names, &mut memo);
-        if l == r || term_gt(st, r, l) {
+        if l == r || !self.clauses[f as usize].definition && term_gt(st, r, l) {
             return;
         }
         let mut rep = FxHashMap::default();

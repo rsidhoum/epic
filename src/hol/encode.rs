@@ -24,6 +24,9 @@ use std::sync::Arc;
 /// The `file` of the axioms that the translation adds.
 pub const DEFINITIONS: &str = "higher-order definitions";
 
+/// The `file` of the extensionality axioms.
+pub const EXTENSIONALITY: &str = "higher-order extensionality";
+
 /// The `file` of the axioms of the lambda terms that the problem does not
 /// have (see `templates`).
 pub const TEMPLATES: &str = "higher-order templates";
@@ -38,9 +41,9 @@ pub(super) struct Info {
     name: String,
     pub(super) ty: Ty,
     /// The arguments it has at every occurrence.
-    arity: usize,
+    pub(super) arity: usize,
     /// It occurs inside a term: not a predicate.
-    term: bool,
+    pub(super) term: bool,
 }
 
 /// A lambda term: the types of its variables, its body over them and its
@@ -56,6 +59,8 @@ pub struct Encoder {
     /// for a value, in order of occurrence.
     pub(super) gamma: Vec<Ty>,
     pub(super) delta: Vec<Ty>,
+    /// Lambda terms of equations, each in its scope.
+    pub(super) named: Vec<(Tm, Vec<Ty>)>,
     ap: FxHashMap<Ty, String>,
     holds: String,
     sorts: Sorts,
@@ -65,8 +70,6 @@ pub struct Encoder {
     out: Vec<(String, PForm)>,
     vars: u32,
     bools: u32,
-    /// Add the extensionality axioms.
-    ext: bool,
 }
 
 enum Todo {
@@ -77,7 +80,7 @@ enum Todo {
 type Env = Vec<(String, Ty)>;
 
 /// The problem in first-order logic, with the sorts of its symbols.
-pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sorts), String> {
+pub fn encode(input: &[ThfStatement]) -> Result<(Vec<Statement>, Sorts), String> {
     let mut hol = Hol::new(input)?;
     let statements = std::mem::take(&mut hol.statements);
     let taken: FxHashSet<String> = hol.consts.iter().map(|c| c.name.clone()).collect();
@@ -88,6 +91,7 @@ pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sort
         lams: FxHashMap::default(),
         gamma: Vec::new(),
         delta: Vec::new(),
+        named: Vec::new(),
         ap: FxHashMap::default(),
         holds: String::new(),
         sorts: Sorts::default(),
@@ -96,16 +100,17 @@ pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sort
         out: Vec::new(),
         vars: 0,
         bools: 0,
-        ext,
     };
     me.holds = me.fresh("holds");
     me.sorts.preds.insert((me.holds.clone(), 1), vec![O]);
+    me.sorts.holds = me.holds.clone();
     let mut prepared = Vec::new();
     for s in &statements {
         me.bools = 0;
         let pol = if s.role == Role::Conjecture { -1 } else { 1 };
         let f = me
-            .prepare(&s.form, pol, &mut Vec::new())
+            .solve_equations(&s.form)
+            .and_then(|f| me.prepare(&f, pol, &mut Vec::new()))
             .ok_or("the normal form is too large (not supported)")?;
         me.scan_form(&f, &mut Vec::new());
         me.scan_vars(&f, pol);
@@ -125,20 +130,14 @@ pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sort
             thf: Some(one_line(&src.text).into()),
         });
     }
-    while let Some(t) = me.todo.pop() {
-        match t {
-            Todo::Const(c) => me.define_const(c),
-            Todo::Lam { name, params, lam } => me.define_lam(&name, &params, &lam),
-        }
-    }
-    if me.ext {
-        me.extensionality();
-    }
+    me.define();
     let definitions = me.out.len();
-    for (tys, ptys, body) in me.templates() {
+    me.extensionality();
+    let extensionality = me.out.len();
+    for (tys, ptys, body) in me.templates(&prepared) {
         me.add_template(tys, ptys, body);
     }
-    let files: [Arc<str>; 2] = [DEFINITIONS.into(), TEMPLATES.into()];
+    let files: [Arc<str>; 3] = [DEFINITIONS.into(), EXTENSIONALITY.into(), TEMPLATES.into()];
     let axiom = |name, form, file: &Arc<str>| Statement {
         name,
         role: Role::Axiom,
@@ -158,7 +157,7 @@ pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sort
             while names.contains(&n) {
                 n.push('_');
             }
-            axiom(n, f, &files[(i >= definitions) as usize])
+            axiom(n, f, &files[(i >= definitions) as usize + (i >= extensionality) as usize])
         })
         .collect();
     all.extend(out);
@@ -243,7 +242,7 @@ impl Encoder {
         v
     }
 
-    fn type_of(&mut self, t: &Tm, env: &mut Vec<Ty>) -> Ty {
+    pub(super) fn type_of(&mut self, t: &Tm, env: &mut Vec<Ty>) -> Ty {
         match t.t() {
             T::B(i) => env[env.len() - 1 - *i as usize],
             T::C(c) => self.hol.const_ty(*c),
@@ -264,7 +263,7 @@ impl Encoder {
         self.hol.types.split(t).is_some()
     }
 
-    fn nf(&self, t: &Tm) -> Option<Tm> {
+    pub(super) fn nf(&self, t: &Tm) -> Option<Tm> {
         Norm { defs: &Defs::default(), fuel: 10_000_000 }.nf(t)
     }
 
@@ -298,7 +297,12 @@ impl Encoder {
                     f = Tm::op(C::All(a), [Tm::lam(a, f)]);
                 }
                 let lambda = |t: &Tm| matches!(t.t(), T::L(..));
-                if pol > 0 && !lambda(s) && !lambda(t) {
+                let plain = |t: &Tm| !lambda(t) && (res != O || !matches!(t.t(), T::B(_)));
+                for t in [s, t].into_iter().filter(|t| lambda(t)) {
+                    let t = self.prepare_term(t, env)?;
+                    self.named.push((t, env.clone()));
+                }
+                if pol > 0 && plain(s) && plain(t) {
                     let (s, t) = (self.prepare_term(s, env)?, self.prepare_term(t, env)?);
                     f = Tm::op(C::And, [Tm::op(C::Eq(ty), [s, t]), f]);
                 }
@@ -309,23 +313,84 @@ impl Encoder {
                     T::L(_, b) => b.clone(),
                     _ => Tm::app(f.shift(1, 0), Tm::b(0)),
                 };
-                if ty == O && body.size() <= BOOL_SIZE && self.bools < BOOL_TIMES {
+                let all = matches!(c, C::All(_));
+                // as an argument, `true` and `false` are no other terms
+                let (argument, gamma) = (argument(&body, 0), pol == if all { 1 } else { -1 });
+                let split = ty == O && body.size() <= BOOL_SIZE && self.bools < BOOL_TIMES && (!argument || gamma);
+                let mut parts = Vec::new();
+                if split {
                     self.bools += 1;
-                    let mut at = |me: &mut Self, v| {
-                        let b = me.nf(&body.subst(&Tm::c(v)))?;
-                        me.prepare(&b, pol, env)
-                    };
-                    let (a, b) = (at(self, C::True)?, at(self, C::False)?);
-                    Tm::op(if matches!(c, C::All(_)) { C::And } else { C::Or }, [a, b])
-                } else {
+                    for v in [C::True, C::False] {
+                        let b = self.nf(&body.subst(&Tm::c(v)))?;
+                        parts.push(self.prepare(&b, pol, env)?);
+                    }
+                }
+                if !split || argument {
                     env.push(ty);
                     let b = self.prepare(&body, pol, env);
                     env.pop();
-                    Tm::op(*c, [Tm::lam(ty, b?)])
+                    parts.push(Tm::op(*c, [Tm::lam(ty, b?)]));
                 }
+                let op = if all { C::And } else { C::Or };
+                parts.into_iter().reduce(|a, b| Tm::op(op, [a, b])).expect("not empty")
             }
             _ => self.prepare_term(t, env)?,
         })
+    }
+
+    /// The formula with `? [X] : ( X = t & A )` replaced by `A` at `t`, and
+    /// `! [X] : ( X = t => A )` too.
+    fn solve_equations(&mut self, t: &Tm) -> Option<Tm> {
+        let (h, args) = t.spine();
+        match (h.t(), &args[..]) {
+            (T::C(C::Not | C::And | C::Or | C::Imp | C::Iff), _) => {
+                let args: Option<Vec<Tm>> = args.iter().map(|a| self.solve_equations(a)).collect();
+                Some(Tm::apps(h, args?))
+            }
+            (T::C(c @ (C::All(ty) | C::Ex(ty))), [f]) => {
+                let T::L(_, b) = f.t() else { return Some(t.clone()) };
+                let b = self.solve_equations(b)?;
+                let all = matches!(c, C::All(_));
+                let mut binders = Vec::new();
+                let mut parts = Vec::new();
+                conjuncts(&b, all, &mut binders, &mut parts);
+                let k = binders.len() as u32;
+                let solved = parts.iter().enumerate().find_map(|(i, (p, n))| {
+                    let (h, args) = p.spine();
+                    let (T::C(C::Eq(_)), [l, r]) = (h.t(), &args[..]) else { return None };
+                    // seen under the binders so far
+                    let is_x = |t: &Tm| *t.t() == T::B(*n);
+                    let u = if is_x(l) && !r.has_var(*n) {
+                        r
+                    } else if is_x(r) && !l.has_var(*n) {
+                        l
+                    } else {
+                        return None;
+                    };
+                    Some((i, u.shift((k - n) as i32, 0)))
+                });
+                let Some((i, u)) = solved else { return Some(Tm::op(*c, [Tm::lam(*ty, b)])) };
+                let mut body = Tm::c(C::True);
+                for (j, (p, n)) in parts.iter().enumerate().rev() {
+                    if i != j {
+                        let p = eliminate(&p.shift((k - n) as i32, 0), k, &u);
+                        body = if *body.t() == T::C(C::True) { p } else { Tm::op(C::And, [p, body]) };
+                    }
+                }
+                for ty in binders.iter().rev() {
+                    body = Tm::op(C::Ex(*ty), [Tm::lam(*ty, body)]);
+                }
+                if all {
+                    body = Tm::op(C::Not, [body]);
+                }
+                let body = self.nf(&body)?;
+                if body.size() > 4 * b.size() + 200 {
+                    return Some(Tm::op(*c, [Tm::lam(*ty, b)]));
+                }
+                self.solve_equations(&body)
+            }
+            _ => Some(t.clone()),
+        }
     }
 
     fn prepare_term(&mut self, t: &Tm, env: &mut Vec<Ty>) -> Option<Tm> {
@@ -386,7 +451,7 @@ impl Encoder {
         args.iter().for_each(|a| self.scan_term(a, env));
     }
 
-    fn note(&mut self, c: C, n: usize, term: bool) {
+    pub(super) fn note(&mut self, c: C, n: usize, term: bool) {
         // choice is a term even where it heads a formula
         let term = term || matches!(c, C::Choice(_));
         if let Some(i) = self.info.get_mut(&c) {
@@ -437,22 +502,11 @@ impl Encoder {
                 let depth = env.len();
                 let mut vars = Vec::new();
                 let mut t = t.clone();
-                loop {
-                    let next = match t.t() {
-                        T::A(q, f) => match (q.t(), f.t()) {
-                            (T::C(d), T::L(ty, b))
-                                if all && *d == C::All(*ty) || !all && *d == C::Ex(*ty) =>
-                            {
-                                let v = self.fresh_var(*ty);
-                                vars.push(v.clone());
-                                env.push((v, *ty));
-                                b.clone()
-                            }
-                            _ => break,
-                        },
-                        _ => break,
-                    };
-                    t = next;
+                while let Some((ty, b)) = quantifier(&t, all) {
+                    let v = self.fresh_var(ty);
+                    vars.push(v.clone());
+                    env.push((v, ty));
+                    t = b;
                 }
                 let b = self.form(&t, env);
                 env.truncate(depth);
@@ -519,6 +573,7 @@ impl Encoder {
             None => {
                 let n = self.fresh(&format!("ap{ty}"));
                 self.ap.insert(ty, n.clone());
+                self.sorts.aps.insert(n.clone());
                 self.sorts.funs.insert((n.clone(), 2), (vec![ty, a], b));
                 n
             }
@@ -526,8 +581,10 @@ impl Encoder {
         (PTerm::App(name, vec![f, x]), b)
     }
 
-    /// The lambda term `t`, as `lamK` of its parameters.
-    fn lift(&mut self, t: &Tm, env: &mut Env) -> PTerm {
+    /// The lambda term `t` in the scope `types`, its maximal subterms without
+    /// its variables as parameters; those, and their types.
+    pub(super) fn shape(&mut self, t: &Tm, types: &mut Vec<Ty>) -> (Lam, Vec<Tm>, Vec<Ty>) {
+        let depth = types.len();
         let mut tys = Vec::new();
         let mut b = t.clone();
         while let T::L(a, c) = b.t() {
@@ -535,22 +592,27 @@ impl Encoder {
             let c = c.clone();
             b = c;
         }
-        let mut types: Vec<Ty> = env.iter().map(|e| e.1).collect();
         types.extend(&tys);
-        let res = self.type_of(&b, &mut types);
+        let res = self.type_of(&b, types);
         let mut params: Vec<Tm> = Vec::new();
-        let body = self.abstracted(&b, tys.len() as u32, res == O, &mut types, &mut params);
-        types.truncate(env.len());
-        let ptys: Vec<Ty> = params.iter().map(|p| self.type_of(p, &mut types)).collect();
+        let body = self.abstracted(&b, tys.len() as u32, res == O, types, &mut params);
+        types.truncate(depth);
+        let ptys: Vec<Ty> = params.iter().map(|p| self.type_of(p, types)).collect();
+        ((tys, body), params, ptys)
+    }
+
+    /// The lambda term `t`, as `lamK` of its parameters.
+    fn lift(&mut self, t: &Tm, env: &mut Env) -> PTerm {
+        let mut types: Vec<Ty> = env.iter().map(|e| e.1).collect();
+        let (lam, params, ptys) = self.shape(t, &mut types);
+        let ty = self.type_of(t, &mut types);
         let args: Vec<PTerm> = params.iter().map(|p| self.term(p, env)).collect();
-        let lam = (tys, body);
         let name = match self.lams.get(&lam) {
             Some(n) => n.clone(),
             None => {
                 let k = self.lams.len();
                 let name = self.fresh(&format!("lam{k}"));
                 self.lams.insert(lam.clone(), name.clone());
-                let ty = self.hol.types.funs(&lam.0, res);
                 self.sorts.funs.insert((name.clone(), params.len()), (ptys.clone(), ty));
                 self.todo.push(Todo::Lam { name: name.clone(), params: ptys, lam });
                 name
@@ -653,6 +715,15 @@ impl Encoder {
 
     // ---- the axioms of constants and lambda terms
 
+    fn define(&mut self) {
+        while let Some(t) = self.todo.pop() {
+            match t {
+                Todo::Const(c) => self.define_const(c),
+                Todo::Lam { name, params, lam } => self.define_lam(&name, &params, &lam),
+            }
+        }
+    }
+
     /// The axiom of a lambda term that the problem does not have.
     fn add_template(&mut self, tys: Vec<Ty>, ptys: Vec<Ty>, body: Tm) {
         let lam = (tys, body);
@@ -667,8 +738,7 @@ impl Encoder {
         let ty = self.hol.types.funs(&lam.0, res);
         self.sorts.funs.insert((name.clone(), ptys.len()), (ptys.clone(), ty));
         self.define_lam(&name, &ptys, &lam);
-        // constants that only templates mention need no axioms
-        debug_assert!(self.todo.is_empty());
+        self.define();
     }
 
     fn define_lam(&mut self, name: &str, ptys: &[Ty], (tys, body): &Lam) {
@@ -713,6 +783,10 @@ impl Encoder {
                 // ! [P,X] : ( P X => P (choice P) )
                 let x = self.fresh_var(a);
                 let p = self.hol.types.fun(a, O);
+                let mut t = PTerm::App(name.clone(), v[..n.min(1)].to_vec());
+                if n == 0 {
+                    (t, _) = self.ap(t, ty, v[0].clone());
+                }
                 let (l, _) = self.ap(v[0].clone(), p, PTerm::Var(x.clone()));
                 let (r, _) = self.ap(v[0].clone(), p, t);
                 let f = imp(self.holds(l), self.holds(r));
@@ -729,7 +803,7 @@ impl Encoder {
                     C::Or => junction(false, vec![h(0), h(1)]),
                     C::Imp => imp(h(0), h(1)),
                     C::Iff => iff(h(0), h(1)),
-                    C::Eq(_) => PForm::Eq(v[0].clone(), v[1].clone()),
+                    C::Eq(a) => self.agree(v[0].clone(), v[1].clone(), a),
                     C::All(a) | C::Ex(a) => {
                         let x = self.fresh_var(a);
                         let p = self.hol.types.fun(a, O);
@@ -745,46 +819,134 @@ impl Encoder {
         self.out.push((format!("{name}_def"), f));
     }
 
-    /// Functions that agree everywhere are equal, and so are equivalent
-    /// formulas.
+    /// Extensionality, where it matters: a symbol with an argument that is a
+    /// function or a formula has the same value at functions that agree
+    /// everywhere, and at equivalent formulas. (Stated of the arguments
+    /// alone, `f = g` would be used at terms of any type.)
     fn extensionality(&mut self) {
-        let mut tys: Vec<Ty> = self.ap.keys().copied().collect();
-        tys.sort_unstable();
-        let mut bools = false;
-        let mut funs = FxHashSet::default();
-        for (args, _) in
-            self.sorts.funs.iter().filter(|f| !self.ap.values().any(|n| *n == f.0.0)).map(|f| f.1)
-        {
-            bools |= args.contains(&O);
-            funs.extend(args.iter().copied());
+        let logical: FxHashSet<String> =
+            self.info.iter().filter(|(c, _)| !matches!(c, C::User(_) | C::Choice(_))).map(|x| x.1.name.clone()).collect();
+        let lams: FxHashSet<&String> = self.lams.values().collect();
+        // the symbol, the types of its arguments, the type of its value (as
+        // a predicate, none)
+        let mut symbols: Vec<(String, Vec<Ty>, Option<Ty>)> = Vec::new();
+        for ((name, _), (args, res)) in &self.sorts.funs {
+            if !logical.contains(name) && !lams.contains(name) {
+                symbols.push((name.clone(), args.clone(), Some(*res)));
+            }
         }
-        for args in self.sorts.preds.iter().filter(|p| p.0.0 != self.holds).map(|p| p.1) {
-            bools |= args.contains(&O);
-            funs.extend(args.iter().copied());
+        for ((name, _), args) in &self.sorts.preds {
+            if *name != self.holds {
+                symbols.push((name.clone(), args.clone(), None));
+            }
         }
-        for &ty in &tys {
-            let (a, _) = self.hol.types.split(ty).unwrap();
-            bools |= a == O;
-            funs.insert(a);
+        symbols.sort();
+        for (name, args, res) in symbols {
+            for i in 0..args.len() {
+                let applied = i == 0 && self.sorts.aps.contains(&name);
+                if applied || args[i] != O && !self.is_fun(args[i]) {
+                    continue;
+                }
+                let mut vars: Vec<String> = args.iter().map(|&t| self.fresh_var(t)).collect();
+                let other = self.fresh_var(args[i]);
+                let same = self.agree(PTerm::Var(vars[i].clone()), PTerm::Var(other.clone()), args[i]);
+                let mut at: Vec<PTerm> = vars.iter().map(|v| PTerm::Var(v.clone())).collect();
+                let l = at.clone();
+                at[i] = PTerm::Var(other.clone());
+                let value = match res {
+                    None => iff(PForm::Atom(name.clone(), l), PForm::Atom(name.clone(), at)),
+                    Some(res) => {
+                        let (l, r) = (PTerm::App(name.clone(), l), PTerm::App(name.clone(), at));
+                        if res == O { iff(self.holds(l), self.holds(r)) } else { PForm::Eq(l, r) }
+                    }
+                };
+                vars.push(other);
+                self.out.push((format!("{name}_ext{i}"), quantified(true, vars, imp(same, value))));
+            }
         }
-        for ty in tys.into_iter().filter(|t| funs.contains(t)) {
-            let (a, b) = self.hol.types.split(ty).unwrap();
-            let [f, g, x] = [self.fresh_var(ty), self.fresh_var(ty), self.fresh_var(a)];
-            let var = |v: &String| PTerm::Var(v.clone());
-            let (l, _) = self.ap(var(&f), ty, var(&x));
-            let (r, _) = self.ap(var(&g), ty, var(&x));
-            let eq = if b == O { iff(self.holds(l), self.holds(r)) } else { PForm::Eq(l, r) };
-            let all = quantified(true, vec![x], eq);
-            let form = quantified(true, vec![f.clone(), g.clone()], imp(all, PForm::Eq(var(&f), var(&g))));
-            self.out.push((format!("ext{ty}"), form));
+    }
+
+    /// `f` and `g`, of type `ty`, agree everywhere.
+    fn agree(&mut self, f: PTerm, g: PTerm, ty: Ty) -> PForm {
+        let (tys, res) = self.hol.types.args(ty);
+        let vars: Vec<String> = tys.iter().map(|&t| self.fresh_var(t)).collect();
+        let (mut f, mut g, mut ty) = (f, g, ty);
+        for v in &vars {
+            let (a, next) = self.ap(f, ty, PTerm::Var(v.clone()));
+            (g, _) = self.ap(g, ty, PTerm::Var(v.clone()));
+            (f, ty) = (a, next);
         }
-        if bools {
-            let [f, g] = [self.fresh_var(O), self.fresh_var(O)];
-            let var = |v: &String| PTerm::Var(v.clone());
-            let eq = iff(self.holds(var(&f)), self.holds(var(&g)));
-            let form = quantified(true, vec![f.clone(), g.clone()], imp(eq, PForm::Eq(var(&f), var(&g))));
-            self.out.push(("ext0".into(), form));
+        let eq = if res == O { iff(self.holds(f), self.holds(g)) } else { PForm::Eq(f, g) };
+        quantified(true, vars, eq)
+    }
+}
+
+/// Does the variable `i` levels up occur in the formula `t` as an argument?
+fn argument(t: &Tm, i: u32) -> bool {
+    let (h, args) = t.spine();
+    match (h.t(), &args[..]) {
+        (T::C(C::Not | C::And | C::Or | C::Imp | C::Iff), _) => args.iter().any(|a| argument(a, i)),
+        (T::C(C::All(_) | C::Ex(_)), [f]) => match f.t() {
+            T::L(_, b) => argument(b, i + 1),
+            _ => f.has_var(i),
+        },
+        _ => args.iter().any(|a| a.has_var(i)),
+    }
+}
+
+/// The conjuncts of a formula (of its negation, if `neg`), the existential
+/// quantifiers among them moved outside: their types go to `binders`, and
+/// each conjunct to `out` with the number of them that it is under.
+fn conjuncts(t: &Tm, neg: bool, binders: &mut Vec<Ty>, out: &mut Vec<(Tm, u32)>) {
+    fn go(t: &Tm, seen: u32, neg: bool, binders: &mut Vec<Ty>, out: &mut Vec<(Tm, u32)>) {
+        // `t` is under the first `seen` binders
+        let (h, args) = t.spine();
+        match (h.t(), &args[..], neg) {
+            (T::C(C::Not), [a], _) => go(a, seen, !neg, binders, out),
+            (T::C(C::And), [a, b], false) | (T::C(C::Or), [a, b], true) => {
+                go(a, seen, neg, binders, out);
+                go(b, seen, neg, binders, out);
+            }
+            (T::C(C::Imp), [a, b], true) => {
+                go(a, seen, false, binders, out);
+                go(b, seen, true, binders, out);
+            }
+            (T::C(C::Ex(ty)), [f], false) | (T::C(C::All(ty)), [f], true) if matches!(f.t(), T::L(..)) => {
+                let T::L(_, b) = f.t() else { unreachable!() };
+                // the new binder goes inside those met since `seen`
+                let d = binders.len() as u32 - seen;
+                binders.push(*ty);
+                go(&b.shift(d as i32, 1), binders.len() as u32, neg, binders, out);
+            }
+            _ => out.push((if neg { Tm::op(C::Not, [t.clone()]) } else { t.clone() }, seen)),
         }
+    }
+    go(t, 0, neg, binders, out);
+}
+
+/// `t` with `u` for the variable `k` levels up, which goes (and is not in
+/// `u`).
+fn eliminate(t: &Tm, k: u32, u: &Tm) -> Tm {
+    fn go(t: &Tm, k: u32, u: &Tm, d: u32) -> Tm {
+        match t.t() {
+            T::B(i) if *i == k + d => u.shift(d as i32, 0),
+            T::B(i) if *i > k + d => Tm::b(i - 1),
+            T::B(_) | T::C(_) => t.clone(),
+            T::A(f, x) => Tm::app(go(f, k, u, d), go(x, k, u, d)),
+            T::L(ty, b) => Tm::lam(*ty, go(b, k, u, d + 1)),
+        }
+    }
+    let u = u.shift(-1, k);
+    go(t, k, &u, 0)
+}
+
+/// The type and the body of a quantifier that heads `t`.
+fn quantifier(t: &Tm, all: bool) -> Option<(Ty, Tm)> {
+    let T::A(q, f) = t.t() else { return None };
+    match (q.t(), f.t()) {
+        (T::C(C::All(_)), T::L(ty, b)) if all => Some((*ty, b.clone())),
+        (T::C(C::Ex(_)), T::L(ty, b)) if !all => Some((*ty, b.clone())),
+        _ => None,
     }
 }
 

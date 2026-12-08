@@ -20,6 +20,8 @@ struct Rule {
     to: TermId,
     /// Is `from` the larger side, at all instances?
     oriented: bool,
+    /// Does `to` define `from`?
+    definition: bool,
 }
 
 #[derive(Default)]
@@ -33,6 +35,8 @@ pub struct Rewriter {
     trail: Vec<u32>,
     /// Rewrite steps made.
     pub steps: usize,
+    /// The steps left to definitions, which need not make a term smaller.
+    pub fuel: usize,
 }
 
 impl Rewriter {
@@ -49,10 +53,21 @@ impl Rewriter {
                 return None;
             }
         }
-        let k = self.rules.len() as u32;
-        self.rules.push(Rule { id, nvars, from, to, oriented });
-        self.index.entry(f).or_insert_with(PDTree::new).insert(st, st.args(from), k);
+        self.insert(st, f, Rule { id, nvars, from, to, oriented, definition: false });
         Some(oriented)
+    }
+
+    /// Rewrite `from` to `to`, its definition, from now on.
+    pub fn add_definition(&mut self, st: &Store, id: u32, nvars: u32, from: TermId, to: TermId) {
+        if let Some(f) = head(st, from) {
+            self.insert(st, f, Rule { id, nvars, from, to, oriented: true, definition: true });
+        }
+    }
+
+    fn insert(&mut self, st: &Store, f: SymId, rule: Rule) {
+        let k = self.rules.len() as u32;
+        self.index.entry(f).or_insert_with(PDTree::new).insert(st, st.args(rule.from), k);
+        self.rules.push(rule);
     }
 
     /// Does `pattern` (of a rule with `nvars` variables) match `t`?
@@ -78,10 +93,11 @@ impl Rewriter {
             rules[k as usize].oriented
         });
         for k in found {
-            let Rule { id, nvars, from, to, oriented } = self.rules[k as usize];
-            if !self.matches(st, from, nvars, t) {
+            let Rule { id, nvars, from, to, oriented, definition } = self.rules[k as usize];
+            if definition && self.fuel == 0 || !self.matches(st, from, nvars, t) {
                 continue;
             }
+            self.fuel -= definition as usize;
             let bind = &self.bind;
             let to = st.subst_term(to, &|v| bind[v as usize], &mut FxHashMap::default());
             if oriented || term_gt(st, t, to) {

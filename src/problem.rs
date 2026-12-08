@@ -1,6 +1,6 @@
 //! A problem, loaded and translated.
 
-use crate::hol::{self, Sorts, TEMPLATES};
+use crate::hol::{self, DEFINITIONS, EXTENSIONALITY, Head, Sorts, TEMPLATES};
 use crate::store::Store;
 use crate::tptp::{self, Loader, Role, Statement};
 use crate::translate::{self, Input, Lifted};
@@ -18,11 +18,14 @@ pub struct Problem {
 }
 
 /// What a strategy uses of a problem.
-pub struct Using {
+pub struct Using<'a> {
     /// Equality is native: its axioms are left out.
     pub native: bool,
     /// Per input formula, is it left out?
     pub left_out: Vec<bool>,
+    /// In a higher-order problem, the types of its symbols; per input
+    /// formula, what it defines.
+    pub higher: Option<(&'a Sorts, Vec<Option<Head>>)>,
 }
 
 /// Why a problem cannot be read: the SZS status and a message.
@@ -47,8 +50,7 @@ pub fn load(file: &Path, root: Option<PathBuf>) -> Result<(Vec<Statement>, Optio
     if !loader.statements.is_empty() {
         return Err(rejected("thf mixed with fof or cnf is not supported".into()));
     }
-    let ext = std::env::var("EPIC_EXT").map_or(true, |v| v != "0");
-    let (statements, sorts) = hol::encode(&loader.thf, ext).map_err(rejected)?;
+    let (statements, sorts) = hol::encode(&loader.thf).map_err(rejected)?;
     Ok((statements, Some(sorts)))
 }
 
@@ -74,8 +76,9 @@ impl Problem {
     }
 
     /// What a strategy uses of the problem: equality natively (unless
-    /// `axioms`), and the lambda templates if `lambdas`.
-    pub fn using(&self, st: &Store, axioms: bool, lambdas: bool) -> Using {
+    /// `axioms`); of a higher-order problem the lambda templates if
+    /// `lambdas`, and no extensionality if `noext`.
+    pub fn using(&self, st: &Store, axioms: bool, lambdas: bool, noext: bool) -> Using<'_> {
         let eq = |s: &Statement| &*s.file == tptp::EQUALITY_AXIOMS;
         // equality stays a predicate if the problem has none, or if it has
         // epsilon terms, which equality does not see through
@@ -84,9 +87,17 @@ impl Problem {
             // (the inequality of distinct objects is no theorem)
             native && eq(s) && !s.name.starts_with("epic_equality_distinct")
                 || !lambdas && &*s.file == TEMPLATES
+                || noext && &*s.file == EXTENSIONALITY
         };
         let all = |i: &Input| i.sources.iter().all(|&k| left_out(&self.statements[k]));
-        Using { native, left_out: self.inputs.iter().map(all).collect() }
+        let higher = self.sorts.as_ref().map(|sorts| {
+            let definition = |i: &Input| {
+                let s = &self.statements[i.sources[0]];
+                [DEFINITIONS, TEMPLATES].contains(&&*s.file).then(|| sorts.defines(&s.form)).flatten()
+            };
+            (sorts, self.inputs.iter().map(definition).collect())
+        });
+        Using { native, left_out: self.inputs.iter().map(all).collect(), higher }
     }
 
     /// Are there lambda templates?
