@@ -170,6 +170,39 @@ impl Units {
         true
     }
 
+    // ---- inequations
+
+    /// A clause of an equality axiom that equality replaces: congruence
+    /// still derives `a != b` from `p(a)` and `~p(b)`, for case splits such
+    /// as `x = a | x = b`.
+    pub(super) fn disagreement(&mut self, st: &mut Store, input: u32, lits: Vec<Lit>) {
+        let variables = |l: &Lit| st.atoms[l.0 as usize].args.iter().all(|&t| st.is_var(t).is_some());
+        let equation = |l: &Lit| self.sides(st, l.0).is_some() && variables(l);
+        let (eqs, others): (Vec<usize>, Vec<usize>) = (0..lits.len()).partition(|&i| equation(&lits[i]));
+        // not symmetry or transitivity
+        if let [i] = eqs[..]
+            && !lits[i].1
+            && !others.is_empty()
+        {
+            let r = self.rules.len();
+            self.add_rule(st, input, lits);
+            self.rules[r].only = Some(i as u32);
+        }
+    }
+
+    /// Without rules that have an equation as one of several positive
+    /// literals, no inequations are needed.
+    pub(super) fn drop_disagreement(&mut self, st: &Store) {
+        let split = |r: &Rule| {
+            r.only.is_none()
+                && r.lits.iter().filter(|l| l.1).count() > 1
+                && r.lits.iter().any(|l| l.1 && self.sides(st, l.0).is_some())
+        };
+        if !self.rules.iter().any(split) {
+            self.rules.iter_mut().filter(|r| r.only.is_some()).for_each(|r| r.dead = true);
+        }
+    }
+
     // ---- superposition
 
     fn dead(&self, t: Target) -> bool {
@@ -371,13 +404,8 @@ impl Units {
                 let n = names.len() as u32;
                 let size = self.facts[f as usize].size;
                 if let Some(r) = self.new_rule(st, lits, n, base, eqs, size) {
-                    let lits = &self.rules[r as usize].lits;
-                    let weights = lits.iter().map(|l| atom_weight(st, l.0));
-                    let w = weights.clone().max().unwrap_or(0);
-                    if w <= self.opts.max_weight {
-                        let w = weights.sum();
-                        self.enqueue(Recipe::Rule(r), w);
-                    }
+                    let w = self.rules[r as usize].lits.iter().map(|l| atom_weight(st, l.0)).sum();
+                    self.enqueue(Recipe::Rule(r), w);
                 }
             }
         }
@@ -394,17 +422,27 @@ impl Units {
         size: u32,
     ) {
         self.stats.generated += 1;
+        let before = self.facts.len();
         let Some(f) = self.settle(st, lit, n, rule, prem, size) else { return };
         let x = &self.facts[f as usize];
         let w = atom_weight(st, x.atom);
         if w > self.opts.max_weight || x.nvars > self.opts.max_vars {
             self.stats.heavy += 1;
+            self.forget(before);
         } else if self.subsumed(st, f) {
             self.stats.subsumed += 1;
+            self.forget(before);
         } else {
             let key = if self.opts.by_size { size.min(1 << 20) << 10 | w.min(1023) } else { w };
             self.enqueue(Recipe::Fact(f), key);
             self.stats.kept += 1;
+        }
+    }
+
+    /// Forget the fact just stored, the `n`-th.
+    fn forget(&mut self, n: usize) {
+        if let Some(x) = self.facts.drain(n..).next() {
+            self.fact_of.remove(&(x.atom, x.val));
         }
     }
 
@@ -434,12 +472,24 @@ impl Units {
             _ => {}
         }
         let lits = lits.into_boxed_slice();
+        if lits.iter().any(|l| atom_weight(st, l.0) > self.opts.max_weight) {
+            self.stats.heavy += 1;
+            return None;
+        }
         if !self.eq.as_mut()?.known.insert(lits.clone()) {
             return None;
         }
         let r = self.rules.len() as u32;
         let input = self.rules[base.0 as usize].input;
-        self.rules.push(Rule { input, lits, nvars: n, base, eqs: eqs.into_boxed_slice(), dead: false });
+        self.rules.push(Rule {
+            input,
+            lits,
+            nvars: n,
+            base,
+            eqs: eqs.into_boxed_slice(),
+            only: None,
+            dead: false,
+        });
         self.stats.new_rules += 1;
         Some(r)
     }
@@ -452,6 +502,9 @@ impl Units {
         }
         self.index_rule(st, r);
         self.u.reset_banks(&[self.rules[r as usize].nvars as usize]);
+        if self.rules[r as usize].only.is_some() {
+            return; // an axiom, for what follows from facts
+        }
         if self.dfs(st, r, usize::MAX, REFLEXIVITY, 0, None, &mut Vec::new(), 1) {
             return;
         }

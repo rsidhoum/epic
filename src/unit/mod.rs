@@ -67,6 +67,8 @@ struct Rule {
     /// values over the variables `0..nvars`.
     base: Premise,
     eqs: Box<[Premise]>,
+    /// The only literal that can be the result of a step, if just one.
+    only: Option<u32>,
     dead: bool,
 }
 
@@ -286,7 +288,8 @@ impl Units {
         };
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
-            if replaced.is_some_and(|r| r[i]) {
+            let axiom = replaced.is_some_and(|r| r[i]);
+            if axiom && !opts.negative {
                 continue;
             }
             // the lifted variables, as 0..k
@@ -299,6 +302,10 @@ impl Units {
                 if tree_size(st, &c) > MAX_SIZE {
                     continue;
                 }
+                if axiom {
+                    me.disagreement(st, i as u32, c);
+                    continue;
+                }
                 match c.len() {
                     0 => me.refuted = Some(Default::default()), // the input is false: the SAT solver sees it
                     1 => me.input_fact(st, i as u32, c[0]),
@@ -306,6 +313,7 @@ impl Units {
                 }
             }
         }
+        me.drop_disagreement(st);
         me
     }
 
@@ -314,7 +322,7 @@ impl Units {
         let nvars = self.gvars[input as usize].len() as u32;
         let base = (r, (0..nvars).map(|i| st.var(i)).collect());
         let lits = lits.into_boxed_slice();
-        self.rules.push(Rule { input, lits, nvars, base, eqs: Box::new([]), dead: false });
+        self.rules.push(Rule { input, lits, nvars, base, eqs: Box::new([]), only: None, dead: false });
         self.stats.rules += 1;
         if self.eq.is_some() {
             self.rules_left.push_back(r);
@@ -324,7 +332,11 @@ impl Units {
     }
 
     fn index_rule(&mut self, st: &Store, r: u32) {
+        let only = self.rules[r as usize].only;
         for (p, &(a, s)) in self.rules[r as usize].lits.iter().enumerate() {
+            if only == Some(p as u32) {
+                continue;
+            }
             self.by_lit.entry((st.atoms[a as usize].pred, s)).or_default().push((r, p as u32));
         }
     }
@@ -798,7 +810,15 @@ impl Units {
             return self.dfs(st, r, o, g, k + 1, res, prem, bank);
         }
         let (a, s) = self.rules[r as usize].lits[k];
-        if res.is_none() && (self.opts.negative || s) && self.dfs(st, r, o, g, k + 1, Some(k), prem, bank) {
+        let only = self.rules[r as usize].only;
+        if only == Some(k as u32) {
+            return self.dfs(st, r, o, g, k + 1, Some(k), prem, bank);
+        }
+        if res.is_none()
+            && only.is_none()
+            && (self.opts.negative || s)
+            && self.dfs(st, r, o, g, k + 1, Some(k), prem, bank)
+        {
             return true;
         }
         let pred = st.atoms[a as usize].pred;
@@ -898,6 +918,12 @@ impl Units {
                 }
                 self.u.undo(mark);
             }
+        }
+        // with equality, a variant of one that waits is dropped as well: the
+        // rules made by rewriting others repeat many steps
+        if self.eq.is_some() && !self.opts.lazy && !self.seen.insert(h) {
+            self.stats.variants += 1;
+            return false;
         }
         // keep its recipe
         let mut ps: Vec<(u32, u32)> = prem.iter().map(|&(k, f, _)| (k, f)).collect();
