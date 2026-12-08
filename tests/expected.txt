@@ -8,7 +8,7 @@ distinct-objects.p           Theorem
 epr.p                        Unsatisfiable
 epr-sat.p                    GaveUp               --strategies fifo
 epr-countersat.p             GaveUp
-epr-countersat-eq.p          Timeout              -t 2
+epr-countersat-eq.p          GaveUp
 eps-alpha.p                  Theorem
 eps-critical.p               Theorem
 eps-intensional.p            GaveUp

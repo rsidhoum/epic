@@ -131,7 +131,15 @@ impl<'a> Refutation<'a> {
 
     /// Add the input formulas; the atoms new to the SAT problem.
     pub fn add_inputs(&mut self) -> Vec<AtomId> {
-        for input in self.inputs {
+        self.add_inputs_except(&[])
+    }
+
+    /// The same, without those that `left_out` marks.
+    pub fn add_inputs_except(&mut self, left_out: &[bool]) -> Vec<AtomId> {
+        for (i, input) in self.inputs.iter().enumerate() {
+            if left_out.get(i) == Some(&true) {
+                continue;
+            }
             self.enc.assert(self.st, input.form, true, None);
         }
         self.flush()
@@ -214,6 +222,10 @@ impl<'a> Refutation<'a> {
 
     pub fn instances(&self) -> usize {
         self.instances.len()
+    }
+
+    pub fn lemmas(&self) -> usize {
+        self.lemmas.len()
     }
 
     pub fn atoms(&self) -> usize {

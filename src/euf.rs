@@ -186,6 +186,213 @@ fn conflict(st: &Store, eq: SymId, now: &[Lit], cores: &mut Vec<Vec<Lit>>) {
     cores.push(core);
 }
 
+/// The literals, or some of them, if they contradict each other.
+pub fn core(st: &Store, eq: SymId, lits: &[Lit]) -> Option<Vec<Lit>> {
+    if !inconsistent(st, eq, lits) {
+        return None;
+    }
+    if lits.len() > MAX_MINIMIZE {
+        return Some(lits.to_vec());
+    }
+    let mut cores = Vec::new();
+    conflict(st, eq, lits, &mut cores);
+    cores.pop()
+}
+
+/// The most literals of a contradiction to be made minimal.
+const MAX_MINIMIZE: usize = 30;
+
+/// The most contradictions that `conflicts` finds.
+const MAX_CONFLICTS: usize = 64;
+
+/// Why two nodes are equal.
+#[derive(Clone, Copy)]
+enum Reason {
+    Equation(usize),
+    /// Applications with equal arguments.
+    Congruence,
+}
+
+/// Congruence closure that explains itself (after R. Nieuwenhuis and A.
+/// Oliveras, "Proof-Producing Congruence Closure", RTA 2005).
+struct Explained {
+    index: FxHashMap<TermId, usize>,
+    apps: Vec<Option<(SymId, Vec<usize>)>>,
+    class: Vec<usize>,
+    members: Vec<Vec<usize>>,
+    /// Per class, the applications with an argument in it.
+    uses: Vec<Vec<usize>>,
+    sigs: FxHashMap<(SymId, Vec<usize>), usize>,
+    /// The forest of the equalities used.
+    why: Vec<Option<(usize, Reason)>>,
+    pending: Vec<(usize, usize, Reason)>,
+}
+
+impl Explained {
+    fn node(&mut self, st: &Store, t: TermId) -> usize {
+        if let Some(&i) = self.index.get(&t) {
+            return i;
+        }
+        let app = match &st.terms[t as usize].node {
+            TermNode::App(f, args) if !args.is_empty() => {
+                Some((*f, args.iter().map(|&a| self.node(st, a)).collect::<Vec<usize>>()))
+            }
+            _ => None,
+        };
+        let i = self.class.len();
+        self.index.insert(t, i);
+        self.class.push(i);
+        self.members.push(vec![i]);
+        self.uses.push(Vec::new());
+        self.why.push(None);
+        if let Some((f, args)) = &app {
+            // distinct terms: no two have the same signature yet
+            self.sigs.insert((*f, args.clone()), i);
+            for (k, &a) in args.iter().enumerate() {
+                if !args[..k].contains(&a) {
+                    self.uses[a].push(i);
+                }
+            }
+        }
+        self.apps.push(app);
+        i
+    }
+
+    fn classes(&self, args: &[usize]) -> Vec<usize> {
+        args.iter().map(|&a| self.class[a]).collect()
+    }
+
+    fn merge(&mut self) {
+        while let Some((i, j, reason)) = self.pending.pop() {
+            let (mut a, mut b, mut i, mut j) = (self.class[i], self.class[j], i, j);
+            if a == b {
+                continue;
+            }
+            if self.members[a].len() + self.uses[a].len() > self.members[b].len() + self.uses[b].len() {
+                std::mem::swap(&mut a, &mut b);
+                std::mem::swap(&mut i, &mut j);
+            }
+            // `i` becomes the root of its tree, and a child of `j`
+            let (mut x, mut edge) = (i, Some((j, reason)));
+            while let Some((p, r)) = edge {
+                let old = self.why[x].replace((p, r));
+                edge = old.map(|(_, r)| (x, r));
+                x = old.map_or(x, |(p, _)| p);
+            }
+            for m in std::mem::take(&mut self.members[a]) {
+                self.class[m] = b;
+                self.members[b].push(m);
+            }
+            for u in std::mem::take(&mut self.uses[a]) {
+                if let Some((f, args)) = &self.apps[u] {
+                    let sig = (*f, self.classes(args));
+                    match self.sigs.get(&sig) {
+                        Some(&v) if v != u => self.pending.push((u, v, Reason::Congruence)),
+                        _ => {
+                            self.sigs.insert(sig, u);
+                        }
+                    }
+                }
+                self.uses[b].push(u);
+            }
+        }
+    }
+
+    /// The equations (by number) that make the pairs equal.
+    fn explain(&self, mut todo: Vec<(usize, usize)>) -> Vec<usize> {
+        let mut out = FxHashSet::default();
+        let mut seen = FxHashSet::default();
+        while let Some((i, j)) = todo.pop() {
+            if i == j || !seen.insert((i.min(j), i.max(j))) {
+                continue;
+            }
+            let path = |mut x: usize| {
+                let mut p = vec![x];
+                while let Some((y, _)) = self.why[x] {
+                    p.push(y);
+                    x = y;
+                }
+                p
+            };
+            let (mut p, mut q) = (path(i), path(j));
+            // up to where the paths meet
+            while p.len() > 1 && q.len() > 1 && p[p.len() - 2] == q[q.len() - 2] {
+                p.pop();
+                q.pop();
+            }
+            p.pop();
+            q.pop();
+            for x in p.into_iter().chain(q) {
+                match self.why[x] {
+                    Some((_, Reason::Equation(e))) => {
+                        out.insert(e);
+                    }
+                    Some((y, Reason::Congruence)) => {
+                        if let (Some((_, xs)), Some((_, ys))) = (&self.apps[x], &self.apps[y]) {
+                            todo.extend(xs.iter().copied().zip(ys.iter().copied()));
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+/// Contradictions, in logic with equality, among the ground literals.
+pub fn conflicts(st: &Store, eq: SymId, lits: &[Lit]) -> Vec<Vec<Lit>> {
+    let equation = |&(a, _): &Lit| st.atoms[a as usize].pred == eq;
+    if !lits.iter().any(equation) {
+        return Vec::new();
+    }
+    let mut c = Explained {
+        index: FxHashMap::default(),
+        apps: Vec::new(),
+        class: Vec::new(),
+        members: Vec::new(),
+        uses: Vec::new(),
+        sigs: FxHashMap::default(),
+        why: Vec::new(),
+        pending: Vec::new(),
+    };
+    let nodes: Vec<Vec<usize>> = lits
+        .iter()
+        .map(|&(a, _)| st.atoms[a as usize].args.iter().map(|&t| c.node(st, t)).collect())
+        .collect();
+    for (k, l) in lits.iter().enumerate().rev() {
+        if equation(l) && l.1 {
+            c.pending.push((nodes[k][0], nodes[k][1], Reason::Equation(k)));
+        }
+    }
+    c.merge();
+    let mut out: Vec<Vec<Lit>> = Vec::new();
+    let mut first: FxHashMap<(SymId, Vec<usize>), usize> = FxHashMap::default();
+    for (k, l) in lits.iter().enumerate() {
+        let (pairs, mut core) = if equation(l) {
+            if l.1 || c.class[nodes[k][0]] != c.class[nodes[k][1]] {
+                continue;
+            }
+            (vec![(nodes[k][0], nodes[k][1])], vec![k])
+        } else {
+            let sig = (st.atoms[l.0 as usize].pred, c.classes(&nodes[k]));
+            let j = *first.entry(sig).or_insert(k);
+            if lits[j].1 == l.1 {
+                continue;
+            }
+            (nodes[j].iter().copied().zip(nodes[k].iter().copied()).collect(), vec![j, k])
+        };
+        core.extend(c.explain(pairs));
+        core.sort_unstable();
+        core.dedup();
+        out.push(core.into_iter().map(|i| lits[i]).collect());
+        if out.len() == MAX_CONFLICTS {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +419,29 @@ mod tests {
         let ls = ls.unwrap();
         assert!(ls.len() == 1 && valid(&st, eq, &ls[0]));
         assert!(lemmas(&st, eq, &[(pb, true)], vec![vec![(pa, true)]]).is_none());
+    }
+
+    #[test]
+    fn explained_conflicts() {
+        let mut st = Store::new();
+        let eq = st.sym("=", 2, true);
+        let p = st.sym("p", 1, true);
+        let f = st.sym("f", 1, false);
+        let [a, b, c] = ["a", "b", "c"].map(|n| {
+            let s = st.sym(n, 0, false);
+            st.app(s, vec![])
+        });
+        let (fa, fc) = (st.app(f, vec![a]), st.app(f, vec![c]));
+        let (ffa, ffc) = (st.app(f, vec![fa]), st.app(f, vec![fc]));
+        let mut pos = |x, y| (st.atom(eq, vec![x, y]), true);
+        let (ab, bc, other) = (pos(a, b), pos(b, c), pos(ffc, b));
+        let (pa, pc) = ((st.atom(p, vec![ffa]), true), (st.atom(p, vec![ffc]), false));
+        assert!(conflicts(&st, eq, &[ab, pa, pc]).is_empty());
+        let mut found = conflicts(&st, eq, &[ab, pa, bc, pc, other]);
+        assert_eq!(found.len(), 1);
+        found[0].sort_unstable();
+        let mut want = vec![ab, bc, pa, pc];
+        want.sort_unstable();
+        assert_eq!(found[0], want);
     }
 }

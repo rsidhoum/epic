@@ -1,4 +1,4 @@
-//! Rewriting by unit equations, for `eres` and `unit`.
+//! Rewriting by unit equations, for native equality.
 
 use crate::clausify::Lit;
 use crate::index::pdtree::PDTree;

@@ -25,6 +25,8 @@ pub(super) struct Lit {
     /// Newly selected this round, or by a new owner: its pairs must be
     /// looked at again.
     pub(super) fresh: bool,
+    /// Selected in every model.
+    pub(super) always: bool,
     /// Waiting in the queue of literals to expand.
     pub(super) queued: bool,
 }
@@ -46,6 +48,31 @@ impl InstGen<'_> {
         let theta = self.insts[i].variants[k].theta.clone();
         let mut names = FxHashMap::default();
         let new: Vec<TermId> = theta.iter().map(|&t| u.resolve(self.r.st, t, b, &mut names)).collect();
+        self.instance_key(i, new)
+    }
+
+    /// The same, at the values `vals` of the first variables.
+    pub(super) fn specialize_at(&mut self, i: usize, k: usize, vals: &[TermId]) -> Option<Key> {
+        let theta = self.insts[i].variants[k].theta.clone();
+        let mut next = 0;
+        vals.iter().for_each(|&t| self.r.st.max_var(t, &mut next));
+        let mut n = 0;
+        theta.iter().for_each(|&t| self.r.st.max_var(t, &mut n));
+        // variables without a value stay apart
+        let own: Vec<TermId> = (0..n)
+            .map(|v| vals.get(v as usize).copied().unwrap_or_else(|| self.r.st.var(next + v)))
+            .collect();
+        let (mut memo, mut names) = (FxHashMap::default(), FxHashMap::default());
+        let u = Unifier::new(0, 0);
+        let mut new = Vec::with_capacity(theta.len());
+        for t in theta {
+            let t = self.r.st.subst_term(t, &|v| own.get(v as usize).copied(), &mut memo);
+            new.push(u.resolve(self.r.st, t, 0, &mut names));
+        }
+        self.instance_key(i, new)
+    }
+
+    fn instance_key(&mut self, i: usize, new: Vec<TermId>) -> Option<Key> {
         let si = self.insts[i].schema;
         let new = self.relift(si, new);
         if new == self.insts[i].theta {
@@ -223,6 +250,7 @@ impl InstGen<'_> {
             owners: Vec::new(),
             prev_owners: Vec::new(),
             fresh: true,
+            always: false,
             queued: false,
         });
         self.lit_of.insert((atom, val), id);
@@ -230,11 +258,27 @@ impl InstGen<'_> {
         id
     }
 
-    pub(super) fn select(&mut self, atom: AtomId, val: bool, owner: Option<(u32, u32)>, sel: &mut Vec<u32>) {
+    /// Select a literal, grounded as `ground`, for the instance `owner`.
+    pub(super) fn select(
+        &mut self,
+        (atom, val): (AtomId, bool),
+        ground: AtomId,
+        owner: Option<(u32, u32)>,
+        sel: &mut Vec<u32>,
+    ) {
         if self.r.st.atoms[atom as usize].ground && (self.generic[atom as usize] || !self.r.has_atom(atom)) {
             return;
         }
         let id = self.lit(atom, val) as usize;
+        if let Some(eq) = &mut self.eq {
+            if self.r.has_atom(ground) {
+                eq.ground.push((ground, val));
+            }
+            self.lits[id].always |= match owner {
+                None => eq.is_unit((atom, val)),
+                Some((i, _)) => self.schemas[self.insts[i as usize].schema as usize].unit,
+            };
+        }
         let round = self.r.stats.rounds;
         let l = &mut self.lits[id];
         if l.stamp != round {

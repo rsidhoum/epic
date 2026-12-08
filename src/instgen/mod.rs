@@ -31,6 +31,9 @@
 //! cheapest and the oldest pending conflict, and a pending conflict is only
 //! turned into an instance when it is taken.
 //!
+//! With native equality, unit superposition between the selected literals
+//! asks for instances too (see `equality`).
+//!
 //! Without conflicts the search would give up. Before it does, it gives a
 //! schema to the active terms that no instance looks after, and tracks the
 //! activity of every term (normally only roots of blocks, nested terms of
@@ -38,6 +41,7 @@
 //! changes nothing is the search saturated.
 
 mod conflict;
+mod equality;
 mod schema;
 mod shape;
 
@@ -47,6 +51,7 @@ use crate::store::{AtomId, FId, FNode, TermId};
 use crate::strategy::{Outcome, Search, Step};
 use crate::unify::Unifier;
 use conflict::{Lit, Pending};
+use equality::Equality;
 use rustc_hash::{FxHashMap, FxHashSet};
 use schema::{Act, Inst, Key, Schema, TypeInfo};
 use std::cmp::Reverse;
@@ -75,6 +80,9 @@ struct Stats {
 pub struct InstGen<'a> {
     r: Refutation<'a>,
     opts: Options,
+    /// Native equality, with the input formulas it replaces.
+    eq: Option<Equality>,
+    replaced: Vec<bool>,
     stats: Stats,
 
     // Epsilon terms and their schemas (see `schema`).
@@ -175,15 +183,17 @@ impl<'a> Search<'a> for InstGen<'a> {
             self.insts.len(),
             self.pool.len(),
             self.stats
-        )
+        ) + &self.eq.as_ref().map_or_else(String::new, Equality::statistics)
     }
 }
 
 impl<'a> InstGen<'a> {
-    pub fn new(r: Refutation<'a>, opts: Options) -> Self {
+    pub fn new(r: Refutation<'a>, opts: Options, replaced: Option<Vec<bool>>) -> Self {
         let mut me = InstGen {
             r,
             opts,
+            eq: None,
+            replaced: Vec::new(),
             stats: Stats::default(),
             type_info: FxHashMap::default(),
             root_type: Vec::new(),
@@ -212,8 +222,13 @@ impl<'a> InstGen<'a> {
             pool_oldest: 0,
             pool_picks: 0,
         };
+        if let Some(replaced) = replaced {
+            let kept = me.r.inputs.iter().zip(&replaced).filter(|x| !x.1).map(|x| x.0.form);
+            me.eq = Some(Equality::new(me.r.st, kept, opts.max_weight));
+            me.replaced = replaced;
+        }
         me.find_root_types();
-        let atoms = me.r.add_inputs();
+        let atoms = me.r.add_inputs_except(&me.replaced);
         me.register(atoms);
         me.initial = false;
         me
@@ -254,6 +269,11 @@ impl<'a> InstGen<'a> {
     /// Register the terms of atoms new to the SAT problem.
     fn register(&mut self, atoms: Vec<AtomId>) {
         for a in atoms {
+            if let Some([s, t]) = self.eq.as_ref().and_then(|eq| eq.sides(self.r.st, a))
+                && s == t
+            {
+                self.r.add_lemma(vec![(a, true)]);
+            }
             for &t in self.r.st.atoms[a as usize].args.clone().iter() {
                 self.register_term(t);
             }
@@ -271,6 +291,7 @@ impl<'a> InstGen<'a> {
         if self.select_literals() {
             return Step::Continue;
         }
+        self.close_model();
         // the batch starts small and doubles every round up to its limit
         let batch = self.opts.batch.min(16usize << self.r.stats.rounds.min(20));
         let want = 2 * batch + 256;
@@ -289,7 +310,8 @@ impl<'a> InstGen<'a> {
                 added += 1;
             }
         }
-        if added > 0 || self.r.config.expired() || self.widen() {
+        let more = self.superposition(batch);
+        if added > 0 || more || self.r.config.expired() || self.widen() {
             Step::Continue
         } else {
             // no conflict left proves nothing: the weight bound and the
@@ -405,12 +427,15 @@ impl<'a> InstGen<'a> {
         let mut memo = std::mem::take(&mut self.form_memo);
         memo.begin(self.r.st.forms.len());
         let mut lits = Vec::new();
-        for input in self.r.inputs {
+        for (i, input) in self.r.inputs.iter().enumerate() {
+            if self.replaced.get(i) == Some(&true) {
+                continue;
+            }
             self.justify_form(input.form, &mut memo, &mut lits);
         }
         self.form_memo = memo;
         for (a, v) in lits {
-            self.select(a, v, None, selected);
+            self.select((a, v), a, None, selected);
         }
     }
 
@@ -424,7 +449,7 @@ impl<'a> InstGen<'a> {
             let lits: Vec<(AtomId, bool)> =
                 just.into_iter().map(|(occ, v)| (act.ground[occ as usize], v)).collect();
             for (a, v) in lits {
-                self.select(a, v, None, selected);
+                self.select((a, v), a, None, selected);
             }
         }
     }
@@ -445,10 +470,10 @@ impl<'a> InstGen<'a> {
             let mut just = shape.justify(&vals, &var.open);
             just.sort_unstable();
             just.dedup();
-            let lits: Vec<(AtomId, bool)> =
-                just.into_iter().map(|(occ, v)| (var.pats[occ as usize], v)).collect();
-            for (a, v) in lits {
-                self.select(a, v, Some((i as u32, k as u32)), selected);
+            let lits: Vec<(AtomId, AtomId, bool)> =
+                just.into_iter().map(|(occ, v)| (var.pats[occ as usize], var.gnd[occ as usize], v)).collect();
+            for (a, g, v) in lits {
+                self.select((a, v), g, Some((i as u32, k as u32)), selected);
             }
         }
     }

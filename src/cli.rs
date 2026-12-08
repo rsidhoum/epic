@@ -26,6 +26,8 @@ Strategies:
                           unit        unit-resulting epsilon resolution
                           eres        epsilon resolution
                         with settings, as unit:neg:w48 or eres:nosel:
+                          fifo:axioms, cost:axioms
+                                      equality by its axioms
                           unit:wN     heaviest fact kept (64)
                           unit:vN     most distinct variables in a fact
                           unit:rN     lightest facts taken per oldest one (4)

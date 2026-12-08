@@ -53,7 +53,7 @@ pub struct Strategy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    InstGen { cheapest_first: bool },
+    InstGen { cheapest_first: bool, axioms: bool },
     Unit(unit::Options),
     Eres(eres::Options),
 }
@@ -62,8 +62,8 @@ impl Strategy {
     pub fn parse(name: &str) -> Option<Self> {
         let (base, settings) = name.split_once(':').map_or((name, None), |(b, s)| (b, Some(s)));
         let mut kind = match base {
-            "fifo" => Kind::InstGen { cheapest_first: false },
-            "cost" => Kind::InstGen { cheapest_first: true },
+            "fifo" => Kind::InstGen { cheapest_first: false, axioms: false },
+            "cost" => Kind::InstGen { cheapest_first: true, axioms: false },
             "unit" => Kind::Unit(unit::Options::default()),
             "eres" => Kind::Eres(eres::Options::default()),
             _ => return None,
@@ -71,6 +71,7 @@ impl Strategy {
         for s in settings.into_iter().flat_map(|s| s.split(':')) {
             let number = s.get(1..).and_then(|n| n.parse::<u32>().ok());
             match (&mut kind, s.chars().next()?, number) {
+                (Kind::InstGen { axioms, .. }, _, None) if s == "axioms" => *axioms = true,
                 (Kind::Unit(o), _, None) => match s {
                     "neg" => o.negative = true,
                     "size" => o.by_size = true,
@@ -102,9 +103,11 @@ impl Strategy {
         options: instgen::Options,
     ) -> Option<Box<dyn Search<'a> + 'a>> {
         match self.kind {
-            Kind::InstGen { cheapest_first } => {
+            Kind::InstGen { cheapest_first, axioms } => {
                 let r = Refutation::new(st, &problem.inputs, config);
-                Some(Box::new(InstGen::new(r, instgen::Options { cheapest_first, ..options })))
+                let replaced = if axioms { None } else { problem.replaced_axioms(r.st) };
+                let options = instgen::Options { cheapest_first, ..options };
+                Some(Box::new(InstGen::new(r, options, replaced)))
             }
             Kind::Unit(o) => {
                 let lifted = problem.lift(st)?;

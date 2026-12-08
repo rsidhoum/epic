@@ -43,6 +43,8 @@ pub(super) struct Act {
 pub(super) struct Schema {
     pub(super) ty: u32,
     pub(super) act: u32,
+    /// A unit input formula: its instances hold in every model.
+    pub(super) unit: bool,
     /// Atoms over the variables `V0..Vn`, per occurrence.
     pub(super) pat: Vec<AtomId>,
     /// `templates[i]` is the epsilon term that `Vi` is a witness for, over
@@ -195,7 +197,14 @@ impl InstGen<'_> {
             self.default_chain.insert(d);
         }
         self.acts[act as usize].has_schema = true;
-        self.schemas.push(Schema { ty: k, act, pat, templates });
+        let unit = match (&self.eq, &self.acts[act as usize].ground[..]) {
+            (Some(eq), &[a]) => {
+                let val = !self.type_info[&k].shape.eval(&[true]);
+                eq.is_unit((a, val))
+            }
+            _ => false,
+        };
+        self.schemas.push(Schema { ty: k, act, unit, pat, templates });
         // the most general instance
         let theta: Vec<TermId> = (0..n).map(|i| self.r.st.var(i)).collect();
         self.add_inst((self.schemas.len() as u32 - 1, theta));

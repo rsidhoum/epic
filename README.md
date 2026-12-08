@@ -71,11 +71,13 @@ take each premise from its epsilon terms to the instance used. When the search
 ends, the critical formulas of the steps that led to the refutation are the
 proof.
 
-**Equality** is built into `eres` and `unit`: superposition, and rewriting with
-unit equations. Such a step needs, besides critical formulas, equality lemmas like
+**Equality** is built into every strategy: superposition, and rewriting with
+unit equations. `fifo` and `cost` superpose the literals that the SAT model
+makes true, and keep the model consistent with equality (Inst-Gen-Eq). Such a step needs, besides critical formulas, equality lemmas like
 `a != b | ~ p(a) | p(b)`: clauses without variables that are valid in logic
-with equality, each checked by congruence closure. For `fifo` and `cost`
-equality is an ordinary predicate with its axioms, which epic adds.
+with equality, each checked by congruence closure. A strategy named with
+`:axioms`, as in `fifo:axioms`, instead treats equality as an ordinary predicate
+with its axioms, which epic adds.
 
 ## Proofs
 
