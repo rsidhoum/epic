@@ -46,6 +46,7 @@ mod schema;
 mod shape;
 
 use crate::index::fingerprint::Index;
+use crate::problem::Using;
 use crate::refutation::{Pair, Refutation};
 use crate::store::{AtomId, FId, FNode, TermId};
 use crate::strategy::{Outcome, Search, Step};
@@ -80,9 +81,10 @@ struct Stats {
 pub struct InstGen<'a> {
     r: Refutation<'a>,
     opts: Options,
-    /// Native equality, with the input formulas it replaces.
+    /// Native equality.
     eq: Option<Equality>,
-    replaced: Vec<bool>,
+    /// The input formulas not used.
+    left_out: Vec<bool>,
     stats: Stats,
 
     // Epsilon terms and their schemas (see `schema`).
@@ -188,12 +190,12 @@ impl<'a> Search<'a> for InstGen<'a> {
 }
 
 impl<'a> InstGen<'a> {
-    pub fn new(r: Refutation<'a>, opts: Options, replaced: Option<Vec<bool>>) -> Self {
+    pub fn new(r: Refutation<'a>, opts: Options, using: Using) -> Self {
         let mut me = InstGen {
             r,
             opts,
             eq: None,
-            replaced: Vec::new(),
+            left_out: Vec::new(),
             stats: Stats::default(),
             type_info: FxHashMap::default(),
             root_type: Vec::new(),
@@ -222,13 +224,13 @@ impl<'a> InstGen<'a> {
             pool_oldest: 0,
             pool_picks: 0,
         };
-        if let Some(replaced) = replaced {
-            let kept = me.r.inputs.iter().zip(&replaced).filter(|x| !x.1).map(|x| x.0.form);
+        me.left_out = using.left_out;
+        if using.native {
+            let kept = me.r.inputs.iter().zip(&me.left_out).filter(|x| !x.1).map(|x| x.0.form);
             me.eq = Some(Equality::new(me.r.st, kept, opts.max_weight));
-            me.replaced = replaced;
         }
         me.find_root_types();
-        let atoms = me.r.add_inputs_except(&me.replaced);
+        let atoms = me.r.add_inputs_except(&me.left_out);
         me.register(atoms);
         me.initial = false;
         me
@@ -429,7 +431,7 @@ impl<'a> InstGen<'a> {
         memo.begin(self.r.st.forms.len());
         let mut lits = Vec::new();
         for (i, input) in self.r.inputs.iter().enumerate() {
-            if self.replaced.get(i) == Some(&true) {
+            if self.left_out.get(i) == Some(&true) {
                 continue;
             }
             self.justify_form(input.form, &mut memo, &mut lits);

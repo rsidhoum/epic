@@ -35,6 +35,7 @@ mod equality;
 use crate::clausify::{Lit, clause_form, distribute};
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
+use crate::problem::Using;
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{Premise, closed_values};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -251,14 +252,12 @@ impl Saturate for Units {
 }
 
 impl Units {
-    /// `replaced`: equality is native, and these inputs are the axioms that
-    /// it replaces.
     pub fn new(
         st: &mut Store,
         lifted: &[Lifted],
         bot: TermId,
         opts: Options,
-        replaced: Option<&[bool]>,
+        using: &Using,
     ) -> Self {
         let mut me = Units {
             rules: Vec::new(),
@@ -282,13 +281,13 @@ impl Units {
             u: Unifier::default(),
             inputs_left: VecDeque::new(),
             rules_left: VecDeque::new(),
-            eq: replaced.map(|_| Equality::new(st.sym("=", 2, true))),
+            eq: using.native.then(|| Equality::new(st.sym("=", 2, true))),
             refuted: None,
             stats: Stats::default(),
         };
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
-            let axiom = replaced.is_some_and(|r| r[i]);
+            let axiom = using.left_out[i];
             if axiom && !opts.negative {
                 continue;
             }

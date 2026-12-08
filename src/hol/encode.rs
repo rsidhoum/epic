@@ -24,15 +24,19 @@ use std::sync::Arc;
 /// The `file` of the axioms that the translation adds.
 pub const DEFINITIONS: &str = "higher-order definitions";
 
+/// The `file` of the axioms of the lambda terms that the problem does not
+/// have (see `templates`).
+pub const TEMPLATES: &str = "higher-order templates";
+
 /// A quantifier over `$o` is expanded up to this size of its body, and this
 /// many times in a formula.
 const BOOL_SIZE: u32 = 400;
 const BOOL_TIMES: u32 = 64;
 
 /// How a constant is written in first-order logic.
-struct Info {
+pub(super) struct Info {
     name: String,
-    ty: Ty,
+    pub(super) ty: Ty,
     /// The arguments it has at every occurrence.
     arity: usize,
     /// It occurs inside a term: not a predicate.
@@ -41,13 +45,17 @@ struct Info {
 
 /// A lambda term: the types of its variables, its body over them and its
 /// parameters.
-type Lam = (Vec<Ty>, Tm);
+pub(super) type Lam = (Vec<Ty>, Tm);
 
 pub struct Encoder {
-    hol: Hol,
+    pub(super) hol: Hol,
     taken: FxHashSet<String>,
-    info: FxHashMap<C, Info>,
+    pub(super) info: FxHashMap<C, Info>,
     lams: FxHashMap<Lam, String>,
+    /// The types of the variables to instantiate, and of those that stand
+    /// for a value, in order of occurrence.
+    pub(super) gamma: Vec<Ty>,
+    pub(super) delta: Vec<Ty>,
     ap: FxHashMap<Ty, String>,
     holds: String,
     sorts: Sorts,
@@ -78,6 +86,8 @@ pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sort
         taken,
         info: FxHashMap::default(),
         lams: FxHashMap::default(),
+        gamma: Vec::new(),
+        delta: Vec::new(),
         ap: FxHashMap::default(),
         holds: String::new(),
         sorts: Sorts::default(),
@@ -98,6 +108,7 @@ pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sort
             .prepare(&s.form, pol, &mut Vec::new())
             .ok_or("the normal form is too large (not supported)")?;
         me.scan_form(&f, &mut Vec::new());
+        me.scan_vars(&f, pol);
         prepared.push(f);
     }
     let mut out = Vec::new();
@@ -123,8 +134,12 @@ pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sort
     if me.ext {
         me.extensionality();
     }
-    let file: Arc<str> = DEFINITIONS.into();
-    let axiom = |(name, form)| Statement {
+    let definitions = me.out.len();
+    for (tys, ptys, body) in me.templates() {
+        me.add_template(tys, ptys, body);
+    }
+    let files: [Arc<str>; 2] = [DEFINITIONS.into(), TEMPLATES.into()];
+    let axiom = |name, form, file: &Arc<str>| Statement {
         name,
         role: Role::Axiom,
         form,
@@ -138,11 +153,12 @@ pub fn encode(input: &[ThfStatement], ext: bool) -> Result<(Vec<Statement>, Sort
     let mut all: Vec<Statement> = me
         .out
         .drain(..)
-        .map(|(mut n, f)| {
+        .enumerate()
+        .map(|(i, (mut n, f))| {
             while names.contains(&n) {
                 n.push('_');
             }
-            axiom((n, f))
+            axiom(n, f, &files[(i >= definitions) as usize])
         })
         .collect();
     all.extend(out);
@@ -591,7 +607,69 @@ impl Encoder {
         out
     }
 
+    /// Notes the types of the quantified variables of a formula.
+    fn scan_vars(&mut self, t: &Tm, pol: i8) {
+        let (h, args) = t.spine();
+        match (h.t(), &args[..]) {
+            (T::C(C::Not), [a]) => self.scan_vars(a, -pol),
+            (T::C(C::And | C::Or), [a, b]) => {
+                self.scan_vars(a, pol);
+                self.scan_vars(b, pol);
+            }
+            (T::C(C::Imp), [a, b]) => {
+                self.scan_vars(a, -pol);
+                self.scan_vars(b, pol);
+            }
+            (T::C(C::Iff), [a, b]) => {
+                self.scan_vars(a, 0);
+                self.scan_vars(b, 0);
+            }
+            (T::C(c @ (C::All(ty) | C::Ex(ty))), [f]) => {
+                let sign = if matches!(c, C::All(_)) { 1 } else { -1 };
+                if pol != -sign && !self.gamma.contains(ty) {
+                    self.gamma.push(*ty);
+                }
+                if pol != sign && !self.delta.contains(ty) {
+                    self.delta.push(*ty);
+                }
+                if let T::L(_, b) = f.t() {
+                    self.scan_vars(b, pol);
+                }
+            }
+            _ => args.iter().for_each(|a| self.scan_lambdas(a)),
+        }
+    }
+
+    fn scan_lambdas(&mut self, t: &Tm) {
+        match t.t() {
+            T::A(f, x) => {
+                self.scan_lambdas(f);
+                self.scan_lambdas(x);
+            }
+            T::L(_, b) => self.scan_vars(b, 0),
+            T::B(_) | T::C(_) => {}
+        }
+    }
+
     // ---- the axioms of constants and lambda terms
+
+    /// The axiom of a lambda term that the problem does not have.
+    fn add_template(&mut self, tys: Vec<Ty>, ptys: Vec<Ty>, body: Tm) {
+        let lam = (tys, body);
+        if self.lams.contains_key(&lam) {
+            return;
+        }
+        let name = self.fresh(&format!("lam{}", self.lams.len()));
+        self.lams.insert(lam.clone(), name.clone());
+        let mut types: Vec<Ty> = ptys.iter().chain(&lam.0).copied().collect();
+        let body = params_to_vars(&lam.1, ptys.len() as u32, lam.0.len() as u32, 0);
+        let res = self.type_of(&body, &mut types);
+        let ty = self.hol.types.funs(&lam.0, res);
+        self.sorts.funs.insert((name.clone(), ptys.len()), (ptys.clone(), ty));
+        self.define_lam(&name, &ptys, &lam);
+        // constants that only templates mention need no axioms
+        debug_assert!(self.todo.is_empty());
+    }
 
     fn define_lam(&mut self, name: &str, ptys: &[Ty], (tys, body): &Lam) {
         let mut env: Env = Vec::new();

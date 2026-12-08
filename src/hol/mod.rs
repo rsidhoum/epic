@@ -3,7 +3,8 @@
 mod elab;
 mod encode;
 mod sorts;
+mod templates;
 mod term;
 
-pub use encode::{DEFINITIONS, encode};
+pub use encode::{DEFINITIONS, TEMPLATES, encode};
 pub use sorts::{Sorting, Sorts};

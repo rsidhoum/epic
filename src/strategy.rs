@@ -49,6 +49,8 @@ pub const DEFAULT: [&str; 8] =
 pub struct Strategy {
     name: String,
     kind: Kind,
+    /// Try the lambda templates of a higher-order problem (`lam`).
+    lambdas: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +70,12 @@ impl Strategy {
             "eres" => Kind::Eres(eres::Options::default()),
             _ => return None,
         };
+        let mut lambdas = false;
         for s in settings.into_iter().flat_map(|s| s.split(':')) {
+            if s == "lam" {
+                lambdas = true;
+                continue;
+            }
             let number = s.get(1..).and_then(|n| n.parse::<u32>().ok());
             match (&mut kind, s.chars().next()?, number) {
                 (Kind::InstGen { axioms, .. }, _, None) if s == "axioms" => *axioms = true,
@@ -91,7 +98,7 @@ impl Strategy {
                 _ => return None,
             }
         }
-        Some(Strategy { name: name.to_string(), kind })
+        Some(Strategy { name: name.to_string(), kind, lambdas })
     }
 
     /// Start the strategy; `None` if it does not apply to the problem.
@@ -105,22 +112,22 @@ impl Strategy {
         match self.kind {
             Kind::InstGen { cheapest_first, axioms } => {
                 let r = Refutation::new(st, problem, config);
-                let replaced = if axioms { None } else { problem.replaced_axioms(r.st) };
+                let using = problem.using(r.st, axioms, self.lambdas);
                 let options = instgen::Options { cheapest_first, ..options };
-                Some(Box::new(InstGen::new(r, options, replaced)))
+                Some(Box::new(InstGen::new(r, options, using)))
             }
             Kind::Unit(o) => {
                 let lifted = problem.lift(st)?;
                 let r = Refutation::new(st, problem, config);
-                let replaced = if o.axioms { None } else { problem.replaced_axioms(r.st) };
-                let units = Units::new(r.st, &lifted, r.bot, o, replaced.as_deref());
+                let using = problem.using(r.st, o.axioms, self.lambdas);
+                let units = Units::new(r.st, &lifted, r.bot, o, &using);
                 Some(Box::new(Saturation::new(r, units)))
             }
             Kind::Eres(o) => {
                 let lifted = problem.lift(st)?;
                 let r = Refutation::new(st, problem, config);
-                let replaced = if o.axioms { None } else { problem.replaced_axioms(r.st) };
-                let eres = Eres::new(r.st, &lifted, r.bot, o, replaced.as_deref());
+                let using = problem.using(r.st, o.axioms, self.lambdas);
+                let eres = Eres::new(r.st, &lifted, r.bot, o, &using);
                 Some(Box::new(Saturation::new(r, eres)))
             }
         }

@@ -1,6 +1,6 @@
 //! Prints formulas in TPTP syntax, fully parenthesized.
 
-use crate::hol::DEFINITIONS;
+use crate::hol::{DEFINITIONS, TEMPLATES};
 
 use super::{EQUALITY_AXIOMS, PForm, PTerm, Role, Statement, free_vars};
 
@@ -124,7 +124,7 @@ pub fn leaf(s: &Statement) -> (&'static str, String, String) {
     if &*s.file == EQUALITY_AXIOMS {
         return ("fof", body, "introduced(theory(equality),[])".into());
     }
-    if &*s.file == DEFINITIONS {
+    if [DEFINITIONS, TEMPLATES].contains(&&*s.file) {
         return ("fof", body, "introduced(definition,[],[])".into());
     }
     let file = s.file.replace('\\', "\\\\").replace('\'', "\\'");

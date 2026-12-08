@@ -46,6 +46,7 @@ use crate::clausify::{Defs, Lit, clause_form, clausify_from, distribute, expand_
 use crate::index::dtree::DTree;
 use crate::index::fingerprint::{Index, fingerprint};
 use crate::index::pdtree::PDTree;
+use crate::problem::Using;
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{closed_values, tidy};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -283,14 +284,12 @@ impl Saturate for Eres {
 }
 
 impl Eres {
-    /// `replaced`: equality is native, and these inputs are the axioms that
-    /// it replaces.
     pub fn new(
         st: &mut Store,
         lifted: &[Lifted],
         bot: TermId,
         opts: Options,
-        replaced: Option<&[bool]>,
+        using: &Using,
     ) -> Self {
         let mut me = Eres {
             gvars: Vec::new(),
@@ -315,7 +314,7 @@ impl Eres {
             bot,
             u: Unifier::default(),
             tasks: VecDeque::new(),
-            eq: replaced.map(|_| Equality::new(st.sym("=", 2, true))),
+            eq: using.native.then(|| Equality::new(st.sym("=", 2, true))),
             refuted: None,
             cand: Vec::new(),
             stamp: Vec::new(),
@@ -329,7 +328,7 @@ impl Eres {
         };
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
-            if replaced.is_some_and(|r| r[i]) {
+            if using.left_out[i] {
                 continue;
             }
             // the lifted variables, as 0..k
