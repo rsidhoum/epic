@@ -252,13 +252,7 @@ impl Saturate for Units {
 }
 
 impl Units {
-    pub fn new(
-        st: &mut Store,
-        lifted: &[Lifted],
-        bot: TermId,
-        opts: Options,
-        using: &Using,
-    ) -> Self {
+    pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, opts: Options, using: &Using) -> Self {
         let mut me = Units {
             rules: Vec::new(),
             gvars: Vec::new(),

@@ -100,9 +100,15 @@ impl Problem {
         Using { native, left_out: self.inputs.iter().map(all).collect(), higher }
     }
 
-    /// Are there lambda templates?
-    pub fn has_templates(&self) -> bool {
-        self.statements.iter().any(|s| &*s.file == TEMPLATES)
+    /// The problem with the definitions of some lambda terms, if any.
+    pub fn with(&self, defined: &[(Statement, Input)]) -> Option<Problem> {
+        if defined.is_empty() {
+            return None;
+        }
+        let (mut statements, mut inputs) = (self.statements.clone(), self.inputs.clone());
+        statements.extend(defined.iter().map(|d| d.0.clone()));
+        inputs.extend(defined.iter().map(|d| d.1.clone()));
+        Some(Problem { name: self.name.clone(), statements, inputs, sorts: None })
     }
 
     /// The formulas with their epsilon terms of universal force read as

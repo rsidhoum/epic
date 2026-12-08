@@ -16,7 +16,10 @@ pub struct Heads {
 
 impl Heads {
     pub fn new(st: &mut Store, sorts: &Sorts) -> Self {
-        Heads { holds: st.sym(&sorts.holds, 1, true), aps: sorts.aps.iter().map(|f| st.sym(f, 2, false)).collect() }
+        Heads {
+            holds: st.sym(&sorts.holds, 1, true),
+            aps: sorts.aps.iter().map(|f| st.sym(f, 2, false)).collect(),
+        }
     }
 
     /// What is applied in the term; `None` for a variable.
@@ -44,6 +47,25 @@ impl Heads {
     pub fn flexible(&self, st: &Store, a: AtomId) -> bool {
         let info = &st.atoms[a as usize];
         info.pred == self.holds && self.term(st, info.args[0]).is_none()
+    }
+
+    /// If the term is a variable applied to arguments, the functions that
+    /// apply it, the innermost first.
+    pub fn variable_applied(&self, st: &Store, mut t: TermId) -> Option<Vec<SymId>> {
+        let mut aps = Vec::new();
+        loop {
+            match &st.terms[t as usize].node {
+                TermNode::App(f, args) if self.aps.contains(f) => {
+                    aps.push(*f);
+                    t = args[0];
+                }
+                TermNode::Var(_) if !aps.is_empty() => {
+                    aps.reverse();
+                    return Some(aps);
+                }
+                _ => return None,
+            }
+        }
     }
 
     /// The arguments of the symbol that the atom applies, and then those it

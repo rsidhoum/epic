@@ -40,10 +40,12 @@
 //! goes, and the unit counts as a premise). On problems with equality,
 //! superposition and rewriting (`equality`).
 
+mod abstraction;
 mod beta;
 mod equality;
 
 use crate::clausify::{Defs, Lit, clause_form, clausify_from, distribute, expand_defs};
+use crate::hol::Lambda;
 use crate::index::dtree::DTree;
 use crate::index::fingerprint::{Index, fingerprint};
 use crate::index::pdtree::PDTree;
@@ -56,6 +58,7 @@ use crate::subsume::{clause_mask, features, match_atom, match_term, undo};
 use crate::translate::Lifted;
 use crate::under::{MAX_SIZE, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
+use abstraction::Abstraction;
 use beta::Beta;
 use equality::{Equality, Simplified};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -135,6 +138,8 @@ struct Stats {
     pub superpositions: usize,
     /// Clauses with literals unfolded by their definitions.
     pub unfolded: usize,
+    /// Lambda terms made.
+    pub lambdas: usize,
     /// Rewrite steps, and active clauses rewritten.
     pub rewritten: usize,
     pub back_rewritten: usize,
@@ -163,11 +168,13 @@ pub struct Options {
     pub select: bool,
     /// Reason about equality with its axioms, not natively.
     pub axioms: bool,
+    /// Make lambda terms in the search (`abstraction`).
+    pub pattern: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_weight: 1000, select: true, axioms: false }
+        Options { max_weight: 1000, select: true, axioms: false, pattern: false }
     }
 }
 
@@ -236,6 +243,8 @@ pub struct Eres {
     beta: Option<Beta>,
     /// Is the inference being made a primitive substitution?
     guess: bool,
+    /// Lambda terms made in the search.
+    abstraction: Option<Abstraction>,
     refuted: Option<(Vec<Pair>, Vec<Vec<Lit>>)>,
     cand: Vec<u32>,
     /// Per clause, the last subsumption test it took part in (`round`): each
@@ -303,16 +312,14 @@ impl Saturate for Eres {
     fn statistics(&self) -> String {
         format!("{:?}", self.stats)
     }
+
+    fn lambdas(&self) -> &[Lambda] {
+        self.abstraction.as_ref().map_or(&[], |x| &x.lambdas)
+    }
 }
 
 impl Eres {
-    pub fn new(
-        st: &mut Store,
-        lifted: &[Lifted],
-        bot: TermId,
-        opts: Options,
-        using: &Using,
-    ) -> Self {
+    pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, opts: Options, using: &Using) -> Self {
         let mut me = Eres {
             gvars: Vec::new(),
             defs: Defs::default(),
@@ -338,6 +345,7 @@ impl Eres {
             tasks: VecDeque::new(),
             eq: using.native.then(|| Equality::new(st.sym("=", 2, true))),
             guess: false,
+            abstraction: using.higher.as_ref().filter(|_| opts.pattern).map(|h| Abstraction::new(h.0)),
             beta: using.higher.as_ref().map(|(sorts, _)| Beta::new(st, sorts)),
             refuted: None,
             cand: Vec::new(),
@@ -531,7 +539,10 @@ impl Eres {
     /// Take clause `g`: make it, index the literals it infers on, and
     /// queue its inferences with the active clauses.
     fn given(&mut self, st: &mut Store, g: u32) {
-        if !self.clauses[g as usize].definition && (self.eq.is_some() || self.beta.is_some()) && self.resimplify(st, g) {
+        if !self.clauses[g as usize].definition
+            && (self.eq.is_some() || self.beta.is_some())
+            && self.resimplify(st, g)
+        {
             return;
         }
         let t0 = Instant::now();
@@ -553,6 +564,11 @@ impl Eres {
         } else {
             (0..lits.len()).filter(|&i| crate::order::maximal(st, eq, &lits, i)).collect()
         };
+        self.abstract_given(st, g, &elig);
+        if self.clauses[g as usize].definition && sel != NONE {
+            self.given_definition(st, g);
+            return;
+        }
         if sel == NONE {
             for &i in &elig {
                 let (pi, si) = (st.atoms[lits[i].0 as usize].pred, lits[i].1);
@@ -579,9 +595,15 @@ impl Eres {
             }
         }
         // a variable applied to arguments may be a lambda term
-        for i in (0..lits.len()).filter(|i| !elig.contains(i)) {
+        for i in 0..lits.len() {
             let (a, s) = lits[i];
-            if self.flexible(st, a) {
+            if !self.flexible(st, a) {
+                continue;
+            }
+            if let Some(b) = &mut self.beta {
+                b.variables.push((g, i as u32));
+            }
+            if !elig.contains(&i) {
                 for (c, j) in self.partners(st, a, !s) {
                     if self.clauses[c as usize].definition {
                         self.tasks.push_back(Task::Resolve(g, i as u32, c, j));

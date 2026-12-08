@@ -3,6 +3,7 @@
 
 use crate::clausify::Lit;
 use crate::eres::{self, Eres};
+use crate::hol::Lambda;
 use crate::instgen::{self, InstGen};
 use crate::problem::Problem;
 use crate::refutation::{Config, Pair, Refutation};
@@ -43,6 +44,18 @@ pub trait Search<'a> {
 /// condensed-detachment problems that the others miss.
 pub const DEFAULT: [&str; 8] =
     ["fifo", "cost", "eres", "eres:nosel", "unit:w32:r8", "unit:neg", "unit:r16", "unit:v5"];
+
+/// Those for higher-order problems.
+pub const HIGHER_ORDER: [&str; 8] = [
+    "cost",
+    "fifo:lam",
+    "fifo:noext",
+    "eres",
+    "eres:lam:pattern",
+    "eres:lam:noext",
+    "unit:w32:r8",
+    "unit:neg",
+];
 
 /// A strategy with its settings, written as `unit:neg:w48:r8`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +110,7 @@ impl Strategy {
                 (Kind::Unit(o), 'v', Some(n)) => o.max_vars = n,
                 (Kind::Eres(o), _, None) => match s {
                     "nosel" => o.select = false,
+                    "pattern" => o.pattern = true,
                     "axioms" => o.axioms = true,
                     _ => return None,
                 },
@@ -160,6 +174,10 @@ pub enum Status {
 pub trait Saturate {
     fn saturate(&mut self, st: &mut Store, until: Instant) -> Status;
     fn statistics(&self) -> String;
+    /// The lambda terms it has made.
+    fn lambdas(&self) -> &[Lambda] {
+        &[]
+    }
 }
 
 /// The search of a saturation procedure: the critical formulas of its
@@ -167,12 +185,14 @@ pub trait Saturate {
 struct Saturation<'a, S> {
     r: Refutation<'a>,
     procedure: S,
+    /// The lambda terms defined in the refutation.
+    defined: usize,
 }
 
 impl<'a, S: Saturate> Saturation<'a, S> {
     fn new(mut r: Refutation<'a>, procedure: S) -> Self {
         r.add_inputs();
-        Saturation { r, procedure }
+        Saturation { r, procedure, defined: 0 }
     }
 }
 
@@ -187,6 +207,10 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
             Status::Saturated => return Step::Stopped,
             Status::Refuted(pairs, lemmas) => (pairs, lemmas),
         };
+        for l in &self.procedure.lambdas()[self.defined..] {
+            self.r.define(l);
+            self.defined += 1;
+        }
         for p in pairs {
             self.r.add(p);
         }

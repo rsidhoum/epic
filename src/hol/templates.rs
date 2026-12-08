@@ -16,7 +16,7 @@
 //!
 //! - the sides of equations between functions;
 //! - from `! [X] : A` and `? [X] : A`, `^ [X] : A`;
-//! - from an atom, `^ [X] : A` where `X` replaces a subterm;
+//! - from an atom or a term, `^ [X] : A` where `X` replaces a subterm;
 //! - from `? [Y] : A`, where `X` is bound outside, `^ [X] : @+ [Y] : A`.
 
 use super::encode::Encoder;
@@ -76,7 +76,8 @@ impl Encoder {
     pub(super) fn templates(&mut self, forms: &[Tm]) -> Vec<Template> {
         let mut out: Vec<Template> = self.found(forms);
         let max = out.len() + MAX_ALL;
-        let gamma: Vec<Ty> = self.gamma.iter().copied().filter(|&t| self.hol.types.split(t).is_some()).collect();
+        let gamma: Vec<Ty> =
+            self.gamma.iter().copied().filter(|&t| self.hol.types.split(t).is_some()).collect();
         // symbols in order of declaration
         let mut consts: Vec<u32> =
             self.info.keys().filter_map(|c| if let C::User(k) = c { Some(*k) } else { None }).collect();
@@ -168,7 +169,8 @@ impl Encoder {
         let mut n = 0;
         for c in choices {
             let constant = c.iter().all(Option::is_none);
-            if constant && !matches!(head, Head::Var(_)) && !(args.is_empty() && matches!(head, Head::Param)) {
+            if constant && !matches!(head, Head::Var(_)) && !(args.is_empty() && matches!(head, Head::Param))
+            {
                 continue;
             }
             let mut m = Making { tys: tys.to_vec(), ptys: Vec::new() };
@@ -207,7 +209,8 @@ struct Found {
 
 impl Encoder {
     fn found(&mut self, forms: &[Tm]) -> Vec<Template> {
-        let gamma: Vec<Ty> = self.gamma.iter().copied().filter(|&t| self.hol.types.split(t).is_some()).collect();
+        let gamma: Vec<Ty> =
+            self.gamma.iter().copied().filter(|&t| self.hol.types.split(t).is_some()).collect();
         let mut found = Found { gamma, by_type: FxHashMap::default(), seen: FxHashSet::default() };
         for (t, env) in std::mem::take(&mut self.named) {
             self.suggest(&t, &mut env.clone(), &mut found);
@@ -310,7 +313,10 @@ impl Encoder {
                     self.suggest(&t, env, found);
                     let next = match body.t() {
                         T::A(q, f) => match (q.t(), f.t()) {
-                            (T::C(d), T::L(a, b)) if matches!(d, C::All(_)) == matches!(c, C::All(_)) && matches!(d, C::All(_) | C::Ex(_)) => {
+                            (T::C(d), T::L(a, b))
+                                if matches!(d, C::All(_)) == matches!(c, C::All(_))
+                                    && matches!(d, C::All(_) | C::Ex(_)) =>
+                            {
                                 Some((*a, b.clone()))
                             }
                             _ => None,
@@ -329,7 +335,7 @@ impl Encoder {
                 env.pop();
             }
             _ => {
-                self.find_in_atom(t, env, found);
+                self.abstractions(t, O, env, found);
                 args.iter().for_each(|a| self.find_in_term(a, env, found));
             }
         }
@@ -337,9 +343,10 @@ impl Encoder {
 
     fn find_in_term(&mut self, t: &Tm, env: &mut Vec<Ty>, found: &mut Found) {
         match t.t() {
-            T::A(f, x) => {
-                self.find_in_term(f, env, found);
-                self.find_in_term(x, env, found);
+            T::A(..) => {
+                let ty = self.type_of(t, env);
+                self.abstractions(t, ty, env, found);
+                t.spine().1.iter().for_each(|a| self.find_in_term(a, env, found));
             }
             T::L(ty, b) => {
                 env.push(*ty);
@@ -357,19 +364,12 @@ impl Encoder {
     /// `? [Y] : A`, of type `ty`: the functions to a `Y` such that `A`.
     fn find_choice(&mut self, ty: Ty, body: &Tm, env: &mut Vec<Ty>, found: &mut Found) {
         for g in found.gamma.clone() {
-            let mut args = Vec::new();
-            let mut res = g;
-            while let Some((a, b)) = self.hol.types.split(res).filter(|_| res != ty) {
-                args.push(a);
-                res = b;
-            }
-            if res != ty || args.is_empty() {
-                continue;
-            }
+            let Some(args) = self.arguments(g, ty) else { continue };
             // the variables bound last of the types of the arguments
             let mut vars: Vec<Tm> = Vec::new();
             for &a in args.iter().rev() {
-                let v = (0..env.len()).find(|&i| env[env.len() - 1 - i] == a && !vars.contains(&Tm::b(i as u32)));
+                let v =
+                    (0..env.len()).find(|&i| env[env.len() - 1 - i] == a && !vars.contains(&Tm::b(i as u32)));
                 vars.extend(v.map(|i| Tm::b(i as u32)));
             }
             vars.reverse();
@@ -381,15 +381,15 @@ impl Encoder {
         }
     }
 
-    /// The predicates that an atom makes of its subterms.
-    fn find_in_atom(&mut self, t: &Tm, env: &mut Vec<Ty>, found: &mut Found) {
+    /// The functions that a term of type `ty` makes of its subterms.
+    fn abstractions(&mut self, t: &Tm, ty: Ty, env: &mut Vec<Ty>, found: &mut Found) {
+        if t.size() > MAX_FOUND_SIZE {
+            return;
+        }
         let mut subterms: Vec<(Tm, Ty)> = Vec::new();
         self.subterms(t, env, &mut subterms);
         for g in found.gamma.clone() {
-            let (args, res) = self.hol.types.args(g);
-            if res != O || args.len() > 3 {
-                continue;
-            }
+            let Some(args) = self.arguments(g, ty).filter(|a| a.len() <= 3) else { continue };
             let mut choices: Vec<Vec<Tm>> = vec![Vec::new()];
             for &a in &args {
                 let mine: Vec<Tm> = subterms.iter().filter(|x| x.1 == a).map(|x| x.0.clone()).collect();
@@ -406,6 +406,17 @@ impl Encoder {
                 self.suggest(&abstract_terms(t, &c, &args), env, found);
             }
         }
+    }
+
+    /// The types `a1..an`, one at least, if `fun` is `a1 > .. > an > ty`.
+    fn arguments(&self, fun: Ty, ty: Ty) -> Option<Vec<Ty>> {
+        let mut args = Vec::new();
+        let mut res = fun;
+        while let Some((a, b)) = self.hol.types.split(res).filter(|_| res != ty) {
+            args.push(a);
+            res = b;
+        }
+        (res == ty && !args.is_empty()).then_some(args)
     }
 
     /// The subterms of `t` in the scope `env`, outside lambda terms.
@@ -445,15 +456,15 @@ fn abstract_terms(t: &Tm, xs: &[Tm], tys: &[Ty]) -> Tm {
     tys.iter().rev().fold(go(t, xs, 0), |t, &a| Tm::lam(a, t))
 }
 
-/// `t`, where every quantifier has its binder.
+/// `t`, where every quantifier, and choice, has its binder.
 fn with_binders(t: &Tm) -> Tm {
     match t.t() {
         T::B(_) | T::C(_) => t.clone(),
         T::L(ty, b) => Tm::lam(*ty, with_binders(b)),
         T::A(f, x) => {
             let x = match (f.t(), x.t()) {
-                (T::C(C::All(_) | C::Ex(_)), T::L(..)) => with_binders(x),
-                (T::C(C::All(ty) | C::Ex(ty)), _) => {
+                (T::C(C::All(_) | C::Ex(_) | C::Choice(_)), T::L(..)) => with_binders(x),
+                (T::C(C::All(ty) | C::Ex(ty) | C::Choice(ty)), _) => {
                     Tm::lam(*ty, with_binders(&Tm::app(x.shift(1, 0), Tm::b(0))))
                 }
                 _ => with_binders(x),

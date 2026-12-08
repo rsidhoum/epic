@@ -94,5 +94,14 @@ group.p                      Unsatisfiable        --strategies unit
 ho-leibniz.p                 Theorem
 ho-bool.p                    Theorem
 ho-ext.p                     Theorem
-ho-types.p                   GaveUp
+ho-types.p                   GaveUp               --strategies fifo,cost,eres
+ho-types.p                   Timeout              -t 2
 ho-singleton.p               GaveUp
+ho-cantor.p                  Theorem              --strategies eres:lam
+ho-not-cantor.p              GaveUp               --strategies fifo:lam,cost:lam
+ho-choice.p                  Theorem              --strategies eres:lam
+ho-choice.p                  Theorem              --strategies fifo:lam
+ho-induction.p               Theorem              --strategies eres:pattern
+ho-induction.p               Theorem              --strategies fifo:lam
+ho-pattern.p                 Theorem              --strategies eres:pattern
+ho-pattern.p                 Theorem              --strategies cost:lam

@@ -8,8 +8,8 @@ use std::str::FromStr;
 const USAGE: &str = "\
 usage: epic [options] FILE
 
-FILE is a TPTP problem (FOF, CNF, or monomorphic THF); FOF and CNF may use
-epsilon terms @+[X] : F.
+FILE is a TPTP problem: FOF or CNF, which may have epsilon terms @+[X] : F,
+or THF without type variables.
 
   -t, --time SECONDS    time limit (default 300; 0: none)
       --tptp-root DIR   where include() files are looked up (also $TPTP)
@@ -39,9 +39,17 @@ Strategies:
                           eres:wN     heaviest clause kept (1000)
                           eres:nosel  no literal selection
                           eres:axioms equality by its axioms
+                        in higher-order problems also:
+                          NAME:lam    try lambda terms of common shapes
+                          NAME:noext  no extensionality
+                          eres:pattern
+                                      make lambda terms that unify
                         default, also called epsilon:
                           fifo,cost,eres,eres:nosel,unit:w32:r8,unit:neg,
                           unit:r16,unit:v5
+                        and for higher-order problems:
+                          cost,fifo:lam,fifo:noext,eres,eres:lam:pattern,
+                          eres:lam:noext,unit:w32:r8,unit:neg
       --cores N         threads; strategy k runs on thread k mod N (default:
                         one per strategy, at most the cores available)
       --shares LIST     relative time of each strategy on a shared thread
@@ -62,8 +70,10 @@ pub struct Args {
     pub verbose: bool,
     pub trace: bool,
     pub print_tptp: bool,
-    /// The strategies run side by side.
+    /// The strategies run side by side, and those for a higher-order
+    /// problem.
     pub strategies: Vec<Strategy>,
+    pub higher_order: Vec<Strategy>,
     /// Relative share of the time of each strategy (default: equal).
     pub shares: Vec<f64>,
     /// Threads, at most one per strategy.
@@ -93,11 +103,13 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         trace: false,
         print_tptp: false,
         strategies: Vec::new(),
+        higher_order: Vec::new(),
         shares: Vec::new(),
         cores: 0,
         instgen: instgen::Options { batch: 2048, max_weight: 400, age_ratio: 1, cheapest_first: false },
     };
     let mut file = None;
+    let mut strategies = "epsilon".to_string();
     let mut args = args;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -110,7 +122,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "-v" | "--verbose" => a.verbose = true,
             "--trace" => a.trace = true,
             "--print-tptp" => a.print_tptp = true,
-            "-s" | "--strategies" => a.strategies = parse_strategies(&value()?)?,
+            "-s" | "--strategies" => strategies = value()?,
             "--cores" => a.cores = parse_value(&arg, &value()?)?,
             "--shares" => {
                 a.shares = value()?.split(',').map(|x| parse_value(&arg, x)).collect::<Result<_, _>>()?
@@ -127,9 +139,8 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     if !(a.time >= 0.0 && a.time.is_finite()) {
         return Err("the time limit must not be negative".into());
     }
-    if a.strategies.is_empty() {
-        a.strategies = parse_strategies("epsilon")?;
-    }
+    a.strategies = parse_strategies(&strategies, &strategy::DEFAULT)?;
+    a.higher_order = parse_strategies(&strategies, &strategy::HIGHER_ORDER)?;
     if a.cores == 0 {
         a.cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     }
@@ -141,9 +152,9 @@ fn parse_value<T: FromStr>(option: &str, value: &str) -> Result<T, String> {
     value.parse().map_err(|_| format!("{option}: bad value {value}"))
 }
 
-fn parse_strategies(list: &str) -> Result<Vec<Strategy>, String> {
-    let names = list
-        .split(',')
-        .flat_map(|name| if name == "epsilon" { strategy::DEFAULT.to_vec() } else { vec![name] });
+/// The strategies of a list, where `epsilon` stands for `default`.
+fn parse_strategies(list: &str, default: &[&str]) -> Result<Vec<Strategy>, String> {
+    let names =
+        list.split(',').flat_map(|name| if name == "epsilon" { default.to_vec() } else { vec![name] });
     names.map(|name| Strategy::parse(name).ok_or_else(|| format!("unknown strategy {name}"))).collect()
 }

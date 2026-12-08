@@ -162,7 +162,8 @@ impl Run<'_> {
             println!("% Every strategy stopped without an answer.");
         }
         if let (Some((_, st)), Some(proof), true) = (winner, &answer.proof, self.args.proof) {
-            proof::print(st, self.problem, proof);
+            let problem = self.problem.with(&proof.defined);
+            proof::print(st, problem.as_ref().unwrap_or(self.problem), proof);
         }
         if let (Some((k, _)), true) = (winner, self.args.verbose) {
             let Args { strategies, cores, .. } = self.args;

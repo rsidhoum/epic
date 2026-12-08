@@ -23,7 +23,9 @@ const MAX_UNFOLD: usize = 64;
 type Clauses = Vec<(u32, u32)>;
 
 pub(super) struct Beta {
-    heads: Heads,
+    pub heads: Heads,
+    /// The active literals that are a variable applied to arguments.
+    pub variables: Vec<(u32, u32)>,
     /// The clauses that define an application, by the sign of the literal
     /// they define.
     defined: FxHashMap<Applied, [Clauses; 2]>,
@@ -31,7 +33,7 @@ pub(super) struct Beta {
 
 impl Beta {
     pub fn new(st: &mut Store, sorts: &Sorts) -> Self {
-        Beta { heads: Heads::new(st, sorts), defined: FxHashMap::default() }
+        Beta { heads: Heads::new(st, sorts), variables: Vec::new(), defined: FxHashMap::default() }
     }
 
     /// The clauses to unfold a literal with.
@@ -46,6 +48,23 @@ impl Eres {
         self.beta.as_ref().is_some_and(|b| b.heads.flexible(st, a))
     }
 
+    /// Queue the primitive substitutions by the defining clause `g`, which
+    /// is given.
+    pub(super) fn given_definition(&mut self, st: &Store, g: u32) {
+        let x = &self.clauses[g as usize];
+        let Some(b) = self.beta.as_ref().filter(|_| x.sel != NONE) else { return };
+        let (sel, sign) = (x.sel, x.lits[x.sel as usize].1);
+        for &(c, i) in &b.variables {
+            let y = &self.clauses[c as usize];
+            if !y.dead && y.lits[i as usize].1 != sign {
+                self.tasks.push_back(Task::Resolve(g, sel, c, i));
+            }
+        }
+        let a = self.clauses[g as usize].lits[sel as usize].0;
+        self.index_lit(st, g, sel, a, sign);
+    }
+
+    /// Does clause `c` define a literal or a term?
     pub(super) fn definition(&self, c: u32) -> bool {
         self.clauses[c as usize].definition
     }
@@ -81,7 +100,12 @@ impl Eres {
 
     /// The clause with its defined literals unfolded, as clauses with their
     /// premises; `None` if it has none.
-    pub(super) fn unfold(&mut self, st: &mut Store, lits: &[Lit], pv: &[Premise]) -> Option<Vec<(Vec<Lit>, Vec<Premise>)>> {
+    pub(super) fn unfold(
+        &mut self,
+        st: &mut Store,
+        lits: &[Lit],
+        pv: &[Premise],
+    ) -> Option<Vec<(Vec<Lit>, Vec<Premise>)>> {
         if !lits.iter().any(|&l| self.unfolds(st, l)) {
             return None;
         }

@@ -9,7 +9,7 @@
 
 use super::term::Ty;
 use crate::store::{AtomId, FId, FNode, Store, SymId, TermId, TermNode};
-use crate::tptp::{PForm, PTerm};
+use crate::tptp::{PForm, PTerm, Statement};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// By name and arity: the types of the arguments, and of the value. The
@@ -23,6 +23,24 @@ pub struct Sorts {
     /// apply one to an argument.
     pub holds: String,
     pub aps: FxHashSet<String>,
+}
+
+/// A lambda term made in the search, with its definition.
+#[derive(Clone)]
+pub struct Lambda {
+    /// Its symbol and arity; the types of its parameters, and its own.
+    pub symbol: (String, usize),
+    pub sort: (Vec<Ty>, Ty),
+    /// The variables of its definition.
+    pub vars: Vec<(String, Ty)>,
+    pub definition: Statement,
+}
+
+impl Lambda {
+    pub fn declare(&self, sorts: &mut Sorts) {
+        sorts.funs.insert(self.symbol.clone(), self.sort.clone());
+        sorts.vars.extend(self.vars.iter().cloned());
+    }
 }
 
 /// What a definition defines: a symbol, of some arity, applied to so many

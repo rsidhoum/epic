@@ -1,8 +1,9 @@
-//! epic: a theorem prover for first-order logic, based on the epsilon
-//! calculus.
+//! epic: a theorem prover for first-order and higher-order logic, based on
+//! the epsilon calculus.
 //!
-//! The input (TPTP FOF or CNF) is translated into closed quantifier-free
-//! formulas with epsilon terms. The strategies then search for critical
+//! The input (TPTP FOF or CNF, or THF, which is first encoded in first-order
+//! logic) is translated into closed quantifier-free formulas with epsilon
+//! terms. The strategies then search for critical
 //! formulas `A(t) => A(eps x. A)` that make it propositionally
 //! unsatisfiable.
 
@@ -46,7 +47,7 @@ fn main() -> ExitCode {
         // terms and formulas are walked recursively
         Ok(Command::Run(args)) => std::thread::Builder::new()
             .stack_size(run::STACK)
-            .spawn(move || prove(&args))
+            .spawn(move || prove(*args))
             .expect("cannot start a thread")
             .join()
             .unwrap_or(ExitCode::from(101)),
@@ -57,7 +58,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn prove(args: &Args) -> ExitCode {
+fn prove(mut args: Args) -> ExitCode {
     let start = Instant::now();
     let name = args.file.file_stem().map_or_else(|| "problem".into(), |s| s.to_string_lossy().into_owned());
     let limited = args.time > 0.0;
@@ -74,6 +75,9 @@ fn prove(args: &Args) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if sorts.is_some() {
+        args.strategies = std::mem::take(&mut args.higher_order);
+    }
     let mut st = Store::new();
     let problem = match Problem::new(name.clone(), statements, sorts, &mut st) {
         Ok(p) => p,
@@ -86,7 +90,7 @@ fn prove(args: &Args) -> ExitCode {
         minimize: args.proof,
         trace: args.trace,
     };
-    run::Run { args, problem: &problem, config: &config, start }.run(st).into()
+    run::Run { args: &args, problem: &problem, config: &config, start }.run(st).into()
 }
 
 /// Reports a problem that cannot be read.

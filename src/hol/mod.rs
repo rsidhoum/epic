@@ -9,4 +9,5 @@ mod term;
 
 pub use encode::{DEFINITIONS, EXTENSIONALITY, TEMPLATES, encode};
 pub use heads::{Applied, Heads};
-pub use sorts::{Head, Sorting, Sorts};
+pub use sorts::{Head, Lambda, Sorting, Sorts};
+pub use term::Ty;

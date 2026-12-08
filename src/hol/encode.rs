@@ -316,7 +316,8 @@ impl Encoder {
                 let all = matches!(c, C::All(_));
                 // as an argument, `true` and `false` are no other terms
                 let (argument, gamma) = (argument(&body, 0), pol == if all { 1 } else { -1 });
-                let split = ty == O && body.size() <= BOOL_SIZE && self.bools < BOOL_TIMES && (!argument || gamma);
+                let split =
+                    ty == O && body.size() <= BOOL_SIZE && self.bools < BOOL_TIMES && (!argument || gamma);
                 let mut parts = Vec::new();
                 if split {
                     self.bools += 1;
@@ -824,8 +825,12 @@ impl Encoder {
     /// everywhere, and at equivalent formulas. (Stated of the arguments
     /// alone, `f = g` would be used at terms of any type.)
     fn extensionality(&mut self) {
-        let logical: FxHashSet<String> =
-            self.info.iter().filter(|(c, _)| !matches!(c, C::User(_) | C::Choice(_))).map(|x| x.1.name.clone()).collect();
+        let logical: FxHashSet<String> = self
+            .info
+            .iter()
+            .filter(|(c, _)| !matches!(c, C::User(_) | C::Choice(_)))
+            .map(|x| x.1.name.clone())
+            .collect();
         let lams: FxHashSet<&String> = self.lams.values().collect();
         // the symbol, the types of its arguments, the type of its value (as
         // a predicate, none)

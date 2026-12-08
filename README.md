@@ -1,8 +1,8 @@
 # epic
 
-`epic` is an automated theorem prover for first-order logic based on Hilbert's
-**epsilon calculus**. It reads TPTP problems (FOF and CNF) and prints TSTP
-proofs.
+`epic` is an automated theorem prover for first-order and higher-order logic,
+based on Hilbert's **epsilon calculus**. It reads TPTP problems (FOF, CNF, and
+THF without type variables) and prints TSTP proofs.
 
 It removes quantifiers with epsilon terms, then looks for **critical formulas**
 `A(t) => A(eps x. A)` that make the problem propositionally unsatisfiable. So
@@ -38,7 +38,7 @@ epic [options] FILE
 `Unsatisfiable`, `Timeout`, `GaveUp` (which says nothing about the problem),
 `Inappropriate` or `SyntaxError`.
 
-Beyond TPTP, the input may contain epsilon terms, written with the choice
+Beyond TPTP, FOF and CNF may contain epsilon terms, written with the choice
 binder: `@+[X] : p(X)` is `eps X. p(X)`.
 
 ## How it works
@@ -79,6 +79,23 @@ with equality, each checked by congruence closure. A strategy named with
 `:axioms`, as in `fifo:axioms`, instead treats equality as an ordinary predicate
 with its axioms, which epic adds.
 
+**Higher-order logic** is encoded in first-order logic. An application `F @ X`
+of a variable becomes `ap(F,X)`, or `holds(ap(F,X))` as a formula, and a lambda
+term becomes a symbol, over its free variables, with an equation that defines
+it: `^ [X] : (f @ X @ Y)` is `lam1(Y)`, with `ap(lam1(Y),X) = f(X,Y)`.
+Extensionality and choice are axioms. So a critical formula may have a function or a predicate
+as its witness. The encoding drops the types; epic checks that a proof holds
+with them before it answers.
+
+A witness is often a lambda term that is not in the problem:
+
+- Strategies named with `:lam`, as in `eres:lam`, try a limited number of lambda
+  terms of common shapes, and of shapes that the formulas of the problem
+  suggest. `eres` unfolds their definitions like beta-reduction. `fifo` and
+  `cost` first try those that contradict the SAT model.
+- `eres:pattern` makes lambda terms as it goes: where a variable applied to
+  arguments meets a term, those that unify the two, as in pattern unification.
+
 ## Proofs
 
 A proof is a TSTP derivation from the formulas of the problem to `$false`. This
@@ -102,7 +119,8 @@ conjecture without quantifiers, and `f7` is the one critical formula needed.
 The refutation is checked by reverse unit propagation, with a checker that
 shares no code with the SAT solver. If time runs out first, the proof says
 that it was not checked. `tools/check-proof.py` checks every step of a printed
-proof with another prover, Vampire by default.
+proof with another prover, Vampire by default. In a higher-order problem, the
+steps that encode the formulas in first-order logic are not checked.
 
 ## Results
 
@@ -135,6 +153,7 @@ tools/bench.py --tptp /path/to/TPTP-v10.0.0
 |---|---|
 | `tptp/`, `problem` | reading problems, equality axioms |
 | `store` | terms, formulas and epsilon terms, shared and hash-consed |
+| `hol/` | from higher-order to first-order logic |
 | `translate` | from quantifiers to epsilon terms |
 | `refutation` | the SAT problem, the critical formulas, the certified proof |
 | `strategy`, `run` | the strategies, and running them side by side |

@@ -5,11 +5,13 @@
 use crate::clausify::{Lit, clause_form};
 use crate::cnf::Encoder;
 use crate::euf;
-use crate::hol::{Sorting, Sorts};
+use crate::hol::{Lambda, Sorting, Sorts};
 use crate::problem::Problem;
 use crate::store::{AtomId, FId, Store, SymKind, TermId, TermNode};
-use crate::translate::Input;
+use crate::tptp::{Role, Statement};
+use crate::translate::{Input, translate};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 /// (epsilon term `e = eps x. A`, witness `t`): the critical formula
@@ -66,8 +68,11 @@ fn new_solver(deadline: Option<Instant>) -> Solver {
 }
 
 pub struct Proof {
-    /// The input formulas used, by index.
+    /// The input formulas used, by index: those of the problem, and then
+    /// those of `defined`.
     pub inputs: Vec<usize>,
+    /// The definitions of the lambda terms made in the search.
+    pub defined: Vec<(Statement, Input)>,
     /// (epsilon term, witness, critical formula) of the instances used.
     pub core: Vec<(TermId, TermId, FId)>,
     /// The equality lemmas used: clauses valid in logic with equality.
@@ -89,9 +94,13 @@ pub struct Stats {
 
 pub struct Refutation<'a> {
     pub st: &'a mut Store,
-    pub inputs: &'a [Input],
+    pub inputs: Vec<Input>,
+    /// The number of formulas of the problem, and the definitions of lambda
+    /// terms made in the search: the last of `inputs`.
+    statements: usize,
+    defined: Vec<(Statement, Input)>,
     /// The types of the symbols of a higher-order problem.
-    sorts: Option<&'a Sorts>,
+    sorts: Option<Cow<'a, Sorts>>,
     pub config: &'a Config,
     /// The closed term that stands for "any value": the first constant of
     /// the problem, if there is one.
@@ -119,8 +128,10 @@ impl<'a> Refutation<'a> {
         });
         Refutation {
             st,
-            inputs: &problem.inputs,
-            sorts: problem.sorts.as_ref(),
+            inputs: problem.inputs.clone(),
+            statements: problem.statements.len(),
+            defined: Vec::new(),
+            sorts: problem.sorts.as_ref().map(Cow::Borrowed),
             config,
             bot,
             stats: Stats::default(),
@@ -148,6 +159,21 @@ impl<'a> Refutation<'a> {
             self.enc.assert(self.st, input.form, true, None);
         }
         self.flush()
+    }
+
+    /// Add the definition of a lambda term.
+    pub fn define(&mut self, l: &Lambda) {
+        let Some(sorts) = &mut self.sorts else { return };
+        l.declare(sorts.to_mut());
+        debug_assert!(l.definition.role == Role::Axiom);
+        let statements = std::slice::from_ref(&l.definition);
+        let Ok(mut inputs) = translate(self.st, statements, Some(sorts)) else { return };
+        let Some(mut input) = inputs.pop() else { return };
+        input.sources = vec![self.statements + self.defined.len()];
+        self.enc.assert(self.st, input.form, true, None);
+        self.defined.push((l.definition.clone(), input.clone()));
+        self.inputs.push(input);
+        self.flush();
     }
 
     /// Has the critical formula of `pair` been added?
@@ -246,6 +272,7 @@ impl<'a> Refutation<'a> {
         let t0 = Instant::now();
         let mut proof = if self.config.minimize { self.core() } else { None }.unwrap_or_else(|| Proof {
             inputs: (0..self.inputs.len()).collect(),
+            defined: self.defined.clone(),
             core: self.instances.clone(),
             lemmas: self.lemmas.clone(),
             generated: self.instances.len(),
@@ -264,7 +291,7 @@ impl<'a> Refutation<'a> {
     /// no notice of types: those that do not are replaced here, before the
     /// proof.
     pub fn well_sorted(&mut self) -> bool {
-        let Some(sorts) = self.sorts else { return true };
+        let Some(sorts) = &self.sorts else { return true };
         let mut s = Sorting::new(self.st, sorts, self.bot);
         let mut instances = Vec::new();
         for &(e, t, _) in &self.instances {
@@ -322,6 +349,7 @@ impl<'a> Refutation<'a> {
         let on: FxHashSet<i32> = shrink(&mut sat, on, self.config.until(SHRINK_TIME)).into_iter().collect();
         Some(Proof {
             inputs: (0..self.inputs.len()).filter(|&i| on.contains(&input_guards[i])).collect(),
+            defined: self.defined.clone(),
             core: (0..self.instances.len())
                 .filter(|&i| on.contains(&instance_guards[i]))
                 .map(|i| self.instances[i])

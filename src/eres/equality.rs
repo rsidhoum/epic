@@ -198,7 +198,9 @@ impl Eres {
                 Some(sides) => {
                     for k in 0..2 {
                         let defined = self.clauses[g as usize].definition && k == 0;
-                        if !defined && (self.clauses[g as usize].definition || term_gt(st, sides[1 - k], sides[k])) {
+                        if !defined
+                            && (self.clauses[g as usize].definition || term_gt(st, sides[1 - k], sides[k]))
+                        {
                             continue;
                         }
                         subterms(st, sides[k], &mut terms, &mut seen);

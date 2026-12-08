@@ -13,6 +13,7 @@ use crate::hol::Sorts;
 use crate::store::{FId, Store, TermId};
 use crate::tptp::{PForm, PTerm, Role, Statement, free_vars, has_eps};
 
+#[derive(Clone)]
 pub struct Input {
     pub role: Role,
     pub form: FId,
@@ -293,7 +294,11 @@ pub fn lift(st: &mut Store, statements: &[Statement], sorts: Option<&Sorts>) -> 
 /// terms of its variables, outer ones first (each with the outer variables
 /// free), and the rest, with those variables free; with them closed, it is
 /// the input formula.
-pub fn open(st: &mut Store, s: &Statement, sorts: Option<&Sorts>) -> Result<(Vec<(u32, TermId)>, FId), String> {
+pub fn open(
+    st: &mut Store,
+    s: &Statement,
+    sorts: Option<&Sorts>,
+) -> Result<(Vec<(u32, TermId)>, FId), String> {
     let mut tr = Translator::new(st, sorts);
     let (vars, body): (&[String], &PForm) = match &s.form {
         PForm::Forall(vars, body) => (vars, body),
