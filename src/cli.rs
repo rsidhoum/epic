@@ -32,6 +32,7 @@ Strategies:
                           unit:neg    derive negative facts too
                           unit:size   take facts by derivation size first
                           unit:lazy   subsumption only when a fact is taken
+                          unit:axioms equality by its axioms
                           eres:wN     heaviest clause kept (1000)
                           eres:nosel  no literal selection
                           eres:axioms equality by its axioms

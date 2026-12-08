@@ -71,10 +71,10 @@ take each premise from its epsilon terms to the instance used. When the search
 ends, the critical formulas of the steps that led to the refutation are the
 proof.
 
-**Equality** is built into `eres`: superposition, and rewriting with unit
-equations. Such a step needs, besides critical formulas, equality lemmas like
+**Equality** is built into `eres` and `unit`: superposition, and rewriting with
+unit equations. Such a step needs, besides critical formulas, equality lemmas like
 `a != b | ~ p(a) | p(b)`: clauses without variables that are valid in logic
-with equality, each checked by congruence closure. For the other strategies
+with equality, each checked by congruence closure. For `fifo` and `cost`
 equality is an ordinary predicate with its axioms, which epic adds.
 
 ## Proofs
@@ -137,7 +137,8 @@ tools/bench.py --tptp /path/to/TPTP-v10.0.0
 | `refutation` | the SAT problem, the critical formulas, the certified proof |
 | `strategy`, `run` | the strategies, and running them side by side |
 | `instgen/` | `fifo` and `cost` |
-| `unit`, `eres/` | the resolution strategies |
+| `unit/`, `eres/` | the resolution strategies |
+| `rewrite` | rewriting with unit equations |
 | `euf` | equality lemmas: congruence closure |
 | `clausify`, `order`, `subsume`, `unify`, `under`, `index/` | what those are made of |
 | `cnf`, `check` | propositional clauses, and the proof checker |

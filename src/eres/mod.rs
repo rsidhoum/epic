@@ -47,13 +47,14 @@ use crate::index::dtree::DTree;
 use crate::index::fingerprint::{Index, fingerprint};
 use crate::index::pdtree::PDTree;
 use crate::refutation::{Pair, chain, own_terms};
+use crate::rewrite::{closed_values, tidy};
 use crate::store::{AtomId, Store, SymId, TermId};
 use crate::strategy::{Saturate, Status};
 use crate::subsume::{clause_mask, features, match_atom, match_term, undo};
 use crate::translate::Lifted;
 use crate::under::{MAX_SIZE, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
-use equality::{Equality, Simplified, tidy};
+use equality::{Equality, Simplified};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -1045,17 +1046,6 @@ impl Eres {
         x.own = own.into_boxed_slice();
         x.just = Some(pairs.into_boxed_slice());
     }
-}
-
-/// The closed values of a clause's variables: its own epsilon terms, each
-/// with the outer ones in place of their variables.
-fn closed_values(st: &mut Store, own: &[(u32, TermId)]) -> Vec<TermId> {
-    let mut vals: Vec<TermId> = Vec::with_capacity(own.len());
-    for &(_, e) in own {
-        let t = st.subst_term(e, &|w| vals.get(w as usize).copied(), &mut FxHashMap::default());
-        vals.push(t);
-    }
-    vals
 }
 
 /// A literal's predicate and sign: the order of the two literals of a key

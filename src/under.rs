@@ -178,33 +178,6 @@ pub fn unify_atoms(st: &Store, u: &mut Unifier, a: AtomId, ba: u8, b: AtomId, bb
     x.pred == y.pred && x.args.iter().zip(y.args.iter()).all(|(&s, &t)| u.unify(st, s, ba, t, bb))
 }
 
-/// `t` (bank `b`) under the unifier, its open variables at `bot`.
-pub fn ground_under(
-    st: &mut Store,
-    u: &Unifier,
-    t: TermId,
-    b: u8,
-    bot: TermId,
-    memo: &mut FxHashMap<(TermId, u8), TermId>,
-) -> TermId {
-    let (t, b) = u.deref(st, t, b);
-    if st.terms[t as usize].ground {
-        return t;
-    }
-    if let Some(&r) = memo.get(&(t, b)) {
-        return r;
-    }
-    let r = match st.terms[t as usize].node.clone() {
-        TermNode::Var(_) => bot,
-        TermNode::App(f, args) => {
-            let new: Vec<TermId> = args.iter().map(|&x| ground_under(st, u, x, b, bot, memo)).collect();
-            st.app(f, new)
-        }
-    };
-    memo.insert((t, b), r);
-    r
-}
-
 /// Atom `x` (bank `b`) under the unifier, its variables renumbered as in
 /// `Unifier::resolve`.
 pub fn resolve_atom(

@@ -98,8 +98,9 @@ impl Unifier {
                     self.into[b2 as usize] -= 1;
                 }
             }
-            self.unified.clear(); // its pairs may rely on undone bindings
         }
+        // its pairs may rely on undone bindings, or have failed to unify
+        self.unified.clear();
     }
 
     pub(crate) fn deref(&self, st: &Store, mut t: TermId, mut b: u8) -> (TermId, u8) {

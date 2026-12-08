@@ -75,6 +75,7 @@ impl Strategy {
                     "neg" => o.negative = true,
                     "size" => o.by_size = true,
                     "lazy" => o.lazy = true,
+                    "axioms" => o.axioms = true,
                     _ => return None,
                 },
                 (Kind::Unit(o), 'w', Some(n)) => o.max_weight = n,
@@ -108,7 +109,8 @@ impl Strategy {
             Kind::Unit(o) => {
                 let lifted = problem.lift(st)?;
                 let r = Refutation::new(st, &problem.inputs, config);
-                let units = Units::new(r.st, &lifted, r.bot, o);
+                let replaced = if o.axioms { None } else { problem.replaced_axioms(r.st) };
+                let units = Units::new(r.st, &lifted, r.bot, o, replaced.as_deref());
                 Some(Box::new(Saturation::new(r, units)))
             }
             Kind::Eres(o) => {

@@ -18,6 +18,7 @@ mod order;
 mod problem;
 mod proof;
 mod refutation;
+mod rewrite;
 mod run;
 mod store;
 mod strategy;

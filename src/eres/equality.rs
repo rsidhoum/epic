@@ -18,19 +18,7 @@
 use super::*;
 use crate::euf;
 use crate::order::term_gt;
-use crate::store::TermNode;
-use crate::subsume::match_term;
-
-type Premise = (u32, Box<[TermId]>);
-
-/// An active unit equation as a rewrite rule.
-struct Rule {
-    clause: u32,
-    /// The side it rewrites.
-    side: usize,
-    /// Is that side the larger one, at all instances?
-    oriented: bool,
-}
+use crate::rewrite::{Premise, Rewriter, head, orient, replace, subterms};
 
 pub(super) struct Equality {
     pub pred: SymId,
@@ -43,11 +31,7 @@ pub(super) struct Equality {
     from: FxHashMap<SymId, Index>,
     from_slots: Vec<(u32, u32, u32)>,
     from_vars: Vec<(u32, u32, u32)>,
-    rules: Vec<Rule>,
-    rule_index: FxHashMap<SymId, PDTree>,
-    /// Per term, the number of rules for which it is known to be
-    /// irreducible, plus one.
-    irreducible: Vec<u32>,
+    rewriter: Rewriter,
 }
 
 impl Equality {
@@ -59,9 +43,7 @@ impl Equality {
             from: FxHashMap::default(),
             from_slots: Vec::new(),
             from_vars: Vec::new(),
-            rules: Vec::new(),
-            rule_index: FxHashMap::default(),
-            irreducible: Vec::new(),
+            rewriter: Rewriter::default(),
         }
     }
 }
@@ -71,64 +53,6 @@ pub(super) enum Simplified {
     Same,
     Changed,
     Tautology,
-}
-
-fn head(st: &Store, t: TermId) -> Option<SymId> {
-    match &st.terms[t as usize].node {
-        TermNode::Var(_) => None,
-        TermNode::App(f, _) => Some(*f),
-    }
-}
-
-/// The subterms of `t` that are not variables, into `out`.
-fn subterms(st: &Store, t: TermId, out: &mut Vec<TermId>, seen: &mut FxHashSet<TermId>) {
-    if st.is_var(t).is_some() || !seen.insert(t) {
-        return;
-    }
-    out.push(t);
-    for &a in st.args(t) {
-        subterms(st, a, out, seen);
-    }
-}
-
-/// `t` with `from` replaced by `to` everywhere.
-fn replace(
-    st: &mut Store,
-    t: TermId,
-    from: TermId,
-    to: TermId,
-    memo: &mut FxHashMap<TermId, TermId>,
-) -> TermId {
-    if t == from {
-        return to;
-    }
-    if st.terms[t as usize].size <= st.terms[from as usize].size {
-        return t;
-    }
-    if let Some(&r) = memo.get(&t) {
-        return r;
-    }
-    let TermNode::App(f, args) = st.terms[t as usize].node.clone() else { return t };
-    let new: Vec<TermId> = args.iter().map(|&a| replace(st, a, from, to, memo)).collect();
-    let r = if new[..] == args[..] { t } else { st.app(f, new) };
-    memo.insert(t, r);
-    r
-}
-
-/// Remove duplicate literals; is the clause a tautology?
-pub(super) fn tidy(lits: &mut Vec<Lit>) -> bool {
-    let mut i = 0;
-    while i < lits.len() {
-        if lits[..i].contains(&lits[i]) {
-            lits.remove(i);
-            continue;
-        }
-        if lits[..i].contains(&(lits[i].0, !lits[i].1)) {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 impl Eres {
@@ -143,88 +67,6 @@ impl Eres {
     }
 
     // ---- rewriting
-
-    /// The rule that rewrites `t` at its root: the result, and the equation
-    /// at the values of its variables.
-    fn rewrite(&mut self, st: &mut Store, t: TermId) -> Option<(TermId, Premise)> {
-        let f = head(st, t)?;
-        let eq = self.eq.as_mut()?;
-        let tree = eq.rule_index.get_mut(&f)?;
-        let rules = &eq.rules;
-        let mut found = Vec::new();
-        let args: Vec<TermId> = st.args(t).to_vec();
-        tree.any_generalization(st, &args, &mut |k| {
-            if rules[k as usize].oriented {
-                found.clear();
-            }
-            found.push(k);
-            rules[k as usize].oriented
-        });
-        for k in found {
-            let Rule { clause, side, oriented } = self.eq.as_ref()?.rules[k as usize];
-            let c = &self.clauses[clause as usize];
-            let args = &st.atoms[c.lits[0].0 as usize].args;
-            let (l, r) = (args[side], args[1 - side]);
-            self.mbind.clear();
-            self.mbind.resize(c.nvars as usize, None);
-            self.mtrail.clear();
-            if !match_term(st, l, t, &mut self.mbind, &mut self.mtrail) {
-                continue;
-            }
-            let bind = &self.mbind;
-            let to = st.subst_term(r, &|v| bind[v as usize], &mut FxHashMap::default());
-            if oriented || term_gt(st, t, to) {
-                let bot = self.bot;
-                let vals = self.mbind.iter().map(|b| b.unwrap_or(bot)).collect();
-                return Some((to, (clause, vals)));
-            }
-        }
-        None
-    }
-
-    /// The normal form of `t`, with the equations used in `used`.
-    fn normal(
-        &mut self,
-        st: &mut Store,
-        t: TermId,
-        memo: &mut FxHashMap<TermId, TermId>,
-        used: &mut Vec<Premise>,
-    ) -> TermId {
-        if st.is_var(t).is_some() {
-            return t;
-        }
-        let Some(eq) = &self.eq else { return t };
-        let mark = eq.rules.len() as u32 + 1;
-        if mark == 1 || eq.irreducible.get(t as usize) == Some(&mark) {
-            return t;
-        }
-        if let Some(&r) = memo.get(&t) {
-            return r;
-        }
-        let TermNode::App(f, args) = st.terms[t as usize].node.clone() else { return t };
-        let new: Vec<TermId> = args.iter().map(|&a| self.normal(st, a, memo, used)).collect();
-        let s = if new[..] == args[..] { t } else { st.app(f, new) };
-        let r = match self.rewrite(st, s) {
-            Some((to, premise)) => {
-                self.stats.rewritten += 1;
-                if !used.contains(&premise) {
-                    used.push(premise);
-                }
-                self.normal(st, to, memo, used)
-            }
-            None => s,
-        };
-        if r == t
-            && let Some(eq) = &mut self.eq
-        {
-            if eq.irreducible.len() <= t as usize {
-                eq.irreducible.resize(st.terms.len(), 0);
-            }
-            eq.irreducible[t as usize] = mark;
-        }
-        memo.insert(t, r);
-        r
-    }
 
     /// Simplify a clause: rewrite it, solve `x != t`, delete `t != t`, put
     /// the larger sides of equations first. `pv` are its premises, over the
@@ -266,6 +108,7 @@ impl Eres {
         }
         let mut memo = FxHashMap::default();
         let mut used = Vec::new();
+        let bot = self.bot;
         let mut i = 0;
         while i < lits.len() {
             let (a, s) = lits[i];
@@ -274,8 +117,11 @@ impl Eres {
                 i += 1;
                 continue; // it stands for a formula
             }
+            let Some(eq) = &mut self.eq else { break };
+            let rw = &mut eq.rewriter;
             let mut args: Vec<TermId> =
-                info.args.iter().map(|&t| self.normal(st, t, &mut memo, &mut used)).collect();
+                info.args.iter().map(|&t| rw.normal(st, t, bot, &mut memo, &mut used)).collect();
+            self.stats.rewritten = rw.steps;
             changed |= args[..] != info.args[..];
             if info.pred == pred {
                 if args[0] == args[1] {
@@ -286,12 +132,7 @@ impl Eres {
                     changed = true;
                     continue;
                 }
-                let key = |t: TermId| (st.terms[t as usize].size, t);
-                if term_gt(st, args[1], args[0])
-                    || !term_gt(st, args[0], args[1]) && key(args[1]) > key(args[0])
-                {
-                    args.swap(0, 1);
-                }
+                orient(st, &mut args);
             }
             lits[i].0 = st.atom(info.pred, args);
             i += 1;
@@ -449,19 +290,8 @@ impl Eres {
         for k in 0..2 {
             let (l, r) = (sides[k], sides[1 - k]);
             let Some(f) = head(st, l) else { continue };
-            let oriented = term_gt(st, l, r);
-            if !oriented {
-                let (mut vl, mut vr) = (Vec::new(), Vec::new());
-                vars_of(st, l, &mut vl);
-                vars_of(st, r, &mut vr);
-                if term_gt(st, r, l) || vr.iter().any(|v| !vl.contains(v)) {
-                    continue;
-                }
-            }
-            let id = eq.rules.len() as u32;
-            eq.rules.push(Rule { clause: g, side: k, oriented });
-            eq.rule_index.entry(f).or_insert_with(PDTree::new).insert(st, st.args(l), id);
-            if !oriented {
+            let nvars = self.clauses[g as usize].nvars;
+            if eq.rewriter.add(st, g, nvars, l, r) != Some(true) {
                 continue;
             }
             self.cand.clear();
@@ -473,10 +303,7 @@ impl Eres {
                 if c == g || self.clauses[c as usize].dead {
                     continue;
                 }
-                self.mbind.clear();
-                self.mbind.resize(self.clauses[g as usize].nvars as usize, None);
-                self.mtrail.clear();
-                if match_term(st, l, t, &mut self.mbind, &mut self.mtrail) {
+                if eq.rewriter.matches(st, l, nvars, t) {
                     self.clauses[c as usize].dead = true;
                     rewritten.push(c);
                 }

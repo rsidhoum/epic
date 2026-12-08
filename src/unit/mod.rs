@@ -26,19 +26,23 @@
 //! refutable), not in general. Facts are taken lightest first, with one
 //! oldest fact every `ratio` picks; facts heavier than `max_weight` are
 //! dropped; a fact that an active fact subsumes is dropped, and an active
-//! fact that a new one subsumes is retired.
+//! fact that a new one subsumes is retired. On problems with equality,
+//! superposition from the equations among the facts, and rewriting
+//! (`equality`).
 
-use crate::clausify::{clause_form, distribute};
+mod equality;
+
+use crate::clausify::{Lit, clause_form, distribute};
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
 use crate::refutation::{Pair, chain, own_terms};
+use crate::rewrite::{Premise, closed_values};
 use crate::store::{AtomId, Store, SymId, TermId};
 use crate::strategy::{Saturate, Status};
 use crate::translate::Lifted;
-use crate::under::{
-    MAX_SIZE, atom_weight_under, canon_under, ground_under, resolve_atom, tree_size, unify_atoms, vars_of,
-};
+use crate::under::{MAX_SIZE, atom_weight_under, canon_under, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
+use equality::Equality;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -47,21 +51,32 @@ use std::time::Instant;
 /// The most clauses that the clausal form of one input formula may have.
 const MAX_CLAUSES: usize = 256;
 
+/// In place of a fact: `t = t`, for any `t`.
+const REFLEXIVITY: u32 = u32::MAX;
+/// Added to the number of a fact, an equation: with its sides swapped.
+const SWAPPED: u32 = 1 << 31;
+
 struct Rule {
     input: u32,
     /// Literals over the variables `0..nvars`, variable `i` standing for
     /// lifted variable `i` of the input formula.
     lits: Box<[(AtomId, bool)]>,
     nvars: u32,
+    /// The rule of an input formula that it is an instance of, rewritten by
+    /// equations: that rule (itself, if it is one) and the equations, at
+    /// values over the variables `0..nvars`.
+    base: Premise,
+    eqs: Box<[Premise]>,
+    dead: bool,
 }
 
 enum Origin {
     /// A unit clause of an input formula: it stands at the input's terms.
     Input,
-    /// Rule `rule` at the values `rvals` of its variables, and the
+    /// A rule (of an input formula) at the values of its variables, and the
     /// premises at the values of theirs, over the fact's variables
     /// (`0..nvars`) and further ones, which stand for `bot`.
-    Derived { rule: u32, rvals: Box<[TermId]>, prem: Box<[(u32, Box<[TermId]>)]> },
+    Derived { rule: Option<Premise>, prem: Box<[Premise]> },
 }
 
 struct Fact {
@@ -82,16 +97,23 @@ struct Fact {
     dead: bool,
 }
 
-/// A fact derived but not built yet: rule `rule` with every literal but
-/// `res` contradicted by a fact. Facts are built when they are picked, so
-/// the many that never are cost no terms.
-struct Recipe {
-    rule: u32,
-    res: u32,
-    size: u32,
-    /// The premises, one per literal but `res` in order, from here in
-    /// `Units::rprem`.
-    start: u32,
+/// What waits to be picked.
+#[derive(Clone, Copy)]
+enum Recipe {
+    /// A fact not built yet: rule `rule` with every literal but `res`
+    /// contradicted by a fact. Facts are built when they are picked, so the
+    /// many that never are cost no terms.
+    Step {
+        rule: u32,
+        res: u32,
+        size: u32,
+        /// The premises, one per literal but `res` in order, from here in
+        /// `Units::rprem`.
+        start: u32,
+    },
+    /// A fact or a rule, by superposition.
+    Fact(u32),
+    Rule(u32),
 }
 
 #[derive(Default, Debug)]
@@ -110,6 +132,13 @@ struct Stats {
     pub duplicate: usize,
     pub subsumed: usize,
     pub retired: usize,
+    pub superpositions: usize,
+    pub rewritten: usize,
+    pub back_rewritten: usize,
+    /// Rules made by rewriting others.
+    pub new_rules: usize,
+    /// Equality lemmas of the refutation.
+    pub lemmas: usize,
     pub lemma_terms: usize,
     /// Facts the refutation depends on, and its pairs.
     pub proof_facts: usize,
@@ -130,11 +159,21 @@ pub struct Options {
     pub by_size: bool,
     /// Check new facts for subsumption only when picked (not when derived).
     pub lazy: bool,
+    /// Reason about equality with its axioms, not natively.
+    pub axioms: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_weight: 64, max_vars: u32::MAX, ratio: 4, negative: false, by_size: false, lazy: false }
+        Options {
+            max_weight: 64,
+            max_vars: u32::MAX,
+            ratio: 4,
+            negative: false,
+            by_size: false,
+            lazy: false,
+            axioms: false,
+        }
     }
 }
 
@@ -169,30 +208,36 @@ pub struct Units {
     u: Unifier,
     /// Input facts, taken first.
     inputs_left: VecDeque<u32>,
-    refuted: Option<Vec<Pair>>,
+    /// Rules to take at once.
+    rules_left: VecDeque<u32>,
+    /// Native equality, if the problem has equality.
+    eq: Option<Equality>,
+    refuted: Option<(Vec<Pair>, Vec<Vec<Lit>>)>,
     stats: Stats,
 }
 
 impl Saturate for Units {
     fn saturate(&mut self, st: &mut Store, until: Instant) -> Status {
-        if let Some(p) = self.refuted.take() {
-            return Status::Refuted(p, Vec::new());
-        }
         loop {
-            let g = match self.inputs_left.pop_front() {
-                Some(f) => f,
-                None => match self.pick() {
-                    Some(r) => match self.build(st, r) {
-                        Some(f) => f,
+            if let Some((pairs, lemmas)) = self.refuted.take() {
+                return Status::Refuted(pairs, lemmas);
+            }
+            if let Some(r) = self.rules_left.pop_front() {
+                self.given_rule(st, r);
+            } else if let Some(f) = self.inputs_left.pop_front() {
+                self.given(st, f);
+            } else {
+                let Some(r) = self.pick() else { return Status::Saturated };
+                match self.recipes[r as usize] {
+                    Recipe::Step { rule, res, size, start } => match self.build(st, rule, res, size, start) {
+                        Some(f) => self.given(st, f),
                         None => continue,
                     },
-                    None => return Status::Saturated,
-                },
-            };
-            if self.given(st, g) {
-                return Status::Refuted(self.refuted.take().unwrap_or_default(), Vec::new());
+                    Recipe::Fact(f) => self.given(st, f),
+                    Recipe::Rule(r) => self.given_rule(st, r),
+                }
             }
-            if Instant::now() >= until {
+            if self.refuted.is_none() && Instant::now() >= until {
                 return Status::Running;
             }
         }
@@ -204,7 +249,15 @@ impl Saturate for Units {
 }
 
 impl Units {
-    pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, opts: Options) -> Self {
+    /// `replaced`: equality is native, and these inputs are the axioms that
+    /// it replaces.
+    pub fn new(
+        st: &mut Store,
+        lifted: &[Lifted],
+        bot: TermId,
+        opts: Options,
+        replaced: Option<&[bool]>,
+    ) -> Self {
         let mut me = Units {
             rules: Vec::new(),
             gvars: Vec::new(),
@@ -226,11 +279,16 @@ impl Units {
             bot,
             u: Unifier::default(),
             inputs_left: VecDeque::new(),
+            rules_left: VecDeque::new(),
+            eq: replaced.map(|_| Equality::new(st.sym("=", 2, true))),
             refuted: None,
             stats: Stats::default(),
         };
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
+            if replaced.is_some_and(|r| r[i]) {
+                continue;
+            }
             // the lifted variables, as 0..k
             let map: FxHashMap<u32, TermId> =
                 l.gvars.iter().enumerate().map(|(k, &(v, _))| (v, st.var(k as u32))).collect();
@@ -242,7 +300,7 @@ impl Units {
                     continue;
                 }
                 match c.len() {
-                    0 => me.refuted = Some(Vec::new()), // the input is false: the SAT solver sees it
+                    0 => me.refuted = Some(Default::default()), // the input is false: the SAT solver sees it
                     1 => me.input_fact(st, i as u32, c[0]),
                     _ => me.add_rule(st, i as u32, c),
                 }
@@ -251,14 +309,24 @@ impl Units {
         me
     }
 
-    fn add_rule(&mut self, st: &Store, input: u32, lits: Vec<(AtomId, bool)>) {
+    fn add_rule(&mut self, st: &mut Store, input: u32, lits: Vec<Lit>) {
         let r = self.rules.len() as u32;
-        for (p, &(a, s)) in lits.iter().enumerate() {
+        let nvars = self.gvars[input as usize].len() as u32;
+        let base = (r, (0..nvars).map(|i| st.var(i)).collect());
+        let lits = lits.into_boxed_slice();
+        self.rules.push(Rule { input, lits, nvars, base, eqs: Box::new([]), dead: false });
+        self.stats.rules += 1;
+        if self.eq.is_some() {
+            self.rules_left.push_back(r);
+        } else {
+            self.index_rule(st, r);
+        }
+    }
+
+    fn index_rule(&mut self, st: &Store, r: u32) {
+        for (p, &(a, s)) in self.rules[r as usize].lits.iter().enumerate() {
             self.by_lit.entry((st.atoms[a as usize].pred, s)).or_default().push((r, p as u32));
         }
-        let nvars = self.gvars[input as usize].len() as u32;
-        self.rules.push(Rule { input, lits: lits.into_boxed_slice(), nvars });
-        self.stats.rules += 1;
     }
 
     /// A unit clause of input `input`: a fact at the input's own terms.
@@ -314,24 +382,42 @@ impl Units {
         None
     }
 
-    /// Build the fact of recipe `rc`: `None` if it is a known fact.
-    fn build(&mut self, st: &mut Store, rc: u32) -> Option<u32> {
-        let Recipe { rule: r, res, size, start } = self.recipes[rc as usize];
-        let rule = &self.rules[r as usize];
-        let m = rule.lits.len();
-        let facts = &self.rprem[start as usize..start as usize + m - 1];
-        let mut banks = vec![rule.nvars as usize];
-        banks.extend(facts.iter().map(|&f| self.facts[f as usize].nvars as usize));
+    /// Unify atom `a` (bank 0) with fact `f` (bank `b`, unless it is
+    /// reflexivity).
+    fn unify_fact(&mut self, st: &Store, a: AtomId, f: u32, b: u8) -> bool {
+        let x = &st.atoms[a as usize].args;
+        if f == REFLEXIVITY {
+            return self.u.unify(st, x[0], 0, x[1], 0);
+        }
+        let atom = self.facts[(f & !SWAPPED) as usize].atom;
+        if f & SWAPPED == 0 {
+            return unify_atoms(st, &mut self.u, a, 0, atom, b);
+        }
+        let y = &st.atoms[atom as usize].args;
+        self.u.unify(st, x[0], 0, y[1], b) && self.u.unify(st, x[1], 0, y[0], b)
+    }
+
+    fn fact_vars(&self, f: u32) -> usize {
+        if f == REFLEXIVITY { 0 } else { self.facts[(f & !SWAPPED) as usize].nvars as usize }
+    }
+
+    /// Build the fact of a recipe: `None` if it is a known fact.
+    fn build(&mut self, st: &mut Store, r: u32, res: u32, size: u32, start: u32) -> Option<u32> {
+        let m = self.rules[r as usize].lits.len();
+        let facts = self.rprem[start as usize..start as usize + m - 1].to_vec();
+        let mut banks = vec![self.rules[r as usize].nvars as usize];
+        banks.extend(facts.iter().map(|&f| self.fact_vars(f)));
         self.u.reset_banks(&banks);
         let mut prem: Vec<(u32, u32, u8)> = Vec::with_capacity(m - 1);
         let mut j = 0;
-        for (k, &(a, _)) in rule.lits.iter().enumerate() {
+        for k in 0..m {
             if k == res as usize {
                 continue;
             }
+            let a = self.rules[r as usize].lits[k].0;
             let f = facts[j];
             j += 1;
-            let ok = unify_atoms(st, &mut self.u, a, 0, self.facts[f as usize].atom, j as u8);
+            let ok = self.unify_fact(st, a, f, j as u8);
             debug_assert!(ok, "a recipe's premises unify again");
             if !ok {
                 return None;
@@ -351,7 +437,7 @@ impl Units {
                     &st.atoms[a as usize].args,
                     0,
                     &|t, b| u.deref(st, t, b),
-                    &mut |f| !facts[f as usize].dead,
+                    &mut |f| !facts[(f & !SWAPPED) as usize].dead,
                 );
                 if hit {
                     self.stats.subsumed += 1;
@@ -372,31 +458,77 @@ impl Units {
             self.stats.duplicate += 1;
             return None;
         }
-        let rn = self.rules[r as usize].nvars;
-        let rvals: Box<[TermId]> = (0..rn)
-            .map(|i| {
-                let v = st.var(i);
-                self.u.resolve_memo(st, v, 0, &mut names, &mut memo)
-            })
-            .collect();
-        let pv: Box<[(u32, Box<[TermId]>)]> = prem
-            .iter()
-            .map(|&(_, f, b)| {
-                let vals: Box<[TermId]> = (0..self.facts[f as usize].nvars)
-                    .map(|j| {
-                        let v = st.var(j);
-                        self.u.resolve_memo(st, v, b, &mut names, &mut memo)
-                    })
-                    .collect();
-                (f, vals)
-            })
-            .collect();
+        let (rule, prem) = self.premises(st, r, &prem, &mut names, &mut memo);
+        self.settle(st, (atom, s), n, Some(rule), prem, size)
+    }
+
+    /// The rule and premises of a step with rule `r` (bank 0) and the facts
+    /// `prem`, under the unifier.
+    fn premises(
+        &self,
+        st: &mut Store,
+        r: u32,
+        prem: &[(u32, u32, u8)],
+        names: &mut FxHashMap<(u32, u8), u32>,
+        memo: &mut FxHashMap<(TermId, u8), TermId>,
+    ) -> (Premise, Vec<Premise>) {
+        let rule = &self.rules[r as usize];
+        let mut at = |st: &mut Store, (p, vals): &Premise| {
+            (*p, vals.iter().map(|&t| self.u.resolve_memo(st, t, 0, names, memo)).collect())
+        };
+        let base: Premise = at(st, &rule.base);
+        let mut out: Vec<Premise> = rule.eqs.iter().map(|e| at(st, e)).collect();
+        for &(_, f, b) in prem {
+            if f == REFLEXIVITY {
+                continue;
+            }
+            let vals = (0..self.fact_vars(f) as u32)
+                .map(|j| {
+                    let v = st.var(j);
+                    self.u.resolve_memo(st, v, b, names, memo)
+                })
+                .collect();
+            out.push((f & !SWAPPED, vals));
+        }
+        (base, out)
+    }
+
+    /// A derived fact over the variables `0..n`, from its premises at
+    /// values over those and further ones: simplified and stored, unless it
+    /// is known.
+    fn settle(
+        &mut self,
+        st: &mut Store,
+        mut lit: Lit,
+        mut n: u32,
+        mut rule: Option<Premise>,
+        mut prem: Vec<Premise>,
+        size: u32,
+    ) -> Option<u32> {
+        if self.eq.is_some() {
+            let mut lits = vec![lit];
+            if self.simplify(st, &mut lits, &mut prem) {
+                return None;
+            }
+            let Some(&l) = lits.first() else {
+                self.refute(st, rule, prem);
+                return None;
+            };
+            lit = self.renumber(st, l, &mut n, &mut rule, &mut prem);
+            if tree_size(st, &[lit]) > MAX_SIZE {
+                return None;
+            }
+            if self.fact_of.contains_key(&lit) {
+                self.stats.duplicate += 1;
+                return None;
+            }
+        }
         let id = self.facts.len() as u32;
         self.facts.push(Fact {
-            atom,
-            val: s,
+            atom: lit.0,
+            val: lit.1,
             nvars: n,
-            origin: Origin::Derived { rule: r, rvals, prem: pv },
+            origin: Origin::Derived { rule, prem: prem.into_boxed_slice() },
             own: Box::new([]),
             ids: Box::new([]),
             just: None,
@@ -404,23 +536,31 @@ impl Units {
             active: false,
             dead: false,
         });
-        self.fact_of.insert((atom, s), id);
+        self.fact_of.insert(lit, id);
         Some(id)
     }
 
-    /// Take fact `g`: true on a refutation (in `refuted`).
-    fn given(&mut self, st: &mut Store, g: u32) -> bool {
+    /// Take fact `g`.
+    fn given(&mut self, st: &mut Store, g: u32) {
+        if self.facts[g as usize].dead || self.eq.is_some() && self.resimplify(st, g) {
+            return;
+        }
         if self.subsumed(st, g) {
             self.facts[g as usize].dead = true;
             self.stats.subsumed += 1;
-            return false;
+            return;
         }
         if self.clash(st, g) {
-            return true;
+            return;
         }
         self.activate(st, g);
         self.stats.given += 1;
-        self.hyper(st, g)
+        if self.eq.is_some() {
+            self.given_equality(st, g);
+        }
+        if self.refuted.is_none() {
+            self.hyper(st, g);
+        }
     }
 
     /// Is fact `g` an instance of an active fact?
@@ -429,7 +569,10 @@ impl Units {
         let pred = st.atoms[a as usize].pred;
         let Some(dt) = self.gens.get_mut(&(pred, v)) else { return false };
         let facts = &self.facts;
-        dt.any_generalization(st, &st.atoms[a as usize].args, &mut |f| f != g && !facts[f as usize].dead)
+        dt.any_generalization(st, &st.atoms[a as usize].args, &mut |f| {
+            let f = f & !SWAPPED;
+            f != g && !facts[f as usize].dead
+        })
     }
 
     /// Does fact `g` clash with an active fact? Then the refutation is
@@ -442,40 +585,31 @@ impl Units {
         let mut cands = Vec::new();
         ix.unifiable(&fingerprint::fingerprint(st, &st.atoms[a as usize].args), &mut cands);
         for h in cands {
-            if self.facts[h as usize].dead {
+            if self.facts[(h & !SWAPPED) as usize].dead {
                 continue;
             }
-            self.u.reset_banks(&[n as usize, self.facts[h as usize].nvars as usize]);
-            if unify_atoms(st, &mut self.u, a, 0, self.facts[h as usize].atom, 1) {
-                self.make_dag(st, &[g, h]);
-                let mut pairs = self.instance_pairs(st, g, 0);
-                pairs.extend(self.instance_pairs(st, h, 1));
-                pairs.extend(self.dag_pairs(&[g, h]));
-                self.stats.proof_pairs = pairs.len();
-                self.refuted = Some(pairs);
+            self.u.reset_banks(&[n as usize, self.fact_vars(h)]);
+            if self.unify_fact(st, a, h, 1) {
+                let (mut names, mut memo) = Default::default();
+                let prem = [(g, 0, n), (h & !SWAPPED, 1, self.fact_vars(h) as u32)].map(|(f, b, n)| {
+                    let vals = (0..n)
+                        .map(|j| {
+                            let v = st.var(j);
+                            self.u.resolve_memo(st, v, b, &mut names, &mut memo)
+                        })
+                        .collect();
+                    (f, vals)
+                });
+                self.refute(st, None, prem.to_vec());
                 return true;
             }
         }
         false
     }
 
-    /// The pairs that take fact `f` from its own terms to its instance
-    /// under the unifier (its variables in bank `b`), at `bot` where the
-    /// unifier leaves them open.
-    fn instance_pairs(&self, st: &mut Store, f: u32, b: u8) -> Vec<Pair> {
-        let x = &self.facts[f as usize];
-        let mut vals: FxHashMap<u32, TermId> = FxHashMap::default();
-        let mut memo = FxHashMap::default();
-        for j in 0..x.nvars {
-            let v = st.var(j);
-            let t = ground_under(st, &self.u, v, b, self.bot, &mut memo);
-            vals.insert(x.ids[j as usize], t);
-        }
-        chain(st, &x.own, &vals)
-    }
-
-    /// The pairs of the facts that `roots` depend on, `roots` included.
-    fn dag_pairs(&mut self, roots: &[u32]) -> Vec<Pair> {
+    /// The pairs of the facts that `roots` depend on, `roots` included;
+    /// `lemmas` gets their equality lemmas.
+    fn dag_pairs(&mut self, st: &mut Store, roots: &[u32], lemmas: &mut Vec<Vec<Lit>>) -> Vec<Pair> {
         let mut seen = FxHashSet::default();
         let mut todo = roots.to_vec();
         let mut out = Vec::new();
@@ -487,8 +621,14 @@ impl Units {
             if let Some(j) = &x.just {
                 out.extend(j.iter().copied());
             }
-            if let Origin::Derived { prem, .. } = &x.origin {
+            if let Origin::Derived { rule, prem } = &x.origin {
                 todo.extend(prem.iter().map(|&(p, _)| p));
+                if self.eq.is_some() {
+                    let vals = closed_values(st, &x.own);
+                    let bot = self.bot;
+                    let env = |w: u32| Some(vals.get(w as usize).copied().unwrap_or(bot));
+                    lemmas.extend(self.step_lemmas(st, &[(x.atom, x.val)], rule.as_ref(), prem, &env));
+                }
             }
         }
         self.stats.proof_facts = seen.len();
@@ -529,40 +669,47 @@ impl Units {
         let form = clause_form(st, &[(atom, val)]);
         let own = own_terms(st, form, n);
         self.stats.lemma_terms += own.len();
-        // the closed values of its variables
-        let mut vals: Vec<TermId> = Vec::with_capacity(n as usize);
-        for &(_, e) in &own {
-            let t = {
-                let env = |w: u32| vals.get(w as usize).copied();
-                st.subst_term(e, &env, &mut FxHashMap::default())
-            };
-            vals.push(t);
-        }
+        let vals = closed_values(st, &own);
         let bot = self.bot;
         let env = |w: u32| Some(vals.get(w as usize).copied().unwrap_or(bot));
-        let mut memo = FxHashMap::default();
         let mut pairs = Vec::new();
-        if let Origin::Derived { rule, rvals, prem } = &self.facts[g as usize].origin {
-            let r = &self.rules[*rule as usize];
-            let gv = &self.gvars[r.input as usize];
-            let mut rv: FxHashMap<u32, TermId> = FxHashMap::default();
-            for (i, &t) in rvals.iter().enumerate() {
-                rv.insert(gv[i].0, st.subst_term(t, &env, &mut memo));
-            }
-            pairs.extend(chain(st, gv, &rv));
-            for (p, pv) in prem.iter() {
-                let x = &self.facts[*p as usize];
-                let mut m: FxHashMap<u32, TermId> = FxHashMap::default();
-                for (j, &t) in pv.iter().enumerate() {
-                    m.insert(x.ids[j], st.subst_term(t, &env, &mut memo));
-                }
-                pairs.extend(chain(st, &x.own, &m));
-            }
+        if let Origin::Derived { rule, prem } = &self.facts[g as usize].origin {
+            pairs = self.step_pairs(st, rule.as_ref(), prem, &env);
         }
         let x = &mut self.facts[g as usize];
         x.ids = (0..n).collect();
         x.own = own.into_boxed_slice();
         x.just = Some(pairs.into_boxed_slice());
+    }
+
+    /// The pairs that take a rule and premises to their instances at the
+    /// values `env` of the variables. The premises must be made.
+    fn step_pairs(
+        &self,
+        st: &mut Store,
+        rule: Option<&Premise>,
+        prem: &[Premise],
+        env: &dyn Fn(u32) -> Option<TermId>,
+    ) -> Vec<Pair> {
+        let mut memo = FxHashMap::default();
+        let mut pairs = Vec::new();
+        if let Some((r, vals)) = rule {
+            let gv = &self.gvars[self.rules[*r as usize].input as usize];
+            let mut m: FxHashMap<u32, TermId> = FxHashMap::default();
+            for (i, &t) in vals.iter().enumerate() {
+                m.insert(gv[i].0, st.subst_term(t, env, &mut memo));
+            }
+            pairs.extend(chain(st, gv, &m));
+        }
+        for (p, vals) in prem {
+            let x = &self.facts[*p as usize];
+            let mut m: FxHashMap<u32, TermId> = FxHashMap::default();
+            for (j, &t) in vals.iter().enumerate() {
+                m.insert(x.ids[j], st.subst_term(t, env, &mut memo));
+            }
+            pairs.extend(chain(st, &x.own, &m));
+        }
+        pairs
     }
 
     fn activate(&mut self, st: &Store, g: u32) {
@@ -574,6 +721,7 @@ impl Units {
             let mut cands = Vec::new();
             dt.instances(st, &st.atoms[a as usize].args, &mut cands);
             for f in cands {
+                let f = f & !SWAPPED;
                 if !self.facts[f as usize].dead {
                     self.facts[f as usize].dead = true;
                     self.stats.retired += 1;
@@ -587,6 +735,16 @@ impl Units {
             self.seen.insert(h);
         }
         self.gens.entry((pred, v)).or_insert_with(PDTree::new).insert(st, &st.atoms[a as usize].args, g);
+        if let Some([x, y]) = self.sides(st, a) {
+            let swapped = [y, x];
+            let fp = fingerprint::fingerprint(st, &swapped);
+            if let Some(ix) = self.index.get_mut(&(pred, v)) {
+                ix.insert(&fp, g | SWAPPED);
+            }
+            if let Some(dt) = self.gens.get_mut(&(pred, v)) {
+                dt.insert(st, &swapped, g | SWAPPED);
+            }
+        }
         self.facts[g as usize].active = true;
     }
 
@@ -597,16 +755,22 @@ impl Units {
             (self.facts[g as usize].atom, self.facts[g as usize].val, self.facts[g as usize].nvars);
         let pred = st.atoms[ga as usize].pred;
         let Some(occs) = self.by_lit.get(&(pred, !gv)).cloned() else { return false };
+        let both = self.sides(st, ga).is_some();
         for (r, o) in occs {
-            let rn = self.rules[r as usize].nvars;
-            self.u.reset_banks(&[rn as usize, gn as usize]);
-            let (ra, _) = self.rules[r as usize].lits[o as usize];
-            if !unify_atoms(st, &mut self.u, ra, 0, ga, 1) {
+            if self.rules[r as usize].dead {
                 continue;
             }
-            let mut prem = vec![(o, g, 1u8)];
-            if self.dfs(st, r, o as usize, g, 0, None, &mut prem, 2) {
-                return true;
+            for f in [g, g | SWAPPED].into_iter().take(1 + both as usize) {
+                let rn = self.rules[r as usize].nvars;
+                self.u.reset_banks(&[rn as usize, gn as usize]);
+                let (ra, _) = self.rules[r as usize].lits[o as usize];
+                if !self.unify_fact(st, ra, f, 1) {
+                    continue;
+                }
+                let mut prem = vec![(o, f, 1u8)];
+                if self.dfs(st, r, o as usize, g, 0, None, &mut prem, 2) {
+                    return true;
+                }
             }
         }
         false
@@ -638,6 +802,18 @@ impl Units {
             return true;
         }
         let pred = st.atoms[a as usize].pred;
+        if !s && self.sides(st, a).is_some() {
+            let mark = self.u.mark();
+            if self.unify_fact(st, a, REFLEXIVITY, 0) {
+                prem.push((k as u32, REFLEXIVITY, 0));
+                let done = self.dfs(st, r, o, g, k + 1, res, prem, bank);
+                prem.pop();
+                if done {
+                    return true;
+                }
+            }
+            self.u.undo(mark);
+        }
         let cands = {
             let Some(ix) = self.index.get(&(pred, !s)) else { return false };
             let u = &self.u;
@@ -648,13 +824,14 @@ impl Units {
             c
         };
         for f in cands {
+            let id = f & !SWAPPED;
             // a combination is made once: with the given fact at its first place
-            if self.facts[f as usize].dead || (k < o && f == g) {
+            if self.facts[id as usize].dead || (k < o && id == g) {
                 continue;
             }
             let mark = self.u.mark();
-            self.u.set_bank(bank, self.facts[f as usize].nvars as usize);
-            if unify_atoms(st, &mut self.u, a, 0, self.facts[f as usize].atom, bank) {
+            self.u.set_bank(bank, self.facts[id as usize].nvars as usize);
+            if self.unify_fact(st, a, f, bank) {
                 prem.push((k as u32, f, bank));
                 let done = self.dfs(st, r, o, g, k + 1, res, prem, bank + 1);
                 prem.pop();
@@ -679,7 +856,7 @@ impl Units {
     ) -> bool {
         self.stats.leaves += 1;
         let Some(p) = res else {
-            self.refute(st, r, prem);
+            self.refute_step(st, r, prem);
             return true;
         };
         let (a, s) = self.rules[r as usize].lits[p];
@@ -708,15 +885,15 @@ impl Units {
             let mut cands = Vec::new();
             ix.unifiable(&fp, &mut cands);
             for h in cands {
-                if self.facts[h as usize].dead {
+                if self.facts[(h & !SWAPPED) as usize].dead {
                     continue;
                 }
                 let mark = self.u.mark();
-                self.u.set_bank(bank, self.facts[h as usize].nvars as usize);
-                if unify_atoms(st, &mut self.u, a, 0, self.facts[h as usize].atom, bank) {
+                self.u.set_bank(bank, self.fact_vars(h));
+                if self.unify_fact(st, a, h, bank) {
                     let mut all = prem.to_vec();
                     all.push((p as u32, h, bank));
-                    self.refute(st, r, &all);
+                    self.refute_step(st, r, &all);
                     return true;
                 }
                 self.u.undo(mark);
@@ -727,36 +904,43 @@ impl Units {
         ps.sort_unstable();
         let rstart = self.rprem.len() as u32;
         self.rprem.extend(ps.iter().map(|&(_, f)| f));
-        let size = 1 + prem.iter().map(|&(_, f, _)| self.facts[f as usize].size).sum::<u32>();
-        let id = self.recipes.len() as u32;
-        self.recipes.push(Recipe { rule: r, res: p as u32, size, start: rstart });
-        self.taken.push(false);
+        let sizes =
+            prem.iter().filter(|p| p.1 != REFLEXIVITY).map(|p| self.facts[(p.1 & !SWAPPED) as usize].size);
+        let size = 1 + sizes.sum::<u32>();
         let key = if self.opts.by_size { size.min(1 << 20) << 10 | w.min(1023) } else { w };
-        self.passive.push(Reverse((key, id)));
-        self.fifo.push_back(id);
+        self.enqueue(Recipe::Step { rule: r, res: p as u32, size, start: rstart }, key);
         self.stats.kept += 1;
         false
     }
 
+    fn enqueue(&mut self, recipe: Recipe, key: u32) {
+        let id = self.recipes.len() as u32;
+        self.recipes.push(recipe);
+        self.taken.push(false);
+        self.passive.push(Reverse((key, id)));
+        self.fifo.push_back(id);
+    }
+
     /// Rule `r` with every literal contradicted by the premises `prem`
-    /// under the unifier: the refutation's pairs.
-    fn refute(&mut self, st: &mut Store, r: u32, prem: &[(u32, u32, u8)]) {
-        let roots: Vec<u32> = prem.iter().map(|&(_, f, _)| f).collect();
+    /// under the unifier.
+    fn refute_step(&mut self, st: &mut Store, r: u32, prem: &[(u32, u32, u8)]) {
+        let (mut names, mut memo) = Default::default();
+        let (rule, prem) = self.premises(st, r, prem, &mut names, &mut memo);
+        self.refute(st, Some(rule), prem);
+    }
+
+    /// The rule and premises, at values whose variables stand for `bot`,
+    /// contradict each other: the refutation's pairs.
+    fn refute(&mut self, st: &mut Store, rule: Option<Premise>, prem: Vec<Premise>) {
+        let roots: Vec<u32> = prem.iter().map(|&(f, _)| f).collect();
         self.make_dag(st, &roots);
-        let rule = &self.rules[r as usize];
-        let gv = self.gvars[rule.input as usize].clone();
-        let mut memo = FxHashMap::default();
-        let mut rv: FxHashMap<u32, TermId> = FxHashMap::default();
-        for i in 0..rule.nvars {
-            let v = st.var(i);
-            rv.insert(gv[i as usize].0, ground_under(st, &self.u, v, 0, self.bot, &mut memo));
-        }
-        let mut pairs = chain(st, &gv, &rv);
-        for &(_, f, b) in prem {
-            pairs.extend(self.instance_pairs(st, f, b));
-        }
-        pairs.extend(self.dag_pairs(&roots));
+        let bot = self.bot;
+        let env = |_: u32| Some(bot);
+        let mut pairs = self.step_pairs(st, rule.as_ref(), &prem, &env);
+        let mut lemmas = self.step_lemmas(st, &[], rule.as_ref(), &prem, &env);
+        pairs.extend(self.dag_pairs(st, &roots, &mut lemmas));
         self.stats.proof_pairs = pairs.len();
-        self.refuted = Some(pairs);
+        self.stats.lemmas = lemmas.len();
+        self.refuted = Some((pairs, lemmas));
     }
 }

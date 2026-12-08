@@ -90,3 +90,4 @@ group.p                      Unsatisfiable        --strategies eres:nosel
 equality.p                   Theorem              --strategies eres
 equality-congruence.p        Theorem              --strategies eres
 distinct-objects.p           Theorem              --strategies eres
+group.p                      Unsatisfiable        --strategies unit
