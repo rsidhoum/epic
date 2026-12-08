@@ -5,6 +5,8 @@
 use crate::clausify::{Lit, clause_form};
 use crate::cnf::Encoder;
 use crate::euf;
+use crate::hol::{Sorting, Sorts};
+use crate::problem::Problem;
 use crate::store::{AtomId, FId, Store, SymKind, TermId, TermNode};
 use crate::translate::Input;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -88,6 +90,8 @@ pub struct Stats {
 pub struct Refutation<'a> {
     pub st: &'a mut Store,
     pub inputs: &'a [Input],
+    /// The types of the symbols of a higher-order problem.
+    sorts: Option<&'a Sorts>,
     pub config: &'a Config,
     /// The closed term that stands for "any value": the first constant of
     /// the problem, if there is one.
@@ -104,7 +108,7 @@ pub struct Refutation<'a> {
 }
 
 impl<'a> Refutation<'a> {
-    pub fn new(st: &'a mut Store, inputs: &'a [Input], config: &'a Config) -> Self {
+    pub fn new(st: &'a mut Store, problem: &'a Problem, config: &'a Config) -> Self {
         let constant = (0..st.terms.len() as TermId).find(|&t| match &st.terms[t as usize].node {
             TermNode::App(f, args) => args.is_empty() && st.syms[*f as usize].kind == SymKind::Func,
             _ => false,
@@ -115,7 +119,8 @@ impl<'a> Refutation<'a> {
         });
         Refutation {
             st,
-            inputs,
+            inputs: &problem.inputs,
+            sorts: problem.sorts.as_ref(),
             config,
             bot,
             stats: Stats::default(),
@@ -252,6 +257,47 @@ impl<'a> Refutation<'a> {
         }
         self.stats.certify_ms = t0.elapsed().as_millis();
         proof
+    }
+
+    /// Once the SAT problem is unsatisfiable: is it still, in a higher-order
+    /// problem, with the witnesses that respect the types? The search takes
+    /// no notice of types: those that do not are replaced here, before the
+    /// proof.
+    pub fn well_sorted(&mut self) -> bool {
+        let Some(sorts) = self.sorts else { return true };
+        let mut s = Sorting::new(self.st, sorts, self.bot);
+        let mut instances = Vec::new();
+        for &(e, t, _) in &self.instances {
+            let (e, t) = s.pair(e, t);
+            instances.push((e, t, s.st.critical(e, t)));
+        }
+        let lemmas: Vec<Vec<Lit>> =
+            self.lemmas.iter().map(|(l, _)| l.iter().map(|&(a, v)| (s.atom(a), v)).collect()).collect();
+        let eq = self.st.sym("=", 2, true);
+        let mut out = Vec::new();
+        for l in lemmas {
+            if euf::valid(self.st, eq, &l) {
+                let f = clause_form(self.st, &l);
+                out.push((l, f));
+            }
+        }
+        let same = instances == self.instances && out == self.lemmas;
+        if !same {
+            let mut enc = Encoder::new();
+            let forms = self.inputs.iter().map(|i| i.form);
+            for f in forms.chain(instances.iter().map(|i| i.2)).chain(out.iter().map(|l| l.1)) {
+                enc.assert(self.st, f, true, None);
+            }
+            let mut sat = new_solver(self.config.deadline);
+            for c in enc.out.drain(..) {
+                sat.add_clause(c);
+            }
+            if sat.solve() != Some(false) {
+                return false;
+            }
+            (self.instances, self.lemmas) = (instances, out);
+        }
+        true
     }
 
     /// The inputs and instances that a refutation uses, found by a fresh

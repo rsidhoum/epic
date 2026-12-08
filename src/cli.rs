@@ -8,7 +8,8 @@ use std::str::FromStr;
 const USAGE: &str = "\
 usage: epic [options] FILE
 
-FILE is a TPTP problem (FOF or CNF), which may use epsilon terms @+[X] : F.
+FILE is a TPTP problem (FOF, CNF, or monomorphic THF); FOF and CNF may use
+epsilon terms @+[X] : F.
 
   -t, --time SECONDS    time limit (default 300; 0: none)
       --tptp-root DIR   where include() files are looked up (also $TPTP)

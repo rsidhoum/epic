@@ -1,13 +1,15 @@
-//! TPTP problems (FOF and CNF), extended with epsilon terms: syntax, parser,
-//! printer, and the equality axioms.
+//! TPTP problems (FOF, CNF and THF), extended with epsilon terms: syntax,
+//! parser, printer, and the equality axioms.
 
 mod equality;
 mod parser;
 mod printer;
+mod thf;
 
 pub use equality::{EQUALITY_AXIOMS, equality_axioms, uses_equality};
 pub use parser::Loader;
 pub use printer::{leaf, show_formula, show_statement};
+pub use thf::{Raw, RawTy, ThfBody, ThfStatement};
 
 use std::sync::Arc;
 
@@ -40,6 +42,18 @@ pub enum Role {
     NegatedConjecture,
 }
 
+impl Role {
+    pub fn parse(name: &str) -> Option<Role> {
+        Some(match name {
+            "conjecture" => Role::Conjecture,
+            "negated_conjecture" => Role::NegatedConjecture,
+            "axiom" | "hypothesis" | "definition" | "assumption" | "lemma" | "theorem" | "corollary"
+            | "plain" => Role::Axiom,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Statement {
     pub name: String,
@@ -50,6 +64,8 @@ pub struct Statement {
     pub role_name: String,
     pub cnf: bool,
     pub file: Arc<str>,
+    /// The higher-order formula that `form` translates, as written.
+    pub thf: Option<Arc<str>>,
 }
 
 fn free_vars_term(t: &PTerm, bound: &mut Vec<String>, out: &mut Vec<String>) {

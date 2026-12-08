@@ -63,6 +63,7 @@ fn check_derivation(out: &str) -> Result<(), String> {
         let rest = l
             .strip_prefix("fof(")
             .or_else(|| l.strip_prefix("cnf("))
+            .or_else(|| l.strip_prefix("thf("))
             .ok_or_else(|| format!("not an annotated formula: {}", l))?;
         if !rest.ends_with(").") {
             return Err(format!("not an annotated formula: {}", l));

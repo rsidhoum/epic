@@ -285,7 +285,8 @@ impl<'a> InstGen<'a> {
         self.r.stats.rounds += 1;
         match self.r.solve() {
             None => return Step::Done(Outcome::Timeout),
-            Some(false) => return Step::Done(Outcome::Proved),
+            Some(false) if self.r.well_sorted() => return Step::Done(Outcome::Proved),
+            Some(false) => return Step::Stopped,
             Some(true) => self.r.read_model(),
         }
         if self.select_literals() {

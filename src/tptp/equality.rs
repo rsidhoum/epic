@@ -187,6 +187,7 @@ pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
             role_name: "axiom".into(),
             cnf: false,
             file: file.clone(),
+            thf: None,
         })
         .collect()
 }

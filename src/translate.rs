@@ -9,6 +9,7 @@
 //! universal in negative position) has existential force, and its epsilon
 //! term behaves like a Skolem term that never needs critical instances.
 
+use crate::hol::Sorts;
 use crate::store::{FId, Store, TermId};
 use crate::tptp::{PForm, PTerm, Role, Statement, free_vars, has_eps};
 
@@ -38,6 +39,8 @@ pub struct Lifted {
 
 pub struct Translator<'a> {
     pub st: &'a mut Store,
+    /// The types of the variables of a higher-order problem.
+    sorts: Option<&'a Sorts>,
     scope: Vec<(String, u32)>,
     next_var: u32,
     /// Types translated with existential force so far (see `Input::choice`).
@@ -51,9 +54,14 @@ type LiftedForm = (FId, FId, Vec<(u32, TermId)>);
 type Pol = i8;
 
 impl<'a> Translator<'a> {
-    pub fn new(st: &'a mut Store) -> Self {
+    pub fn new(st: &'a mut Store, sorts: Option<&'a Sorts>) -> Self {
         // binder variables live far away from the canonical X0..Xn
-        Translator { st, scope: Vec::new(), next_var: 1 << 20, choice: Vec::new() }
+        Translator { st, sorts, scope: Vec::new(), next_var: 1 << 20, choice: Vec::new() }
+    }
+
+    /// The sort of a variable (see `EpsType`).
+    fn sort(&self, name: &str) -> u32 {
+        self.sorts.and_then(|s| s.vars.get(name)).map_or(0, |&ty| ty + 1)
     }
 
     fn fresh(&mut self, name: &str) -> u32 {
@@ -144,9 +152,10 @@ impl<'a> Translator<'a> {
                 // an equivalence a quantifier has both forces
                 let gamma = pol == 0 || (exists == (pol < 0));
                 let delta = pol == 0 || (exists == (pol > 0));
-                for &v in ids.iter().rev() {
+                for (&v, name) in ids.iter().zip(vars).rev() {
                     let eb = if exists { b } else { self.st.f_not(b) };
-                    let e = self.st.epsilon(v, eb, gamma);
+                    let sort = self.sort(name);
+                    let e = self.st.epsilon_sorted(v, eb, gamma, sort);
                     if delta {
                         self.choice.extend(self.st.eps_type(e));
                     }
@@ -229,9 +238,10 @@ impl<'a> Translator<'a> {
                 // universal force in this copy: the variable stays free
                 let universal = exists == (lpol < 0);
                 let mut mine = Vec::new();
-                for &v in ids.iter().rev() {
+                for (&v, name) in ids.iter().zip(vars).rev() {
                     let eb = if exists { bo } else { self.st.f_not(bo) };
-                    let e = self.st.epsilon(v, eb, gamma);
+                    let sort = self.sort(name);
+                    let e = self.st.epsilon_sorted(v, eb, gamma, sort);
                     bo = self.st.subst1(bo, v, e);
                     if universal {
                         mine.push((v, e));
@@ -253,9 +263,9 @@ impl<'a> Translator<'a> {
 }
 
 /// The refutation set as clauses see it, in the order of `translate`.
-pub fn lift(st: &mut Store, statements: &[Statement]) -> Result<Vec<Lifted>, String> {
+pub fn lift(st: &mut Store, statements: &[Statement], sorts: Option<&Sorts>) -> Result<Vec<Lifted>, String> {
     let mut out = Vec::new();
-    let mut tr = Translator::new(st);
+    let mut tr = Translator::new(st, sorts);
     let mut conjectures: Vec<LiftedForm> = Vec::new();
     for s in statements {
         let mut fv = Vec::new();
@@ -287,12 +297,16 @@ fn sorted(mut v: Vec<u32>) -> Vec<u32> {
 
 /// Translate the statements into the refutation set. Free variables are
 /// universally closed (this is the meaning of CNF clauses).
-pub fn translate(st: &mut Store, statements: &[Statement]) -> Result<Vec<Input>, String> {
+pub fn translate(
+    st: &mut Store,
+    statements: &[Statement],
+    sorts: Option<&Sorts>,
+) -> Result<Vec<Input>, String> {
     let mut inputs = Vec::new();
     // epsilon terms in the input are identified as in the epsilon calculus,
     // which needs one parameter per occurrence (see `store`)
     st.per_occurrence = statements.iter().any(|s| has_eps(&s.form));
-    let mut tr = Translator::new(st);
+    let mut tr = Translator::new(st, sorts);
     let mut conjectures: Vec<(usize, FId)> = Vec::new();
     let mut conj_choice = Vec::new();
     for (i, s) in statements.iter().enumerate() {

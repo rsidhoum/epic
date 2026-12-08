@@ -104,21 +104,21 @@ impl Strategy {
     ) -> Option<Box<dyn Search<'a> + 'a>> {
         match self.kind {
             Kind::InstGen { cheapest_first, axioms } => {
-                let r = Refutation::new(st, &problem.inputs, config);
+                let r = Refutation::new(st, problem, config);
                 let replaced = if axioms { None } else { problem.replaced_axioms(r.st) };
                 let options = instgen::Options { cheapest_first, ..options };
                 Some(Box::new(InstGen::new(r, options, replaced)))
             }
             Kind::Unit(o) => {
                 let lifted = problem.lift(st)?;
-                let r = Refutation::new(st, &problem.inputs, config);
+                let r = Refutation::new(st, problem, config);
                 let replaced = if o.axioms { None } else { problem.replaced_axioms(r.st) };
                 let units = Units::new(r.st, &lifted, r.bot, o, replaced.as_deref());
                 Some(Box::new(Saturation::new(r, units)))
             }
             Kind::Eres(o) => {
                 let lifted = problem.lift(st)?;
-                let r = Refutation::new(st, &problem.inputs, config);
+                let r = Refutation::new(st, problem, config);
                 let replaced = if o.axioms { None } else { problem.replaced_axioms(r.st) };
                 let eres = Eres::new(r.st, &lifted, r.bot, o, replaced.as_deref());
                 Some(Box::new(Saturation::new(r, eres)))
@@ -181,7 +181,8 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
             self.r.add_lemma(l);
         }
         match self.r.solve() {
-            Some(false) => Step::Done(Outcome::Proved),
+            Some(false) if self.r.well_sorted() => Step::Done(Outcome::Proved),
+            Some(false) => Step::Continue,
             None => Step::Done(Outcome::Timeout),
             Some(true) => {
                 eprintln!("% the critical formulas of a refutation are satisfiable (a bug)");

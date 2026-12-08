@@ -91,3 +91,8 @@ equality.p                   Theorem              --strategies eres
 equality-congruence.p        Theorem              --strategies eres
 distinct-objects.p           Theorem              --strategies eres
 group.p                      Unsatisfiable        --strategies unit
+ho-leibniz.p                 Theorem
+ho-bool.p                    Theorem
+ho-ext.p                     Theorem
+ho-types.p                   GaveUp
+ho-singleton.p               GaveUp

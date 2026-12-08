@@ -12,6 +12,7 @@ mod cli;
 mod cnf;
 mod eres;
 mod euf;
+mod hol;
 mod index;
 mod instgen;
 mod order;
@@ -42,7 +43,13 @@ fn main() -> ExitCode {
             print!("{}", cli::usage());
             ExitCode::SUCCESS
         }
-        Ok(Command::Run(args)) => prove(&args),
+        // terms and formulas are walked recursively
+        Ok(Command::Run(args)) => std::thread::Builder::new()
+            .stack_size(run::STACK)
+            .spawn(move || prove(&args))
+            .expect("cannot start a thread")
+            .join()
+            .unwrap_or(ExitCode::from(101)),
         Err(message) => {
             eprintln!("epic: {message}\n\n{}", cli::usage());
             ExitCode::from(2)
@@ -57,7 +64,7 @@ fn prove(args: &Args) -> ExitCode {
     if limited {
         run::watchdog(name.clone(), Duration::from_secs_f64(args.time));
     }
-    let statements = match problem::load(&args.file, args.root.clone()) {
+    let (statements, sorts) = match problem::load(&args.file, args.root.clone()) {
         Ok(s) => s,
         Err(e) => return reject(&name, e),
     };
@@ -68,7 +75,7 @@ fn prove(args: &Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let mut st = Store::new();
-    let problem = match Problem::new(name.clone(), statements, &mut st) {
+    let problem = match Problem::new(name.clone(), statements, sorts, &mut st) {
         Ok(p) => p,
         Err(e) => return reject(&name, e),
     };

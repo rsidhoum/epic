@@ -1,5 +1,7 @@
 //! Prints formulas in TPTP syntax, fully parenthesized.
 
+use crate::hol::DEFINITIONS;
+
 use super::{EQUALITY_AXIOMS, PForm, PTerm, Role, Statement, free_vars};
 
 fn show_pterm(t: &PTerm, out: &mut String) {
@@ -121,6 +123,9 @@ pub fn leaf(s: &Statement) -> (&'static str, String, String) {
     let body = if is_clause { format!("({})", clause) } else { show_formula(&s.form) };
     if &*s.file == EQUALITY_AXIOMS {
         return ("fof", body, "introduced(theory(equality),[])".into());
+    }
+    if &*s.file == DEFINITIONS {
+        return ("fof", body, "introduced(definition,[],[])".into());
     }
     let file = s.file.replace('\\', "\\\\").replace('\'', "\\'");
     (if is_clause { "cnf" } else { "fof" }, body, format!("file('{}',{})", file, s.name))

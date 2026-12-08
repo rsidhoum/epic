@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The stack of a thread: terms and formulas are walked recursively.
-const STACK: usize = 64 << 20;
+pub const STACK: usize = 256 << 20;
 
 /// Set once a final status is being printed.
 static REPORTED: AtomicBool = AtomicBool::new(false);

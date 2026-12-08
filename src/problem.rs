@@ -1,5 +1,6 @@
 //! A problem, loaded and translated.
 
+use crate::hol::{self, Sorts};
 use crate::store::Store;
 use crate::tptp::{self, Loader, Role, Statement};
 use crate::translate::{self, Input, Lifted};
@@ -12,6 +13,8 @@ pub struct Problem {
     pub statements: Vec<Statement>,
     /// Their translation.
     pub inputs: Vec<Input>,
+    /// The types of the symbols of a higher-order problem.
+    pub sorts: Option<Sorts>,
 }
 
 /// Why a problem cannot be read: the SZS status and a message.
@@ -20,26 +23,42 @@ pub struct Rejected {
     pub message: String,
 }
 
-/// The formulas of a problem file and those it includes.
-pub fn load(file: &Path, root: Option<PathBuf>) -> Result<Vec<Statement>, Rejected> {
+fn rejected(message: String) -> Rejected {
+    let unsupported = message.contains("not supported") || message.contains("unsupported");
+    Rejected { status: if unsupported { "Inappropriate" } else { "SyntaxError" }, message }
+}
+
+/// The formulas of a problem file and those it includes; a higher-order
+/// problem is translated, and has the types of its symbols.
+pub fn load(file: &Path, root: Option<PathBuf>) -> Result<(Vec<Statement>, Option<Sorts>), Rejected> {
     let mut loader = Loader::new(root);
-    loader.load(file, None).map_err(|message| {
-        let unsupported = message.contains("not supported") || message.contains("unsupported");
-        Rejected { status: if unsupported { "Inappropriate" } else { "SyntaxError" }, message }
-    })?;
-    Ok(loader.statements)
+    loader.load(file, None).map_err(rejected)?;
+    if loader.thf.is_empty() {
+        return Ok((loader.statements, None));
+    }
+    if !loader.statements.is_empty() {
+        return Err(rejected("thf mixed with fof or cnf is not supported".into()));
+    }
+    let ext = std::env::var("EPIC_EXT").map_or(true, |v| v != "0");
+    let (statements, sorts) = hol::encode(&loader.thf, ext).map_err(rejected)?;
+    Ok((statements, Some(sorts)))
 }
 
 impl Problem {
     /// The problem, translated in `st`, with the equality axioms if it
     /// uses equality.
-    pub fn new(name: String, mut statements: Vec<Statement>, st: &mut Store) -> Result<Self, Rejected> {
+    pub fn new(
+        name: String,
+        mut statements: Vec<Statement>,
+        sorts: Option<Sorts>,
+        st: &mut Store,
+    ) -> Result<Self, Rejected> {
         if tptp::uses_equality(&statements) {
             statements.extend(tptp::equality_axioms(&statements));
         }
-        let inputs = translate::translate(st, &statements)
+        let inputs = translate::translate(st, &statements, sorts.as_ref())
             .map_err(|message| Rejected { status: "Inappropriate", message })?;
-        Ok(Problem { name, statements, inputs })
+        Ok(Problem { name, statements, inputs, sorts })
     }
 
     pub fn has_conjecture(&self) -> bool {
@@ -62,7 +81,7 @@ impl Problem {
     /// The formulas with their epsilon terms of universal force read as
     /// variables; `None` if they do not match the input formulas.
     pub fn lift(&self, st: &mut Store) -> Option<Vec<Lifted>> {
-        let lifted = translate::lift(st, &self.statements).ok()?;
+        let lifted = translate::lift(st, &self.statements, self.sorts.as_ref()).ok()?;
         let matches = lifted.len() == self.inputs.len()
             && lifted.iter().zip(&self.inputs).all(|(l, i)| l.orig == i.form);
         matches.then_some(lifted)

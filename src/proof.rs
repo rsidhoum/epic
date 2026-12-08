@@ -79,6 +79,8 @@ struct Printer<'a> {
     recs: Vec<Rec>,
     choice: FxHashMap<u32, usize>,
     leaves: FxHashMap<usize, usize>,
+    /// The translations of the leaves of a higher-order problem.
+    first_order: FxHashMap<usize, usize>,
 }
 
 /// Is the formula ground and quantifier-free? Then it is its own
@@ -372,7 +374,7 @@ impl<'a> Printer<'a> {
     }
 
     fn leaf(&mut self, stmts: &[Statement], i: usize) -> usize {
-        if let Some(&r) = self.leaves.get(&i) {
+        if let Some(&r) = self.first_order.get(&i).or(self.leaves.get(&i)) {
             return r;
         }
         let s = &stmts[i];
@@ -389,16 +391,28 @@ impl<'a> Printer<'a> {
             "negated_conjecture" => "negated_conjecture",
             _ => "plain",
         };
-        let r = self.add(Rec {
-            lang,
+        let mut r = self.add(Rec {
+            lang: if s.thf.is_some() { "thf" } else { lang },
             name: Some(s.name.clone()),
             role,
-            formula,
+            formula: s.thf.as_ref().map_or(formula.clone(), |t| t.to_string()),
             source: Source::Fixed(source),
             parents: Vec::new(),
             uses: Uses::default(),
         });
         self.leaves.insert(i, r);
+        if s.thf.is_some() {
+            r = self.add(Rec {
+                lang,
+                name: None,
+                role: if s.role == Role::Conjecture { "conjecture" } else { "plain" },
+                formula,
+                source: Source::Inference("higher_order_translation", "status(thm)".into()),
+                parents: vec![r],
+                uses: Uses::default(),
+            });
+            self.first_order.insert(i, r);
+        }
         r
     }
 
@@ -508,7 +522,7 @@ impl<'a> Printer<'a> {
 
 /// Print the proof between the SZS output lines.
 pub fn print(st: &Store, problem: &Problem, proof: &Proof) {
-    let Problem { name, statements: stmts, inputs } = problem;
+    let Problem { name, statements: stmts, inputs, .. } = problem;
     // names the problem does not use
     let mut syms: FxHashSet<&str> = FxHashSet::default();
     for s in &st.syms {
@@ -532,6 +546,7 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof) {
         recs: Vec::new(),
         choice: FxHashMap::default(),
         leaves: FxHashMap::default(),
+        first_order: FxHashMap::default(),
     };
     p.plan_names(&printed_formulas(st, inputs, proof));
     let mut negated = Vec::new();

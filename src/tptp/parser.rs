@@ -1,9 +1,10 @@
-//! TPTP FOF/CNF parser, extended with epsilon terms.
+//! TPTP FOF/CNF parser, extended with epsilon terms (`thf` adds THF).
 //!
 //! An epsilon term is written with TPTP's choice binder in term position:
 //! `@+[X] : p(X)` (optionally parenthesised) denotes `eps X. p(X)`. Epsilon
 //! terms may be nested and mixed with quantifiers.
 
+use super::thf::ThfStatement;
 use super::{PForm, PTerm, Role, Statement};
 use std::collections::HashSet;
 use std::fs;
@@ -11,26 +12,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
-enum Tok {
+pub(super) enum Tok {
     Lower(String),
     Upper(String),
     Sym(&'static str),
     Eof,
 }
 
-struct Lexer<'a> {
+pub(super) struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
+    /// Where the last token starts.
+    start: usize,
     file: String,
 }
 
-const SYMS: [&str; 22] = [
-    "<=>", "<~>", "=>", "<=", "~|", "~&", "!=", "@+", "(", ")", "[", "]", ",", ".", ":", "~", "&", "|", "!",
-    "?", "=", "@",
+const SYMS: [&str; 34] = [
+    "<=>", "<~>", "@@+", "@@-", "=>", "<=", "~|", "~&", "!=", "!!", "??", "!>", "?*", "@+", "@-", "@=", "<<",
+    "(", ")", "[", "]", ",", ".", ":", "~", "&", "|", "!", "?", "=", "@", "^", ">", "*",
 ];
 
 impl<'a> Lexer<'a> {
-    fn err<T>(&self, msg: &str) -> Result<T, String> {
+    pub(super) fn err<T>(&self, msg: &str) -> Result<T, String> {
         let line = self.src[..self.pos.min(self.src.len())].iter().filter(|&&c| c == b'\n').count() + 1;
         Err(format!("{}:{}: {}", self.file, line, msg))
     }
@@ -60,6 +63,7 @@ impl<'a> Lexer<'a> {
 
     fn next(&mut self) -> Result<Tok, String> {
         self.skip_ws()?;
+        self.start = self.pos;
         if self.pos >= self.src.len() {
             return Ok(Tok::Eof);
         }
@@ -136,28 +140,36 @@ impl<'a> Lexer<'a> {
     }
 }
 
-struct Parser<'a> {
-    lex: Lexer<'a>,
-    tok: Tok,
+pub(super) struct Parser<'a> {
+    pub(super) lex: Lexer<'a>,
+    pub(super) tok: Tok,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str, file: &str) -> Result<Self, String> {
-        let mut lex = Lexer { src: src.as_bytes(), pos: 0, file: file.to_string() };
+        let mut lex = Lexer { src: src.as_bytes(), pos: 0, start: 0, file: file.to_string() };
         let tok = lex.next()?;
         Ok(Parser { lex, tok })
     }
 
-    fn bump(&mut self) -> Result<Tok, String> {
+    pub(super) fn bump(&mut self) -> Result<Tok, String> {
         let next = self.lex.next()?;
         Ok(std::mem::replace(&mut self.tok, next))
     }
 
-    fn is(&self, s: &str) -> bool {
+    /// The token after the current one.
+    pub(super) fn peek(&mut self) -> Result<Tok, String> {
+        let (pos, start) = (self.lex.pos, self.lex.start);
+        let next = self.lex.next();
+        (self.lex.pos, self.lex.start) = (pos, start);
+        next
+    }
+
+    pub(super) fn is(&self, s: &str) -> bool {
         matches!(&self.tok, Tok::Sym(t) if *t == s)
     }
 
-    fn expect(&mut self, s: &str) -> Result<(), String> {
+    pub(super) fn expect(&mut self, s: &str) -> Result<(), String> {
         if self.is(s) {
             self.bump()?;
             Ok(())
@@ -166,7 +178,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn name(&mut self) -> Result<String, String> {
+    pub(super) fn name(&mut self) -> Result<String, String> {
         match self.bump()? {
             Tok::Lower(s) | Tok::Upper(s) => Ok(s),
             t => self.lex.err(&format!("expected a name, found {:?}", t)),
@@ -345,11 +357,13 @@ pub struct Loader {
     pub root: Option<PathBuf>,
     seen: HashSet<PathBuf>,
     pub statements: Vec<Statement>,
+    /// The statements of a higher-order problem.
+    pub thf: Vec<ThfStatement>,
 }
 
 impl Loader {
     pub fn new(root: Option<PathBuf>) -> Self {
-        Loader { root, seen: HashSet::new(), statements: Vec::new() }
+        Loader { root, seen: HashSet::new(), statements: Vec::new(), thf: Vec::new() }
     }
 
     fn resolve(&self, from: &Path, inc: &str) -> Option<PathBuf> {
@@ -412,14 +426,17 @@ impl Loader {
                 self.load(&target, names.as_ref())?;
                 continue;
             }
-            if kind != "fof" && kind != "cnf" {
-                return p.lex.err(&format!("unsupported statement kind '{}' (only fof and cnf)", kind));
+            if !["fof", "cnf", "thf"].contains(&&*kind) {
+                return p.lex.err(&format!("unsupported statement kind '{}' (only fof, cnf and thf)", kind));
             }
             let name = p.name()?;
             p.expect(",")?;
             let role = p.name()?;
             p.expect(",")?;
-            let form = p.formula()?;
+            let begin = p.lex.start;
+            let (form, body) =
+                if kind == "thf" { (PForm::True, Some(p.thf_body(&role)?)) } else { (p.formula()?, None) };
+            let text = src[begin..p.lex.start].trim();
             if p.is(",") {
                 p.skip_annotations()?;
             }
@@ -431,15 +448,24 @@ impl Loader {
                 continue;
             }
             let role_name = role;
-            let role = match role_name.as_str() {
-                "conjecture" => Role::Conjecture,
-                "negated_conjecture" => Role::NegatedConjecture,
-                "axiom" | "hypothesis" | "definition" | "assumption" | "lemma" | "theorem" | "corollary"
-                | "plain" => Role::Axiom,
-                r => return p.lex.err(&format!("unsupported role '{}'", r)),
+            if let Some(body) = body {
+                let text = text.to_string();
+                self.thf.push(ThfStatement { name, role_name, body, text, file: file.clone() });
+                continue;
+            }
+            let Some(role) = Role::parse(&role_name) else {
+                return p.lex.err(&format!("unsupported role '{}'", role_name));
             };
             let cnf = kind == "cnf";
-            self.statements.push(Statement { name, role, form, role_name, cnf, file: file.clone() });
+            self.statements.push(Statement {
+                name,
+                role,
+                form,
+                role_name,
+                cnf,
+                file: file.clone(),
+                thf: None,
+            });
         }
     }
 }

@@ -98,6 +98,9 @@ pub struct EpsType {
     /// come exclusively from quantifiers of existential force, whose epsilon
     /// terms behave like Skolem terms.
     pub gamma: bool,
+    /// In a higher-order problem, the type of `X0` plus one; 0 if it is not
+    /// given, and always in a first-order problem.
+    pub sort: u32,
 }
 
 /// State of one canonicalization.
@@ -125,7 +128,8 @@ pub struct Store {
     form_ground: Vec<bool>,
     form_map: FxHashMap<FNode, FId>,
     pub types: Vec<EpsType>,
-    type_map: FxHashMap<FId, u32>,
+    /// Types by their body and sort.
+    type_map: FxHashMap<(FId, u32), u32>,
     /// One parameter per occurrence instead of per distinct subterm (set when
     /// the input has epsilon terms of its own; see the module comment).
     pub per_occurrence: bool,
@@ -488,17 +492,22 @@ impl Store {
     /// variables, and so may the result. `gamma` says whether this
     /// occurrence may need critical instances.
     pub fn epsilon(&mut self, x: u32, body: FId, gamma: bool) -> TermId {
+        self.epsilon_sorted(x, body, gamma, 0)
+    }
+
+    /// The same, for a variable of the given sort (see `EpsType`).
+    pub fn epsilon_sorted(&mut self, x: u32, body: FId, gamma: bool, sort: u32) -> TermId {
         let mut c = Canon { x, ..Canon::default() };
         let canon = self.canon_form(body, &mut c);
         let params = c.params;
-        let k = self.intern_type(canon, params.len() as u32, gamma);
+        let k = self.intern_type(canon, params.len() as u32, gamma, sort);
         let sym = self.types[k as usize].sym;
         self.app(sym, params)
     }
 
     /// The type of the canonical body `canon`, made if it is new.
-    fn intern_type(&mut self, canon: FId, nparams: u32, gamma: bool) -> u32 {
-        match self.type_map.get(&canon) {
+    fn intern_type(&mut self, canon: FId, nparams: u32, gamma: bool, sort: u32) -> u32 {
+        match self.type_map.get(&(canon, sort)) {
             Some(&k) => {
                 self.types[k as usize].gamma |= gamma;
                 k
@@ -507,8 +516,8 @@ impl Store {
                 let k = self.types.len() as u32;
                 let sym = self.syms.len() as SymId;
                 self.syms.push(Symbol { name: format!("eps{}", k), arity: nparams, kind: SymKind::Eps(k) });
-                self.types.push(EpsType { sym, nparams, body: canon, gamma });
-                self.type_map.insert(canon, k);
+                self.types.push(EpsType { sym, nparams, body: canon, gamma, sort });
+                self.type_map.insert((canon, sort), k);
                 k
             }
         }
