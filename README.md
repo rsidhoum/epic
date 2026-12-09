@@ -1,12 +1,10 @@
 # εpic
 
-εpic is an automated theorem prover for first-order logic based on Hilbert's
-epsilon calculus. It reads TPTP problems and prints TSTP proofs.
+εpic is an automated theorem prover for first-order logic based on Hilbert's epsilon calculus.
+It reads TPTP problems and prints TSTP proofs.
 
-It replaces quantifiers with epsilon terms, then looks for **critical
-formulas** `A(t) => A(eps x. A)` that make the problem propositionally
-unsatisfiable. A proof is a list of critical formulas and a propositional
-refutation, which an independent checker verifies before it is printed.
+It replaces quantifiers with epsilon terms, then looks for **critical formulas** `A(t) => A(eps x. A)` that make the problem propositionally unsatisfiable.
+A proof is a list of critical formulas and a propositional refutation.
 
 ## Building
 
@@ -30,15 +28,7 @@ target/release/epic [options] FILE
 | `-s LIST` | the strategies to run side by side |
 | `--tptp-root DIR` | where `include` files are looked up (also `$TPTP`) |
 | `--no-proof` | do not print the proof |
-
-`epic --help` lists all the options. The answer is an SZS status, such as
-`Theorem`, `Unsatisfiable`, `GaveUp` or `Timeout`.
-
-## Documentation
-
-- [How εpic works](docs/design.md): the translation, the strategies, equality,
-  proofs and the source.
-- [Results](docs/results.md) on the TPTP library, and how to run a benchmark.
+| `-h`, `--help` | list all the options |
 
 ## Licence
 

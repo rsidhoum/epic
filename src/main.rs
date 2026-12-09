@@ -44,6 +44,10 @@ fn main() -> ExitCode {
             print!("{}", cli::usage());
             ExitCode::SUCCESS
         }
+        Ok(Command::Version) => {
+            println!("epic {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         // terms and formulas are walked recursively
         Ok(Command::Run(args)) => std::thread::Builder::new()
             .stack_size(run::STACK)

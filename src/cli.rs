@@ -19,6 +19,7 @@ or THF without type variables.
       --trace           print every critical formula as it is added (stderr)
       --print-tptp      print the problem, includes expanded, and stop
   -h, --help            print this
+  -V, --version         print the version
 
 Strategies:
   -s, --strategies LIST run these side by side; names separated by commas:
@@ -92,6 +93,7 @@ pub struct Args {
 pub enum Command {
     Run(Box<Args>),
     Help,
+    Version,
 }
 
 pub fn usage() -> &'static str {
@@ -123,6 +125,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
             "-t" | "--time" => a.time = parse_value(&arg, &value()?)?,
             "--tptp-root" => a.root = Some(PathBuf::from(value()?)),
             "--no-proof" => a.proof = false,
