@@ -35,10 +35,14 @@
 //! lightest negative clause four times, the lightest other clause four
 //! times; with `depth`, the oldest clause is the one fewest inference steps
 //! from the input, the lightest of those, as Vampire's age is.
-//! Forward subsumption against every kept clause, the last subsumers
-//! first. A new clause of at most six literals asks perfect discrimination
-//! trees of the kept clauses by two literals at once (one for a unit
-//! clause), so a two-literal or unit clause found subsumes it outright and
+//! Forward subsumption against the active clauses, as E and Vampire do:
+//! new clauses are tested against them, the last subsumers first, and the
+//! given clause again before it is activated (kept clauses are not indexed:
+//! with one predicate and deep terms, an index of them returned hundreds of
+//! candidates per new clause and took most of the time). A new clause of
+//! at most six literals asks perfect discrimination trees of the active
+//! clauses by two literals at once (one for a unit clause), so a two-literal
+//! or unit clause found subsumes it outright and
 //! a longer one has two literals matching at once before it is matched
 //! whole; a longer new clause asks a discrimination tree by one literal,
 //! as the pairs grow as the square of its length. Unit deletion by the
@@ -136,6 +140,8 @@ struct Stats {
     pub tautologies: usize,
     pub heavy: usize,
     pub subsumed: usize,
+    /// Given clauses subsumed by an active clause.
+    pub subsumed_given: usize,
     /// Literals deleted by unit clauses.
     pub deleted_lits: usize,
     pub kept: usize,
@@ -235,12 +241,12 @@ pub struct Eres {
     /// `slots`: (clause, literal).
     act: FxHashMap<(SymId, bool), Index>,
     slots: Vec<(u32, u32)>,
-    /// Every kept clause by one literal, for forward subsumption of long
+    /// Every active clause by one literal, for forward subsumption of long
     /// new clauses: its heaviest, and of those the one whose predicate and
     /// sign new clauses had least often so far, so that it is retrieved for
     /// few of them.
     by_lit: FxHashMap<(SymId, bool), DTree>,
-    /// Every kept clause again, for short new clauses, in perfect
+    /// Every active clause again, for short new clauses, in perfect
     /// discrimination trees: unit clauses by their literal, the others by
     /// two literals at once (their argument lists one after the other, the
     /// two in the order of predicate and sign). A clause found in `sub1` or
@@ -500,40 +506,6 @@ impl Eres {
         let id = self.clauses.len() as u32;
         let mask = clause_mask(st, &lits);
         let fv = features(st, &lits);
-        let mut by: Vec<Lit> = lits.clone();
-        by.sort_by_key(|&(a, s)| {
-            let q = self.queries.get(&(st.atoms[a as usize].pred, s)).copied().unwrap_or(0);
-            (Reverse(lit_weight(st, a)), q)
-        });
-        let key = st.atoms[by[0].0 as usize].pred;
-        self.by_lit.entry((key, by[0].1)).or_insert_with(DTree::new).insert(
-            st,
-            &st.atoms[by[0].0 as usize].args,
-            id,
-        );
-        if lits.len() == 1 {
-            let (a, s) = lits[0];
-            let info = &st.atoms[a as usize];
-            let tree = self.sub1.entry((info.pred, s)).or_insert_with(PDTree::new);
-            tree.insert(st, &info.args, id);
-            if let Some([x, y]) = self.sides(st, a) {
-                self.sub1.entry((st.atoms[a as usize].pred, s)).or_insert_with(PDTree::new).insert(
-                    st,
-                    &[y, x],
-                    id,
-                );
-            }
-        } else {
-            let (mut x, mut y) = if lits.len() == 2 { (lits[0], lits[1]) } else { (by[0], by[1]) };
-            if lit_key(st, x) > lit_key(st, y) {
-                std::mem::swap(&mut x, &mut y);
-            }
-            let (kx, ky) = (lit_key(st, x), lit_key(st, y));
-            let mut args = Vec::new();
-            pair_args(st, x.0, y.0, &mut args);
-            let trees = if lits.len() == 2 { &mut self.sub2 } else { &mut self.subs };
-            trees.entry((kx.0, kx.1, ky.0, ky.1)).or_insert_with(PDTree::new).insert(st, &args, id);
-        }
         self.clauses.push(Clause {
             lits: lits.into_boxed_slice(),
             nvars,
@@ -582,12 +554,29 @@ impl Eres {
     /// Take clause `g`: make it, index the literals it infers on, and
     /// queue its inferences with the active clauses.
     fn given(&mut self, st: &mut Store, g: u32) {
+        if self.clauses[g as usize].dead {
+            return;
+        }
         if !self.clauses[g as usize].definition
             && (self.eq.is_some() || self.beta.is_some())
             && self.resimplify(st, g)
         {
             return;
         }
+        // forward subsumption of the given clause by the active ones: new
+        // clauses were only tested against those active at the time
+        let c = &self.clauses[g as usize];
+        let (lits, weight, mask, fv) = (c.lits.clone(), c.weight, c.mask, c.fv);
+        let t0 = Instant::now();
+        let subsumed = self.forward_subsumed(st, &lits, weight, mask, &fv);
+        self.stats.us_subsume += t0.elapsed().as_micros() as u64;
+        if subsumed {
+            self.stats.subsumed_given += 1;
+            self.clauses[g as usize].dead = true;
+            self.clauses[g as usize].active = true; // not to be picked again
+            return;
+        }
+        self.index_subsumer(st, g);
         let t0 = Instant::now();
         self.make(st, g);
         self.stats.us_make += t0.elapsed().as_micros() as u64;
@@ -835,13 +824,7 @@ impl Eres {
             *self.queries.entry((st.atoms[a as usize].pred, s)).or_insert(0) += 1;
         }
         let (mask, fv) = (clause_mask(st, &lits), features(st, &lits));
-        let subsumed = self.subsumed_recent(st, &lits, weight, mask, &fv)
-            || if lits.len() <= PAIR_MAX {
-                self.subsumed_short(st, &lits)
-                    || lits.len() >= 3 && self.subsumed_by_pairs(st, &lits, weight, mask, &fv)
-            } else {
-                self.subsumed_by_lit(st, &lits, weight, mask, &fv)
-            };
+        let subsumed = self.forward_subsumed(st, &lits, weight, mask, &fv);
         self.stats.us_subsume += t0.elapsed().as_micros() as u64;
         if subsumed {
             self.stats.subsumed += 1;
@@ -876,7 +859,60 @@ impl Eres {
         self.stats.kept += 1;
     }
 
-    /// Is `lits` subsumed by a kept unit clause or two-literal clause?
+    /// Indexes clause `c` for forward subsumption of new clauses: in
+    /// `by_lit`, and in `sub1`, `sub2` or `subs`.
+    fn index_subsumer(&mut self, st: &Store, c: u32) {
+        let lits = self.clauses[c as usize].lits.clone();
+        let id = c;
+        let mut by: Vec<Lit> = lits.to_vec();
+        by.sort_by_key(|&(a, s)| {
+            let q = self.queries.get(&(st.atoms[a as usize].pred, s)).copied().unwrap_or(0);
+            (Reverse(lit_weight(st, a)), q)
+        });
+        let key = st.atoms[by[0].0 as usize].pred;
+        self.by_lit.entry((key, by[0].1)).or_insert_with(DTree::new).insert(
+            st,
+            &st.atoms[by[0].0 as usize].args,
+            id,
+        );
+        if lits.len() == 1 {
+            let (a, s) = lits[0];
+            let info = &st.atoms[a as usize];
+            let tree = self.sub1.entry((info.pred, s)).or_insert_with(PDTree::new);
+            tree.insert(st, &info.args, id);
+            if let Some([x, y]) = self.sides(st, a) {
+                self.sub1.entry((st.atoms[a as usize].pred, s)).or_insert_with(PDTree::new).insert(
+                    st,
+                    &[y, x],
+                    id,
+                );
+            }
+        } else {
+            let (mut x, mut y) = if lits.len() == 2 { (lits[0], lits[1]) } else { (by[0], by[1]) };
+            if lit_key(st, x) > lit_key(st, y) {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let (kx, ky) = (lit_key(st, x), lit_key(st, y));
+            let mut args = Vec::new();
+            pair_args(st, x.0, y.0, &mut args);
+            let trees = if lits.len() == 2 { &mut self.sub2 } else { &mut self.subs };
+            trees.entry((kx.0, kx.1, ky.0, ky.1)).or_insert_with(PDTree::new).insert(st, &args, id);
+        }
+    }
+
+    /// Is `lits` (weight `weight`, mask `mask`, features `fv`) subsumed by
+    /// an indexed clause?
+    fn forward_subsumed(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+        self.subsumed_recent(st, lits, weight, mask, fv)
+            || if lits.len() <= PAIR_MAX {
+                self.subsumed_short(st, lits)
+                    || lits.len() >= 3 && self.subsumed_by_pairs(st, lits, weight, mask, fv)
+            } else {
+                self.subsumed_by_lit(st, lits, weight, mask, fv)
+            }
+    }
+
+    /// Is `lits` subsumed by an active unit clause or two-literal clause?
     fn subsumed_short(&mut self, st: &Store, lits: &[Lit]) -> bool {
         for &(a, s) in lits {
             let info = &st.atoms[a as usize];
@@ -919,7 +955,7 @@ impl Eres {
     }
 
     /// Is `lits` (three to `PAIR_MAX` literals, weight `weight`, mask `mask`,
-    /// features `fv`) subsumed by a kept clause of three literals or more,
+    /// features `fv`) subsumed by an active clause of three literals or more,
     /// one of `subs` found under two of its literals? Each is tested once
     /// (after `subsumed_recent`).
     fn subsumed_by_pairs(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
@@ -966,8 +1002,8 @@ impl Eres {
         false
     }
 
-    /// Is `lits` (weight `weight`, mask `mask`, features `fv`) subsumed by a
-    /// kept clause, a candidate of `by_lit` under one of its literals? Each
+    /// Is `lits` (weight `weight`, mask `mask`, features `fv`) subsumed by an
+    /// active clause, a candidate of `by_lit` under one of its literals? Each
     /// is tested once (after `subsumed_recent`).
     fn subsumed_by_lit(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
         let mut hit = NONE;
