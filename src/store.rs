@@ -47,6 +47,9 @@ pub struct Symbol {
     pub name: String,
     pub arity: u32,
     pub kind: SymKind,
+    /// Its weight in the order on terms (`crate::order`): 1, unless an
+    /// input equation defines the symbol (`Store::def_weights`).
+    pub weight: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -66,6 +69,9 @@ pub struct TermInfo {
     pub size: u32,
     /// Nesting depth of epsilon symbols.
     pub eps_depth: u32,
+    /// Weight in the order on terms: the weights of its symbols, 1 per
+    /// variable (saturating). The size, unless a symbol weighs more.
+    pub kbo: u32,
 }
 
 #[derive(Clone)]
@@ -133,6 +139,10 @@ pub struct Store {
     /// One parameter per occurrence instead of per distinct subterm (set when
     /// the input has epsilon terms of its own; see the module comment).
     pub per_occurrence: bool,
+    /// The weight of the function symbols (by name and arity) that an input
+    /// equation defines, set before the symbols are made: the definition
+    /// then rewrites the symbol away (`crate::tptp::definition_weights`).
+    pub def_weights: FxHashMap<(String, u32), u32>,
 }
 
 impl Store {
@@ -151,10 +161,13 @@ impl Store {
             return id;
         }
         let id = self.syms.len() as SymId;
+        let weight =
+            if pred { 1 } else { self.def_weights.get(&(name.to_string(), arity)).copied().unwrap_or(1) };
         self.syms.push(Symbol {
             name: name.to_string(),
             arity,
             kind: if pred { SymKind::Pred } else { SymKind::Func },
+            weight,
         });
         self.sym_map.insert(key, id);
         id
@@ -213,8 +226,8 @@ impl Store {
     }
 
     fn insert_node(&mut self, h: u64, node: TermNode) -> TermId {
-        let (ground, weight, size, eps_depth) = match &node {
-            TermNode::Var(_) => (false, 1, 1, 0),
+        let (ground, weight, size, eps_depth, kbo) = match &node {
+            TermNode::Var(_) => (false, 1, 1, 0, 1),
             TermNode::App(s, args) => {
                 // An epsilon term counts as one symbol over its largest
                 // argument: the arguments of the terms of one quantifier
@@ -225,21 +238,23 @@ impl Store {
                 let mut w = 0u32;
                 let mut n = 1u32;
                 let mut d = 0u32;
+                let mut k = self.syms[*s as usize].weight;
                 for &a in args.iter() {
                     let i = &self.terms[a as usize];
                     g &= i.ground;
                     w = if eps { w.max(i.weight) } else { w.saturating_add(i.weight) };
                     n = n.saturating_add(i.size);
                     d = d.max(i.eps_depth);
+                    k = k.saturating_add(i.kbo);
                 }
                 if eps {
                     d += 1;
                 }
-                (g, w.saturating_add(1), n, d)
+                (g, w.saturating_add(1), n, d, k)
             }
         };
         let id = self.terms.len() as TermId;
-        self.terms.push(TermInfo { node, ground, weight, size, eps_depth });
+        self.terms.push(TermInfo { node, ground, weight, size, eps_depth, kbo });
         if let std::collections::hash_map::Entry::Vacant(e) = self.term_map.entry(h) {
             e.insert(id);
         } else {
@@ -515,7 +530,12 @@ impl Store {
             None => {
                 let k = self.types.len() as u32;
                 let sym = self.syms.len() as SymId;
-                self.syms.push(Symbol { name: format!("eps{}", k), arity: nparams, kind: SymKind::Eps(k) });
+                self.syms.push(Symbol {
+                    name: format!("eps{}", k),
+                    arity: nparams,
+                    kind: SymKind::Eps(k),
+                    weight: 1,
+                });
                 self.types.push(EpsType { sym, nparams, body: canon, gamma, sort });
                 self.type_map.insert((canon, sort), k);
                 k

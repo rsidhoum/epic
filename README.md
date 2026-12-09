@@ -66,6 +66,12 @@ higher-order problems have eight of their own.
 | `unit` | **Unit-resulting resolution.** Derives single literals. Very fast, and complete for Horn problems, but not in general. |
 | `eres` | **Epsilon resolution.** Ordered resolution with selection on clauses. |
 
+`eres` selects the heaviest negative literal of a clause; with `eres:head`, a
+clause whose positive literal is above all its other literals resolves on that
+literal alone instead, as Vampire does, so that Horn rules compose. Of every
+nine clauses it takes, `eres:aN` takes N by age instead of one, and `eres:depth`
+measures age in inference steps from the input rather than in clauses kept.
+
 In `unit` and `eres` a variable of a clause is shorthand for an epsilon term.
 A resolution step unifies as usual; the unifier says which critical formulas
 take each premise from its epsilon terms to the instance used. When the search
@@ -80,7 +86,10 @@ with equality, each checked by congruence closure. A strategy named with
 `:axioms`, as in `fifo:axioms`, instead treats equality as an ordinary predicate
 with its axioms, which epic adds. Some problems are much easier that way: the
 eight strategies for problems with equality include `cost:axioms` and
-`unit:neg:axioms`.
+`unit:neg:axioms`. An equation that defines a function symbol, as
+`implies(X,Y) = or(not(X),Y)`, gives the symbol a weight in the term order
+under which the equation rewrites the symbol away, as Vampire's definition
+elimination does.
 
 **Higher-order logic** is encoded in first-order logic. An application `F @ X`
 of a variable becomes `ap(F,X)`, or `holds(ap(F,X))` as a formula, and a lambda

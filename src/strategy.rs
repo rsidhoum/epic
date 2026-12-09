@@ -48,10 +48,19 @@ pub const DEFAULT: [&str; 8] =
 /// Those for problems with equality. Equality is native in most of them;
 /// with its axioms, `cost` and `unit:neg` prove in a fraction of a second
 /// problems that take the others more than ten seconds. On problems with
-/// equality, `unit:w32:r8` and `unit:v5` add little to `unit:neg` and
-/// `unit:r16`.
-pub const EQUALITY: [&str; 8] =
-    ["fifo", "cost", "eres", "eres:nosel", "unit:neg", "unit:r16", "cost:axioms", "unit:neg:axioms"];
+/// equality, `unit:w32:r8`, `unit:v5` and `unit:neg` add little to
+/// `unit:r16`; `eres:head:depth:a7` proves Horn problems whose rules must
+/// compose, as the Principia theorems of LCL.
+pub const EQUALITY: [&str; 8] = [
+    "fifo",
+    "cost",
+    "eres",
+    "eres:nosel",
+    "eres:head:depth:a7",
+    "unit:r16",
+    "cost:axioms",
+    "unit:neg:axioms",
+];
 
 /// Those for higher-order problems.
 pub const HIGHER_ORDER: [&str; 8] = [
@@ -118,11 +127,14 @@ impl Strategy {
                 (Kind::Unit(o), 'v', Some(n)) => o.max_vars = n,
                 (Kind::Eres(o), _, None) => match s {
                     "nosel" => o.select = false,
+                    "head" => o.head = true,
+                    "depth" => o.depth = true,
                     "pattern" => o.pattern = true,
                     "axioms" => o.axioms = true,
                     _ => return None,
                 },
                 (Kind::Eres(o), 'w', Some(n)) => o.max_weight = n,
+                (Kind::Eres(o), 'a', Some(n)) => o.age = (n as u64).min(9),
                 _ => return None,
             }
         }

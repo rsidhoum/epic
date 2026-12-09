@@ -1,6 +1,7 @@
 //! Equality, as an ordinary predicate with its axioms.
 
 use super::{PForm, PTerm, Role, Statement, show_formula};
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 /// The `file` of the equality axioms that epic adds: a proof cites them as
@@ -28,6 +29,83 @@ pub fn uses_equality(statements: &[Statement]) -> bool {
         }
     }
     statements.iter().any(|s| form(&s.form))
+}
+
+/// The weights, in the order on terms, of the function symbols that an
+/// axiom defines: `f(X1, ..., Xn) = t` (under universal quantifiers), the
+/// `Xi` distinct variables, `t` over them without `f`. `f` weighs enough
+/// for `f(X1, ..., Xn)` to be above `t`, so that the equation, as a rewrite
+/// rule, rewrites `f` away. Nested definitions are followed; a symbol with
+/// a recursive definition keeps weight 1.
+pub fn definition_weights(statements: &[Statement]) -> FxHashMap<(String, u32), u32> {
+    fn has_sym(t: &PTerm, f: &str) -> bool {
+        match t {
+            PTerm::Var(_) => false,
+            PTerm::App(g, args) => g == f || args.iter().any(|a| has_sym(a, f)),
+            PTerm::Eps(..) => true,
+        }
+    }
+    fn vars_in(t: &PTerm, vs: &[String]) -> bool {
+        match t {
+            PTerm::Var(v) => vs.contains(v),
+            PTerm::App(_, args) => args.iter().all(|a| vars_in(a, vs)),
+            PTerm::Eps(..) => false,
+        }
+    }
+    fn weight(t: &PTerm, w: &FxHashMap<(String, u32), u32>) -> u32 {
+        match t {
+            PTerm::Var(_) => 1,
+            PTerm::App(g, args) => {
+                args.iter().fold(w.get(&(g.clone(), args.len() as u32)).copied().unwrap_or(1), |n, a| {
+                    n.saturating_add(weight(a, w))
+                })
+            }
+            PTerm::Eps(..) => 1,
+        }
+    }
+    let mut defs: Vec<(String, u32, &PTerm)> = Vec::new();
+    let mut recursive: Vec<(String, u32)> = Vec::new();
+    for s in statements.iter().filter(|s| s.role == Role::Axiom) {
+        let mut f = &s.form;
+        while let PForm::Forall(_, b) = f {
+            f = b;
+        }
+        let PForm::Eq(a, b) = f else { continue };
+        for (l, r) in [(a, b), (b, a)] {
+            let PTerm::App(g, args) = l else { continue };
+            let vs: Vec<String> = args
+                .iter()
+                .filter_map(|a| if let PTerm::Var(v) = a { Some(v.clone()) } else { None })
+                .collect();
+            let distinct = vs.iter().enumerate().all(|(i, v)| !vs[..i].contains(v));
+            if vs.len() != args.len() || !distinct || !vars_in(r, &vs) {
+                continue;
+            }
+            if has_sym(r, g) {
+                recursive.push((g.clone(), args.len() as u32));
+            } else {
+                defs.push((g.clone(), args.len() as u32, r));
+            }
+        }
+    }
+    defs.retain(|(g, n, _)| !recursive.contains(&(g.clone(), *n)));
+    let mut w = FxHashMap::default();
+    for _ in 0..8 {
+        let mut changed = false;
+        for (g, n, r) in &defs {
+            let need = weight(r, &w).saturating_sub(*n).saturating_add(1).max(1);
+            let e = w.entry((g.clone(), *n)).or_insert(1);
+            if need > *e {
+                *e = need;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    w.retain(|_, x| *x > 1);
+    w
 }
 
 /// Calls `g` on every term of `f`, subterms and the terms inside epsilon

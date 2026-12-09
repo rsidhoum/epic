@@ -37,7 +37,12 @@ Strategies:
                           unit:lazy   subsumption only when a fact is taken
                           unit:axioms equality by its axioms
                           eres:wN     heaviest clause kept (1000)
+                          eres:aN     oldest clauses given, of every nine (1)
                           eres:nosel  no literal selection
+                          eres:head   a positive literal greater than the
+                                      others is the only one resolved on
+                          eres:depth  the age picks take the shallowest
+                                      clause, the lightest of them
                           eres:axioms equality by its axioms
                         in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
@@ -48,8 +53,8 @@ Strategies:
                           fifo,cost,eres,eres:nosel,unit:w32:r8,unit:neg,
                           unit:r16,unit:v5
                         for problems with equality:
-                          fifo,cost,eres,eres:nosel,unit:neg,unit:r16,
-                          cost:axioms,unit:neg:axioms
+                          fifo,cost,eres,eres:nosel,eres:head:depth:a7,
+                          unit:r16,cost:axioms,unit:neg:axioms
                         and for higher-order problems:
                           cost,fifo:lam,fifo:noext,eres,eres:lam:pattern,
                           eres:lam:noext,unit:w32:r8,unit:neg

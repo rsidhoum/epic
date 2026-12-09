@@ -1,9 +1,11 @@
 //! A Knuth-Bendix order on terms, atoms and literals, for ordered resolution
 //! and superposition.
 //!
-//! Every symbol and variable weighs 1; the precedence orders symbols by
-//! arity, then by id. Epsilon terms are applications of their type symbols,
-//! like any other function. Literals compare by their atoms, and a negative
+//! Every symbol and variable weighs 1, except a function symbol that an
+//! input equation defines (`crate::tptp::definition_weights`), which weighs
+//! enough for the definition to rewrite it away; the precedence orders
+//! symbols by arity, then by id. Epsilon terms are applications of their
+//! type symbols, like any other function. Literals compare by their atoms, and a negative
 //! literal is above the positive literal of the same atom. With native
 //! equality, an equation compares as the multiset of its sides.
 
@@ -34,7 +36,7 @@ fn prec_gt(st: &Store, f: u32, g: u32) -> bool {
 }
 
 fn size(st: &Store, t: TermId) -> u32 {
-    st.terms[t as usize].size
+    st.terms[t as usize].kbo
 }
 
 fn sizes(st: &Store, args: &[TermId]) -> u32 {

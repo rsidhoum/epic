@@ -23,12 +23,18 @@
 //! Inferences are restricted by selection and an order (`crate::order`): a
 //! clause with negative literals resolves only on one of them, the
 //! heaviest; a clause without resolves and factors only on its maximal
-//! literals. Without selection (`nosel`), every clause resolves and factors
-//! on its maximal literals: on Horn rules whose head is the largest
-//! literal, that chains backward from the goal. This is complete
-//! (ordered resolution with selection), up to the weight bound. The
-//! given-clause loop takes the input clauses first, then in every nine picks the oldest clause once, the lightest
-//! negative clause four times, the lightest other clause four times.
+//! literals. With `head`, a clause whose positive literal is above and
+//! heavier than its other literals resolves on that literal alone instead,
+//! as Vampire's selections do: Horn rules whose head is the largest literal
+//! then compose, and the goal resolves with the rules. Without selection
+//! (`nosel`), every clause resolves and factors on its maximal literals: on
+//! Horn rules whose head is the largest literal, that chains backward from
+//! the goal. All this is complete (ordered resolution with selection), up
+//! to the weight bound. The given-clause loop takes the input clauses first,
+//! then in every nine picks the oldest clause once (`aN`: N times), the
+//! lightest negative clause four times, the lightest other clause four
+//! times; with `depth`, the oldest clause is the one fewest inference steps
+//! from the input, the lightest of those, as Vampire's age is.
 //! Forward subsumption against every kept clause, the last subsumers
 //! first. A new clause of at most six literals asks perfect discrimination
 //! trees of the kept clauses by two literals at once (one for a unit
@@ -107,6 +113,8 @@ struct Clause {
     definition: bool,
     /// The most primitive substitutions on a path of its derivation.
     guesses: u32,
+    /// Inference steps from the input on the longest path of its derivation.
+    depth: u32,
     origin: Origin,
     /// The epsilon terms it stands at, outer first, each with the variable
     /// it replaces (outer variables free in it), as `chain` takes them.
@@ -166,15 +174,35 @@ pub struct Options {
     pub max_weight: u32,
     /// Select a negative literal in each clause that has one.
     pub select: bool,
+    /// Unless a positive literal is greater and heavier than every other
+    /// one: then nothing is selected and the clause resolves on that literal
+    /// alone, as Vampire's complete selections do (greater by precedence
+    /// alone does not count, so that `p(X) | ~q(X)` consumes `q` facts).
+    pub head: bool,
     /// Reason about equality with its axioms, not natively.
     pub axioms: bool,
     /// Make lambda terms in the search (`abstraction`).
     pub pattern: bool,
+    /// Of every nine clauses given, this many are the oldest; the others
+    /// are the lightest, half of them with a negative literal.
+    pub age: u64,
+    /// The age picks take the shallowest clause (fewest inference steps
+    /// from the input), the lightest of them, instead of the oldest, as
+    /// Vampire's age does.
+    pub depth: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_weight: 1000, select: true, axioms: false, pattern: false }
+        Options {
+            max_weight: 1000,
+            select: true,
+            head: false,
+            axioms: false,
+            pattern: false,
+            age: 1,
+            depth: false,
+        }
     }
 }
 
@@ -230,6 +258,8 @@ pub struct Eres {
     units: FxHashMap<(SymId, bool), DTree>,
     inputs_left: VecDeque<u32>,
     fifo: VecDeque<u32>,
+    /// With `depth`, the oldest clause is the shallowest, then the lightest.
+    shallow: BinaryHeap<Reverse<(u32, u32, u32)>>,
     neg: BinaryHeap<Reverse<(u32, u32)>>,
     other: BinaryHeap<Reverse<(u32, u32)>>,
     picks: u64,
@@ -336,6 +366,7 @@ impl Eres {
             units: FxHashMap::default(),
             inputs_left: VecDeque::new(),
             fifo: VecDeque::new(),
+            shallow: BinaryHeap::new(),
             neg: BinaryHeap::new(),
             other: BinaryHeap::new(),
             picks: 0,
@@ -448,7 +479,16 @@ impl Eres {
         just: Option<Box<[Pair]>>,
     ) -> u32 {
         let weight = clause_weight(st, &lits);
-        let sel = if !self.opts.select {
+        // with `head`, a positive literal greater and heavier than every
+        // other one is the only maximal one: the clause resolves on it alone
+        let eq = self.eq_pred();
+        let head = self.opts.head
+            && lits.iter().enumerate().any(|(i, &x)| {
+                x.1 && lits.iter().enumerate().all(|(j, &y)| {
+                    j == i || crate::order::lit_gt(st, eq, x, y) && lit_weight(st, x.0) > lit_weight(st, y.0)
+                })
+            });
+        let sel = if !self.opts.select || head {
             NONE
         } else {
             lits.iter()
@@ -503,6 +543,7 @@ impl Eres {
             sel,
             definition: false,
             guesses: 0,
+            depth: 0,
             origin,
             own,
             ids,
@@ -522,9 +563,11 @@ impl Eres {
         for _ in 0..9 {
             let part = self.picks % 9;
             self.picks += 1;
-            let c = if part == 0 {
+            let c = if part < self.opts.age && self.opts.depth {
+                pop_live(&self.clauses, |q| q.pop().map(|r| r.0.2), &mut self.shallow)
+            } else if part < self.opts.age {
                 pop_live(&self.clauses, |q| q.pop_front(), &mut self.fifo)
-            } else if part <= 4 {
+            } else if part < self.opts.age + (9 - self.opts.age).div_ceil(2) {
                 pop_live(&self.clauses, |q| q.pop().map(|r| r.0.1), &mut self.neg)
             } else {
                 pop_live(&self.clauses, |q| q.pop().map(|r| r.0.1), &mut self.other)
@@ -807,6 +850,7 @@ impl Eres {
         let negative = lits.iter().all(|l| !l.1);
         let guesses = pv.iter().map(|p| self.clauses[p.0 as usize].guesses).max().unwrap_or(0);
         let guesses = guesses + self.guess as u32;
+        let depth = pv.iter().map(|p| self.clauses[p.0 as usize].depth).max().unwrap_or(0) + 1;
         let id = self.push(
             st,
             lits,
@@ -817,8 +861,13 @@ impl Eres {
             None,
         );
         self.clauses[id as usize].guesses = guesses;
+        self.clauses[id as usize].depth = depth;
         let w = self.clauses[id as usize].weight + GUESS_COST * guesses;
-        self.fifo.push_back(id);
+        if self.opts.depth {
+            self.shallow.push(Reverse((depth, w, id)));
+        } else {
+            self.fifo.push_back(id);
+        }
         if negative {
             self.neg.push(Reverse((w, id)));
         } else {

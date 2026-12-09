@@ -81,6 +81,7 @@ fn prove(mut args: Args) -> ExitCode {
         args.strategies = std::mem::take(&mut args.equality);
     }
     let mut st = Store::new();
+    st.def_weights = tptp::definition_weights(&statements);
     let problem = match Problem::new(name.clone(), statements, sorts, &mut st) {
         Ok(p) => p,
         Err(e) => return reject(&name, e),
