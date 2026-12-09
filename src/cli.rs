@@ -33,8 +33,6 @@ Strategies:
                           unit:vN     most distinct variables in a fact
                           unit:rN     lightest facts taken per oldest one (4)
                           unit:neg    derive negative facts too
-                          unit:size   take facts by derivation size first
-                          unit:lazy   subsumption only when a fact is taken
                           unit:axioms equality by its axioms
                           eres:wN     heaviest clause kept (1000)
                           eres:aN     oldest clauses given, of every nine (1)

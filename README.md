@@ -153,7 +153,13 @@ All but five of the proofs were checked within the time limit. KRS180+1 is
 left out: its listed status, Theorem, is wrong. The rating-0 problems were run
 with commit `f338b78` and the others with `240f8a6`.
 
-`tools/bench.py` runs the benchmark (Linux with systemd, and a copy of TPTP):
+With equality, under the same conditions, commit `eb351bb` proves 5329 of the
+10270 FOF and CNF problems that are theorems or unsatisfiable (51.9%), and 983
+of the 1084 of rating 0 (90.7%). Every proof passed the check. Of the 4941 not
+proved, 2086 ran out of memory.
+
+`tools/bench.py` runs the benchmark (Linux with systemd, and a copy of TPTP),
+with `--equality` for the problems with equality:
 
 ```
 tools/bench.py --tptp /path/to/TPTP-v10.0.0

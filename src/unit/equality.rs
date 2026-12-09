@@ -433,8 +433,7 @@ impl Units {
             self.stats.subsumed += 1;
             self.forget(before);
         } else {
-            let key = if self.opts.by_size { size.min(1 << 20) << 10 | w.min(1023) } else { w };
-            self.enqueue(Recipe::Fact(f), key);
+            self.enqueue(Recipe::Fact(f), w);
             self.stats.kept += 1;
         }
     }

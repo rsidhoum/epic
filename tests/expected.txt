@@ -60,7 +60,7 @@ pelletier/p45.p              Theorem
 pelletier/p46.p              Theorem
 empty-clause.p               Unsatisfiable
 lemma.p                      Theorem
-lattice-lemma.p Unsatisfiable
+lattice-lemma.p              Unsatisfiable
 orevkov.p                    Theorem
 cd.p                         Unsatisfiable        --strategies unit
 cd.p                         Unsatisfiable
@@ -78,11 +78,10 @@ unitdel.p                    Unsatisfiable        --strategies eres
 factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel
-cd.p                         Unsatisfiable        --strategies unit:size,unit:neg:w48:r8
+cd.p                         Unsatisfiable        --strategies unit:neg:w48:r8
 counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres
 counter.p                    Unsatisfiable        --strategies epsilon
-cd.p                         Unsatisfiable        --strategies unit:lazy
 cd.p                         GaveUp               --strategies unit:v1
 cd.p                         Unsatisfiable        --strategies unit:v2
 # native equality
@@ -92,6 +91,9 @@ equality.p                   Theorem              --strategies eres
 equality-congruence.p        Theorem              --strategies eres
 distinct-objects.p           Theorem              --strategies eres
 group.p                      Unsatisfiable        --strategies unit
+# Horn rules that must compose, and a definition rewritten away
+principia.p                  Unsatisfiable        --strategies eres:head:depth:a7
+principia.p                  Unsatisfiable
 ho-leibniz.p                 Theorem
 ho-bool.p                    Theorem
 ho-ext.p                     Theorem

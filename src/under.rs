@@ -35,20 +35,6 @@ pub fn vars_of(st: &Store, t: TermId, out: &mut Vec<u32>) {
     }
 }
 
-/// The weight of atom `a` (bank `b`) under the unifier: one for the
-/// predicate, and the weights of the arguments as the store weighs terms;
-/// anything above `limit` may be cut short.
-pub fn atom_weight_under(st: &Store, u: &Unifier, a: AtomId, b: u8, limit: u32) -> u32 {
-    let mut w = 1u32;
-    for &t in st.atoms[a as usize].args.iter() {
-        w = w.saturating_add(term_weight_under(st, u, t, b, limit));
-        if w > limit {
-            break;
-        }
-    }
-    w
-}
-
 fn mix(h: u64, x: u64) -> u64 {
     (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
@@ -77,9 +63,11 @@ pub fn ground_hash(st: &Store, t: TermId, memo: &mut Vec<u64>) -> u64 {
     h
 }
 
-/// The weight of literal `a` of sign `s` (bank `b`) under the unifier, as
-/// `atom_weight_under` gives it, and a hash of it up to the names of its
-/// variables (numbered in order of occurrence): variants hash alike.
+/// The weight of literal `a` of sign `s` (bank `b`) under the unifier (one
+/// for the predicate, and the weights of the arguments as the store weighs
+/// terms; anything above `limit` may be cut short), and a hash of it up to
+/// the names of its variables (numbered in order of occurrence): variants
+/// hash alike.
 #[allow(clippy::too_many_arguments)]
 pub fn canon_under(
     st: &Store,
@@ -145,32 +133,6 @@ pub fn canon_under(
         }
     }
     (w, h)
-}
-
-pub fn term_weight_under(st: &Store, u: &Unifier, t: TermId, b: u8, limit: u32) -> u32 {
-    let (t, b) = u.deref(st, t, b);
-    let info = &st.terms[t as usize];
-    if info.ground {
-        return info.weight;
-    }
-    match &info.node {
-        TermNode::Var(_) => 1,
-        TermNode::App(f, args) => {
-            if let SymKind::Eps(_) = st.syms[*f as usize].kind {
-                // as the store weighs an epsilon term: one over its largest argument
-                1 + args.iter().map(|&x| term_weight_under(st, u, x, b, limit)).max().unwrap_or(0)
-            } else {
-                let mut w = 1u32;
-                for &x in args.iter() {
-                    w = w.saturating_add(term_weight_under(st, u, x, b, limit));
-                    if w > limit {
-                        break;
-                    }
-                }
-                w
-            }
-        }
-    }
 }
 
 pub fn unify_atoms(st: &Store, u: &mut Unifier, a: AtomId, ba: u8, b: AtomId, bb: u8) -> bool {

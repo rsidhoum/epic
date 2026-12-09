@@ -117,8 +117,6 @@ impl Strategy {
                 (Kind::InstGen { axioms, .. }, _, None) if s == "axioms" => *axioms = true,
                 (Kind::Unit(o), _, None) => match s {
                     "neg" => o.negative = true,
-                    "size" => o.by_size = true,
-                    "lazy" => o.lazy = true,
                     "axioms" => o.axioms = true,
                     _ => return None,
                 },

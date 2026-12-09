@@ -41,7 +41,7 @@ use crate::rewrite::{Premise, closed_values};
 use crate::store::{AtomId, Store, SymId, TermId};
 use crate::strategy::{Saturate, Status};
 use crate::translate::Lifted;
-use crate::under::{MAX_SIZE, atom_weight_under, canon_under, resolve_atom, tree_size, unify_atoms, vars_of};
+use crate::under::{MAX_SIZE, canon_under, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
 use equality::Equality;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -158,25 +158,13 @@ pub struct Options {
     pub ratio: usize,
     /// Derive negative facts too (not only positive ones).
     pub negative: bool,
-    /// Pick by derivation size first, then weight (else by weight).
-    pub by_size: bool,
-    /// Check new facts for subsumption only when picked (not when derived).
-    pub lazy: bool,
     /// Reason about equality with its axioms, not natively.
     pub axioms: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options {
-            max_weight: 64,
-            max_vars: u32::MAX,
-            ratio: 4,
-            negative: false,
-            by_size: false,
-            lazy: false,
-            axioms: false,
-        }
+        Options { max_weight: 64, max_vars: u32::MAX, ratio: 4, negative: false, axioms: false }
     }
 }
 
@@ -432,7 +420,7 @@ impl Units {
         let (a, s) = self.rules[r as usize].lits[res as usize];
         // an instance of an active fact: dropped before it is built, and
         // not counted as a pick (it was not checked when derived)
-        if !self.opts.lazy {
+        {
             let pred = st.atoms[a as usize].pred;
             let Units { gens, facts, u, .. } = self;
             if let Some(dt) = gens.get_mut(&(pred, s)) {
@@ -734,11 +722,9 @@ impl Units {
             }
         }
         self.index.entry((pred, v)).or_insert_with(Index::new).insert(&fp, g);
-        if !self.opts.lazy {
-            self.u.reset_banks(&[self.facts[g as usize].nvars as usize]);
-            let (_, h) = canon_under(st, &self.u, a, v, 0, u32::MAX, &mut self.ghash, &mut self.hvars);
-            self.seen.insert(h);
-        }
+        self.u.reset_banks(&[self.facts[g as usize].nvars as usize]);
+        let (_, h) = canon_under(st, &self.u, a, v, 0, u32::MAX, &mut self.ghash, &mut self.hvars);
+        self.seen.insert(h);
         self.gens.entry((pred, v)).or_insert_with(PDTree::new).insert(st, &st.atoms[a as usize].args, g);
         if let Some([x, y]) = self.sides(st, a) {
             let swapped = [y, x];
@@ -873,11 +859,8 @@ impl Units {
             return true;
         };
         let (a, s) = self.rules[r as usize].lits[p];
-        let (w, h) = if self.opts.lazy && self.opts.max_vars == u32::MAX {
-            (atom_weight_under(st, &self.u, a, 0, self.opts.max_weight), 0)
-        } else {
-            canon_under(st, &self.u, a, s, 0, self.opts.max_weight, &mut self.ghash, &mut self.hvars)
-        };
+        let (w, h) =
+            canon_under(st, &self.u, a, s, 0, self.opts.max_weight, &mut self.ghash, &mut self.hvars);
         if w > self.opts.max_weight || self.hvars.len() as u32 > self.opts.max_vars {
             self.stats.heavy += 1;
             return false;
@@ -886,7 +869,7 @@ impl Units {
         let pred = st.atoms[a as usize].pred;
         // a variant of an active fact: dropped (an instance of one is
         // dropped when picked, before it is built)
-        if !self.opts.lazy && self.seen.contains(&h) {
+        if self.seen.contains(&h) {
             self.stats.variants += 1;
             return false;
         }
@@ -914,7 +897,7 @@ impl Units {
         }
         // with equality, a variant of one that waits is dropped as well: the
         // rules made by rewriting others repeat many steps
-        if self.eq.is_some() && !self.opts.lazy && !self.seen.insert(h) {
+        if self.eq.is_some() && !self.seen.insert(h) {
             self.stats.variants += 1;
             return false;
         }
@@ -926,8 +909,7 @@ impl Units {
         let sizes =
             prem.iter().filter(|p| p.1 != REFLEXIVITY).map(|p| self.facts[(p.1 & !SWAPPED) as usize].size);
         let size = 1 + sizes.sum::<u32>();
-        let key = if self.opts.by_size { size.min(1 << 20) << 10 | w.min(1023) } else { w };
-        self.enqueue(Recipe::Step { rule: r, res: p as u32, size, start: rstart }, key);
+        self.enqueue(Recipe::Step { rule: r, res: p as u32, size, start: rstart }, w);
         self.stats.kept += 1;
         false
     }
