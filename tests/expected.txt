@@ -8,7 +8,8 @@ distinct-objects.p           Theorem
 epr.p                        Unsatisfiable
 epr-sat.p                    GaveUp               --strategies fifo
 epr-countersat.p             GaveUp
-epr-countersat-eq.p          GaveUp
+epr-countersat-eq.p          GaveUp               --strategies fifo,cost,eres,eres:nosel,unit:neg,unit:r16,unit:neg:axioms
+epr-countersat-eq.p          Timeout              -t 2
 eps-alpha.p                  Theorem
 eps-critical.p               Theorem
 eps-intensional.p            GaveUp

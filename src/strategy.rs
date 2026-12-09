@@ -45,6 +45,14 @@ pub trait Search<'a> {
 pub const DEFAULT: [&str; 8] =
     ["fifo", "cost", "eres", "eres:nosel", "unit:w32:r8", "unit:neg", "unit:r16", "unit:v5"];
 
+/// Those for problems with equality. Equality is native in most of them;
+/// with its axioms, `cost` and `unit:neg` prove in a fraction of a second
+/// problems that take the others more than ten seconds. On problems with
+/// equality, `unit:w32:r8` and `unit:v5` add little to `unit:neg` and
+/// `unit:r16`.
+pub const EQUALITY: [&str; 8] =
+    ["fifo", "cost", "eres", "eres:nosel", "unit:neg", "unit:r16", "cost:axioms", "unit:neg:axioms"];
+
 /// Those for higher-order problems.
 pub const HIGHER_ORDER: [&str; 8] = [
     "cost",

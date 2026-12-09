@@ -47,6 +47,9 @@ Strategies:
                         default, also called epsilon:
                           fifo,cost,eres,eres:nosel,unit:w32:r8,unit:neg,
                           unit:r16,unit:v5
+                        for problems with equality:
+                          fifo,cost,eres,eres:nosel,unit:neg,unit:r16,
+                          cost:axioms,unit:neg:axioms
                         and for higher-order problems:
                           cost,fifo:lam,fifo:noext,eres,eres:lam:pattern,
                           eres:lam:noext,unit:w32:r8,unit:neg
@@ -73,6 +76,7 @@ pub struct Args {
     /// The strategies run side by side, and those for a higher-order
     /// problem.
     pub strategies: Vec<Strategy>,
+    pub equality: Vec<Strategy>,
     pub higher_order: Vec<Strategy>,
     /// Relative share of the time of each strategy (default: equal).
     pub shares: Vec<f64>,
@@ -103,6 +107,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         trace: false,
         print_tptp: false,
         strategies: Vec::new(),
+        equality: Vec::new(),
         higher_order: Vec::new(),
         shares: Vec::new(),
         cores: 0,
@@ -140,6 +145,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         return Err("the time limit must not be negative".into());
     }
     a.strategies = parse_strategies(&strategies, &strategy::DEFAULT)?;
+    a.equality = parse_strategies(&strategies, &strategy::EQUALITY)?;
     a.higher_order = parse_strategies(&strategies, &strategy::HIGHER_ORDER)?;
     if a.cores == 0 {
         a.cores = std::thread::available_parallelism().map_or(1, |n| n.get());

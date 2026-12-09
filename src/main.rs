@@ -77,6 +77,8 @@ fn prove(mut args: Args) -> ExitCode {
     }
     if sorts.is_some() {
         args.strategies = std::mem::take(&mut args.higher_order);
+    } else if tptp::uses_equality(&statements) {
+        args.strategies = std::mem::take(&mut args.equality);
     }
     let mut st = Store::new();
     let problem = match Problem::new(name.clone(), statements, sorts, &mut st) {

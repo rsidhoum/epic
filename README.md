@@ -57,7 +57,8 @@ term `t`, say what an epsilon term means. The problem is proved when finitely
 many of them make the set propositionally unsatisfiable.
 
 **Strategies.** They differ in how they find the critical formulas. By default
-eight run side by side, and the first proof wins.
+eight run side by side, and the first proof wins. Problems with equality and
+higher-order problems have eight of their own.
 
 | Strategy | |
 |---|---|
@@ -77,7 +78,9 @@ makes true, and keep the model consistent with equality (Inst-Gen-Eq). Such a st
 `a != b | ~ p(a) | p(b)`: clauses without variables that are valid in logic
 with equality, each checked by congruence closure. A strategy named with
 `:axioms`, as in `fifo:axioms`, instead treats equality as an ordinary predicate
-with its axioms, which epic adds.
+with its axioms, which epic adds. Some problems are much easier that way: the
+eight strategies for problems with equality include `cost:axioms` and
+`unit:neg:axioms`.
 
 **Higher-order logic** is encoded in first-order logic. An application `F @ X`
 of a variable becomes `ap(F,X)`, or `holds(ap(F,X))` as a formula, and a lambda
