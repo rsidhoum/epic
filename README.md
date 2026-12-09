@@ -191,5 +191,5 @@ in other calculi and read their proofs back as critical formulas.
 
 ## Licence
 
-[CeCILL](https://cecill.info/) 2.1, a free software licence compatible with
+[CeCILL](https://cecill.info/) 2.1 (see `LICENSE`), a free software licence compatible with
 the GNU GPL.
