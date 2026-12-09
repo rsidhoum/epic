@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Benchmark epic on the equality-free FOF and CNF theorems of TPTP whose
-rating is above 0 (by default). Ctrl-C any time: the same command resumes.
+"""Benchmark εpic on the TPTP library: the problems that are theorems or
+unsatisfiable, in first-order logic (FOF and CNF) or in higher-order logic
+(THF without type variables). Ctrl-C any time: the same command resumes.
 
-  tools/bench.py                         all of them, 10 s each, epsilon preset
+  tools/bench.py                         first-order, 10 s each
+  tools/bench.py --equality no           only the problems without equality
+  tools/bench.py --logic thf             the higher-order problems
   tools/bench.py --max-rating 0.3        only the easier ones
   tools/bench.py -t 30 --limit 100       30 s each, 100 problems evenly spread
-  tools/bench.py --equality              the problems with equality instead
+  tools/bench.py --strategies eres,unit  these strategies, not epic's choice
   tools/bench.py --list                  count the problems, run nothing
 
 The TPTP library is at --tptp, or $TPTP. Each problem runs in its own systemd
@@ -33,20 +36,33 @@ def header(path):
                 rating = float(m.group(1)) if m else None
             elif line.startswith("% SPC"):
                 return line.split(":", 1)[1].strip(), rating
-            elif line.startswith(("fof(", "cnf(", "include(")):
+            elif line.startswith(("fof(", "cnf(", "thf(", "include(")):
                 break
     return None, None
 
 
+def spc_class(row):
+    """The class of a result row: the form, status and fragment of its SPC."""
+    return "_".join(row["spc"].split("_")[:3])
+
+
 def problems(a):
+    """The problems selected, as (path, SPC, rating), by rating then name."""
+    if a.logic == "thf":
+        form = r"\d\^\d"  # the file names of THF problems
+        eq = {"any": "(EQU|NEQ)", "yes": "EQU", "no": "NEQ"}[a.equality]
+        spc_re = rf"TH0_(THM|UNS|CAX)_{eq}"
+    else:
+        form = r"\d[-+]\d"  # CNF (-) and FOF (+)
+        # SEQ, PEQ: some equality, only equality
+        eq = {"any": "(NEQ|SEQ|PEQ)", "yes": "(SEQ|PEQ)", "no": "NEQ"}[a.equality]
+        spc_re = rf"(FOF|CNF)_(THM|UNS|CAX)_(RFO|EPR)_{eq}"
     out = []
-    eq = "[SP]EQ" if a.equality else "NEQ"  # SEQ, PEQ: some, only equality
     for p in sorted((a.tptp / "Problems").glob("*/*.p")):
-        if not re.search(r"\d[-+]\d", p.name):  # CNF (-) or FOF (+)
+        if not re.search(form, p.name):
             continue
         spc, r = header(p)
-        if spc and r is not None and re.match(rf"(FOF|CNF)_(THM|UNS|CAX)_(RFO|EPR)_{eq}", spc) \
-                and a.min_rating <= r <= a.max_rating:
+        if spc and r is not None and re.match(spc_re, spc) and a.min_rating <= r <= a.max_rating:
             out.append((p, spc, r))
     out.sort(key=lambda x: (x[2], x[0].name))
     if a.limit and a.limit < len(out):
@@ -55,9 +71,14 @@ def problems(a):
 
 
 def run(a, epic, out, p):
-    cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={a.mem}", "-p", "MemorySwapMax=0",
-           str(epic), "-t", str(a.time), *([] if a.proofs else ["--no-proof"]), "-v", "--strategies", a.strategies,
-           "--tptp-root", str(a.tptp), str(p)]
+    """Run one problem; its exit code, status, time, winning strategy and proof check."""
+    cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={a.mem}", "-p", "MemorySwapMax=0"]
+    cmd += [str(epic), "-t", str(a.time), "-v", "--tptp-root", str(a.tptp)]
+    if not a.proofs:
+        cmd.append("--no-proof")
+    if a.strategies:
+        cmd += ["--strategies", a.strategies]
+    cmd.append(str(p))
     log = out / "out" / (p.stem + ".out")
     t = time.time()
     with open(log, "w") as f:
@@ -77,6 +98,7 @@ def run(a, epic, out, p):
 
 
 def summary(rows, out):
+    """Print the counts by rating and class, and what needs a look."""
     rows = list(rows)
     if not rows:
         return
@@ -99,7 +121,7 @@ def summary(rows, out):
         return f"{(lo + 1) / 100:.2f}-{min(lo + 10, 99) / 100:.2f}"
 
     table("rating", bucket)
-    table("class", lambda r: "_".join(r["spc"].split("_")[:3]))
+    table("class", spc_class)
     print("status:  ", ", ".join(f"{k} {v}" for k, v in Counter(r["status"] for r in rows).most_common()))
     print("first:   ", ", ".join(f"{k} {v}" for k, v in Counter(r["strategy"] for r in good).most_common()))
     print("within:  ", ", ".join(f"{t} s {sum(float(r['wall']) <= t for r in good)}" for t in (0.1, 1, 2, 5, 10)))
@@ -115,12 +137,16 @@ def summary(rows, out):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-t", "--time", type=int, default=10, help="seconds per problem (10)")
-    ap.add_argument("-j", "--jobs", type=int, default=1, help="problems at a time (1: the preset already uses 8 threads)")
+    ap.add_argument("-j", "--jobs", type=int, default=1,
+                    help="problems at a time (1: epic already runs its strategies on several threads)")
     ap.add_argument("--mem", default="4G", help="memory cap per problem (4G)")
-    ap.add_argument("--strategies", default="epsilon", help="as for epic (epsilon)")
-    ap.add_argument("--min-rating", type=float, default=0.01)
-    ap.add_argument("--max-rating", type=float, default=1.0)
-    ap.add_argument("--equality", action="store_true", help="the problems with equality instead")
+    ap.add_argument("--strategies", help="as for epic (default: those epic chooses for each problem)")
+    ap.add_argument("--logic", choices=["fof", "thf"], default="fof",
+                    help="first-order (FOF and CNF) or higher-order problems (fof)")
+    ap.add_argument("--equality", choices=["any", "yes", "no"], default="any",
+                    help="only the problems with equality, or without (any)")
+    ap.add_argument("--min-rating", type=float, default=0.0, help="lowest TPTP rating (0)")
+    ap.add_argument("--max-rating", type=float, default=1.0, help="highest TPTP rating (1)")
     ap.add_argument("--limit", type=int, help="only this many, evenly spread over the ratings")
     ap.add_argument("--out", type=Path, help="results folder")
     ap.add_argument("--tptp", type=Path, default=os.environ.get("TPTP"), help="the TPTP library (default $TPTP)")
@@ -132,14 +158,24 @@ def main():
         ap.error("no TPTP library: give --tptp DIR, or set TPTP")
     ps = problems(a)
     if a.list:
-        for k, v in sorted(Counter("_".join(s.split("_")[:3]) for _, s, _ in ps).items()):
+        for k, v in sorted(Counter(spc_class({"spc": s}) for _, s, _ in ps).items()):
             print(f"{k:<14}{v:>6}")
         print(f"{'total':<14}{len(ps):>6}   (at most {len(ps) * a.time / a.jobs / 3600:.1f} h)")
         return
 
-    git = lambda *x: subprocess.run(["git", "-C", str(REPO), *x], capture_output=True, text=True).stdout.strip()
+    def git(*x):
+        return subprocess.run(["git", "-C", str(REPO), *x], capture_output=True, text=True).stdout.strip()
+
+    # the folder is named after everything that decides the results, so that
+    # the same command finds its results again
     commit = git("rev-parse", "--short", "HEAD") + ("-dirty" if git("status", "--porcelain", "src") else "")
-    name = f"{commit}-{a.strategies.replace(',', '_').replace(':', '-')}-{a.time}s-{a.mem}-j{a.jobs}{'-eq' if a.equality else ''}{'-proofs' if a.proofs else ''}"
+    selection = a.logic + {"any": "", "yes": "-eq", "no": "-noeq"}[a.equality]
+    if (a.min_rating, a.max_rating) != (0.0, 1.0):
+        selection += f"-r{a.min_rating:g}-{a.max_rating:g}"
+    if a.limit:
+        selection += f"-n{a.limit}"
+    strategies = a.strategies.replace(",", "_").replace(":", "-") if a.strategies else "default"
+    name = f"{commit}-{selection}-{strategies}-{a.time}s-{a.mem}-j{a.jobs}{'-proofs' if a.proofs else ''}"
     out = (a.out or REPO / "bench-results" / name).resolve()
     (out / "out").mkdir(parents=True, exist_ok=True)
     epic = out / "epic"  # a copy: rebuilding meanwhile changes nothing
@@ -174,7 +210,8 @@ def main():
             f.flush()
             k = sum(q.stem in done for q, _, _ in ps)
             g = sum(done[q.stem]["status"] in GOOD for q, _, _ in ps if q.stem in done)
-            print(f"[{k}/{len(ps)}] {g} proved  {p.stem:<16} {rating:.2f}  {status:<14} {wall:5.1f} s  {strat}", flush=True)
+            print(f"[{k}/{len(ps)}] {g} proved  {p.stem:<16} {rating:.2f}  {status:<14} {wall:5.1f} s  {strat}",
+                  flush=True)
 
     with ThreadPoolExecutor(a.jobs) as ex:
         fs = [ex.submit(one, x) for x in todo]
