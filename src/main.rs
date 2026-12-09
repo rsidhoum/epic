@@ -1,4 +1,4 @@
-//! epic: a theorem prover for first-order and higher-order logic, based on
+//! εpic: a theorem prover for first-order and higher-order logic, based on
 //! the epsilon calculus.
 //!
 //! The input (TPTP FOF or CNF, or THF, which is first encoded in first-order

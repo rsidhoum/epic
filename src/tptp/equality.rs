@@ -4,7 +4,7 @@ use super::{PForm, PTerm, Role, Statement, show_formula};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
-/// The `file` of the equality axioms that epic adds: a proof cites them as
+/// The `file` of the equality axioms that εpic adds: a proof cites them as
 /// `introduced(theory(equality),[])`.
 pub const EQUALITY_AXIOMS: &str = "equality axioms";
 

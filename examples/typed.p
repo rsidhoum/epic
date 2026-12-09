@@ -1,4 +1,4 @@
-% Many-sorted (TFF) input
+% Many-sorted (TFF) input, which εpic does not read: Inappropriate
 tff(s_type, type, s: $tType).
 tff(t_type, type, t: $tType).
 tff(c_type, type, c: s).

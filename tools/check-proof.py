@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Check a TSTP proof printed by epic, step by step, with another prover.
+"""Check a TSTP proof printed by εpic, step by step, with another prover.
 
     tools/check-proof.py [options] PROBLEM [PROOF]
 
-PROOF is epic's output for PROBLEM (a file, or `-` for stdin); without it,
-epic is run on PROBLEM. The derivation must be a list of annotated
+PROOF is εpic's output for PROBLEM (a file, or `-` for stdin); without it,
+εpic is run on PROBLEM. The derivation must be a list of annotated
 formulas from the problem's formulas to `$false`:
 
 - structure: names are unique, parents come first, every formula is used
@@ -14,7 +14,7 @@ formulas from the problem's formulas to `$false`:
 - a step of status `thm` must follow from its parents, and one of status
   `cth` must contradict them (checked by the prover);
 - `introduced(tautology)` must be valid (checked by the prover);
-- `introduced(theory(equality))`, an equality axiom epic added, must be
+- `introduced(theory(equality))`, an equality axiom εpic added, must be
   valid in logic with equality (checked by the prover, which has it);
 - a Skolemization and a definition must introduce a symbol that occurs
   nowhere before them, nor in the problem, in the form the TPTP derivation
@@ -324,7 +324,7 @@ def check(proof_text, problem, prover, jobs, minimal, verbose, structure=False):
             tasks.append((f"{name}: tautology", [], form))
             continue
         if kind == "introduced" and rule == "theory(equality)":
-            # an equality axiom epic added: valid in logic with equality
+            # an equality axiom εpic added: valid in logic with equality
             tasks.append((f"{name}: equality axiom", [], form))
             continue
         if kind == "introduced" and rule == "definition":

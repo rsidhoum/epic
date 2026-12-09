@@ -2,7 +2,7 @@
 name = "epic"
 version = "0.1.0"
 edition = "2024"
-description = "A first-order theorem prover based on the epsilon calculus"
+description = "An automated theorem prover for first-order logic based on Hilbert's epsilon calculus"
 license = "CECILL-2.1"
 readme = "README.md"
 

@@ -1,5 +1,5 @@
 # file                       expected SZS status   [options]
-# Every Theorem/Unsatisfiable answer must also carry an RUP-checked refutation.
+# Every Theorem or Unsatisfiable answer must also carry a checked refutation.
 alpha.p                      Theorem
 chain.p                      Theorem
 clauses.p                    Unsatisfiable
@@ -68,7 +68,7 @@ nonunit.p                    GaveUp               --strategies unit
 nonunit.p                    Unsatisfiable        --strategies fifo,cost
 clauses.p                    Unsatisfiable        --strategies unit
 drinker.p                    Theorem              --strategies unit
-# eres: epsilon resolution on clauses (ordered, with selection).
+# one strategy at a time
 cd.p                         Unsatisfiable        --strategies eres
 nonunit.p                    Unsatisfiable        --strategies eres
 clauses.p                    Unsatisfiable        --strategies eres
@@ -81,7 +81,7 @@ planning.p                   Unsatisfiable        --strategies eres:nosel
 cd.p                         Unsatisfiable        --strategies unit:neg:w48:r8
 counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres
-counter.p                    Unsatisfiable        --strategies epsilon
+counter.p                    Unsatisfiable        --strategies default
 cd.p                         GaveUp               --strategies unit:v1
 cd.p                         Unsatisfiable        --strategies unit:v2
 # native equality

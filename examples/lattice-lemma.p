@@ -1,8 +1,7 @@
 % x v (x v y) = x v y in a lattice-ordered group: only associativity and
 % idempotence of v are needed; the other axioms make the model wander.
-% With --strategies mix --lemma-terms, resolution derives the unit lemma
-% j(j(X,X),Y) = j(X,Y), which gets epsilon terms of its own, and two of
-% their critical formulas are in the certificate.
+% A proof derives the unit equation j(j(X,X),Y) = j(X,Y) and uses it
+% twice.
 cnf(left_identity, axiom, t(e,X) = X).
 cnf(left_inverse, axiom, t(i(X),X) = e).
 cnf(t_assoc, axiom, t(t(X,Y),Z) = t(X,t(Y,Z))).

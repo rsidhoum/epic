@@ -1,5 +1,5 @@
-% Satisfiable function-free clauses: d does not reach a. Inst-Gen on the
-% clauses (epr) saturates, and epic answers Satisfiable.
+% Satisfiable function-free clauses: d does not reach a. `fifo` saturates and
+% εpic gives up: it never answers Satisfiable.
 cnf(base, axiom, ~e(X,Y) | r(X,Y)).
 cnf(step, axiom, ~e(X,Y) | ~r(Y,Z) | r(X,Z)).
 cnf(choice, axiom, e(a,b) | e(a,c)).

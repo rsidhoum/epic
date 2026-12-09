@@ -47,7 +47,7 @@ Strategies:
                           NAME:noext  no extensionality
                           eres:pattern
                                       make lambda terms that unify
-                        default, also called epsilon:
+                        by default (`default` in a list stands for them):
                           fifo,cost,eres,eres:nosel,unit:w32:r8,unit:neg,
                           unit:r16,unit:v5
                         for problems with equality:
@@ -117,7 +117,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         instgen: instgen::Options { batch: 2048, max_weight: 400, age_ratio: 1, cheapest_first: false },
     };
     let mut file = None;
-    let mut strategies = "epsilon".to_string();
+    let mut strategies = "default".to_string();
     let mut args = args;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -161,9 +161,9 @@ fn parse_value<T: FromStr>(option: &str, value: &str) -> Result<T, String> {
     value.parse().map_err(|_| format!("{option}: bad value {value}"))
 }
 
-/// The strategies of a list, where `epsilon` stands for `default`.
+/// The strategies of a list, where `default` stands for those of `default`.
 fn parse_strategies(list: &str, default: &[&str]) -> Result<Vec<Strategy>, String> {
     let names =
-        list.split(',').flat_map(|name| if name == "epsilon" { default.to_vec() } else { vec![name] });
+        list.split(',').flat_map(|name| if name == "default" { default.to_vec() } else { vec![name] });
     names.map(|name| Strategy::parse(name).ok_or_else(|| format!("unknown strategy {name}"))).collect()
 }
