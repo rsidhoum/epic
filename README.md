@@ -1,8 +1,8 @@
-# epic
+# εpic
 
-`epic` is an automated theorem prover for first-order and higher-order logic,
-based on Hilbert's **epsilon calculus**. It reads TPTP problems (FOF, CNF, and
-THF without type variables) and prints TSTP proofs.
+εpic (the command is `epic`) is an automated theorem prover for first-order
+and higher-order logic, based on Hilbert's **epsilon calculus**. It reads TPTP
+problems (FOF, CNF, and THF without type variables) and prints TSTP proofs.
 
 It removes quantifiers with epsilon terms, then looks for **critical formulas**
 `A(t) => A(eps x. A)` that make the problem propositionally unsatisfiable. So
@@ -151,9 +151,9 @@ an Intel i5-13600H.
 
 All but five of the proofs were checked within the time limit. KRS180+1 is
 left out: its listed status, Theorem, is wrong. The rating-0 problems were run
-with commit `f338b78` and the others with `240f8a6`.
+with commit `3b7f8cf` and the others with `377dd8d`.
 
-With equality, under the same conditions, commit `eb351bb` proves 5329 of the
+With equality, under the same conditions, commit `c44defb` proves 5329 of the
 10270 FOF and CNF problems that are theorems or unsatisfiable (51.9%), and 983
 of the 1084 of rating 0 (90.7%). Every proof passed the check. Of the 4941 not
 proved, 2086 ran out of memory.

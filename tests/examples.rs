@@ -1,6 +1,6 @@
 //! Runs the prover on every problem of `examples/` and compares the SZS
-//! status with `tests/expected.txt` (further columns there are options). A proof must be a TSTP derivation
-//! whose refutation the RUP checker accepted.
+//! status with `tests/expected.txt` (further columns there are options). A
+//! proof must be a TSTP derivation whose refutation the RUP checker accepted.
 
 use std::path::Path;
 use std::process::Command;

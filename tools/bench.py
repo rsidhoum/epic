@@ -8,8 +8,9 @@ rating is above 0 (by default). Ctrl-C any time: the same command resumes.
   tools/bench.py --equality              the problems with equality instead
   tools/bench.py --list                  count the problems, run nothing
 
-The TPTP library is at --tptp, or $TPTP. Each problem runs in its own systemd scope capped at --mem. Results go to
-bench-results/<settings>/: results.csv, and one output file per problem.
+The TPTP library is at --tptp, or $TPTP. Each problem runs in its own systemd
+scope capped at --mem. Results go to bench-results/<settings>/: results.csv,
+and one output file per problem.
 """
 import argparse, csv, os, re, shutil, subprocess, sys, threading, time
 from collections import Counter
