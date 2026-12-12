@@ -148,6 +148,10 @@ pub struct Store {
     /// sets one in its own copy (`crate::order::Settings`); by default,
     /// by arity, then by id.
     pub precedence: Option<crate::order::Precedence>,
+    /// The order on terms is the lexicographic path order, if a strategy
+    /// takes it in its own copy (`crate::order::Settings`); by default,
+    /// the Knuth-Bendix order.
+    pub lpo: bool,
 }
 
 impl Store {

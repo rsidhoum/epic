@@ -435,6 +435,13 @@ precedence.p                 Unsatisfiable        --strategies unit:prec=arity-g
 precedence.p                 Unsatisfiable        --strategies fifo:prec=rare+eps-const
 drinker.p                    Theorem              --strategies eres:prec=common-eps+goal
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:prec=occ+eps
+# the lexicographic path order (lpo): distributivity in lpo.p is oriented
+# from left to right, and the goal's t(a,p(c,b)) is distributed
+lpo.p                        Unsatisfiable        --strategies eres:lpo
+lpo.p                        Unsatisfiable        --strategies unit:lpo
+lpo.p                        Unsatisfiable        --strategies fifo:lpo:prec=revocc
+principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:lpo
+drinker.p                    Theorem              --strategies eres:lpo:s1
 # a strategy with a time (NAME@SECONDS) stops after it, and the next one of
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1

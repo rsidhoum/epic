@@ -94,6 +94,11 @@ Strategies:
                                       goal), eps (epsilon symbols),
                                       const (constants), as in
                                       prec=rare+goal-eps
+                          NAME:lpo    the lexicographic path order on
+                                      terms, with the precedence of
+                                      prec=, instead of the
+                                      Knuth-Bendix order: the weights
+                                      then play no part
                         in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality

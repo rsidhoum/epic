@@ -13,12 +13,18 @@
 //! its own copy of the store. Every weight stays at least 1, the weight of
 //! a variable, so the order stays a simplification order whatever the
 //! precedence: rewriting by it terminates.
+//!
+//! A strategy may also take the lexicographic path order (LPO) instead,
+//! with its precedence (`lpo`): the weights then play no part. It is a
+//! simplification order too, for any total precedence.
 
 use crate::clausify::Lit;
 use crate::problem::{Problem, Using};
 use crate::store::{AtomId, FId, FNode, Store, SymId, SymKind, TermId, TermNode};
 use crate::strategy::setting;
 use crate::tptp;
+use crate::under::vars_of;
+use rustc_hash::FxHashMap;
 
 /// Add `d` to the count of every variable occurrence of `t`.
 fn count_vars(st: &Store, t: TermId, d: i32, cnt: &mut Vec<(u32, i32)>) {
@@ -69,6 +75,9 @@ fn covers(st: &Store, xs: &[TermId], ys: &[TermId]) -> bool {
 
 /// `s > t` in the order on terms.
 pub fn term_gt(st: &Store, s: TermId, t: TermId) -> bool {
+    if st.lpo {
+        return Lpo { st, memo: FxHashMap::default() }.gt(s, t);
+    }
     if s == t || size(st, s) < size(st, t) || !covers(st, &[s], &[t]) {
         return false;
     }
@@ -89,12 +98,76 @@ pub fn term_gt(st: &Store, s: TermId, t: TermId) -> bool {
     }
 }
 
+/// The lexicographic path order: `s > t` if an argument of `s` is `t` or
+/// above it; or if `s` is above every argument of `t` and its symbol is
+/// above that of `t`, or both have the same symbol and the arguments of
+/// `s` are above those of `t` in lexicographic order. A variable is below
+/// every other term that has it. Terms are shared, and their trees may be
+/// much larger than the store has of them: the answers for pairs of
+/// subterms are kept, so that each pair is compared once.
+struct Lpo<'a> {
+    st: &'a Store,
+    memo: FxHashMap<(TermId, TermId), bool>,
+}
+
+impl Lpo<'_> {
+    fn gt(&mut self, s: TermId, t: TermId) -> bool {
+        let st = self.st;
+        if s == t {
+            return false;
+        }
+        let (TermNode::App(f, xs), TermNode::App(g, ys)) =
+            (&st.terms[s as usize].node, &st.terms[t as usize].node)
+        else {
+            return st.is_var(t).is_some_and(|v| st.has_var(s, v));
+        };
+        if let Some(&r) = self.memo.get(&(s, t)) {
+            return r;
+        }
+        let r = if f == g {
+            // the first argument that differs decides; those before it are
+            // below s, and none of them nor it is t or above it
+            let i = xs.iter().zip(ys.iter()).position(|(x, y)| x != y).unwrap_or(xs.len());
+            if i < xs.len() && self.gt(xs[i], ys[i]) {
+                ys[i + 1..].iter().all(|&y| self.gt(s, y))
+            } else {
+                xs.iter().skip(i + 1).any(|&x| x == t || self.gt(x, t))
+            }
+        } else if prec_gt(st, *f, *g) {
+            // an argument of s at or above t would make s above all of t's
+            ys.iter().all(|&y| self.gt(s, y))
+        } else {
+            xs.iter().any(|&x| x == t || self.gt(x, t))
+        };
+        self.memo.insert((s, t), r);
+        r
+    }
+}
+
+/// Does every variable of `t` occur in `args`?
+fn vars_within(st: &Store, args: &[TermId], t: TermId) -> bool {
+    let mut vs = Vec::new();
+    vars_of(st, t, &mut vs);
+    vs.iter().all(|&v| args.iter().any(|&a| st.has_var(a, v)))
+}
+
 /// `a > b` in the order on atoms.
 pub fn atom_gt(st: &Store, a: AtomId, b: AtomId) -> bool {
     if a == b {
         return false;
     }
     let (x, y) = (&st.atoms[a as usize], &st.atoms[b as usize]);
+    if st.lpo {
+        // as Vampire's: by predicate, then the arguments in lexicographic
+        // order (an atom is never inside another)
+        if x.pred != y.pred {
+            return prec_gt(st, x.pred, y.pred);
+        }
+        return match x.args.iter().zip(y.args.iter()).find(|(s, t)| s != t) {
+            Some((&s, &t)) => term_gt(st, s, t),
+            None => false,
+        };
+    }
     if !covers(st, &x.args, &y.args) {
         return false;
     }
@@ -122,7 +195,10 @@ fn member_gt(st: &Store, x: Member, y: Member) -> bool {
     match (x, y) {
         (Member::Term(s), Member::Term(t)) => term_gt(st, s, t),
         (Member::Atom(a), Member::Atom(b)) => atom_gt(st, a, b),
-        // an atom as a term whose symbol is above every function
+        // an atom as a term whose symbol is above every function: in the
+        // LPO, above every term whose variables it has, below none
+        (Member::Atom(a), Member::Term(t)) if st.lpo => vars_within(st, &st.atoms[a as usize].args, t),
+        (Member::Term(_), Member::Atom(_)) if st.lpo => false,
         (Member::Atom(a), Member::Term(t)) => {
             let args = &st.atoms[a as usize].args;
             covers(st, args, &[t]) && atom_size(st, a) >= size(st, t)
@@ -278,6 +354,9 @@ fn classes(st: &Store, moves: &Moves, f: SymId, goal: bool) -> u64 {
 /// The order on terms of a strategy, as its settings give it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
+    /// The lexicographic path order instead of the Knuth-Bendix order
+    /// (`lpo`).
+    lpo: bool,
     scheme: Scheme,
     /// The weight of the constants of the input (`kwcN`), 0 if the scheme
     /// gives it.
@@ -293,6 +372,10 @@ pub struct Settings {
 impl Settings {
     /// Read one setting; false if it is not one of the order.
     pub fn set(&mut self, s: &str) -> bool {
+        if s == "lpo" {
+            self.lpo = true;
+            return true;
+        }
         if let Some(text) = s.strip_prefix("prec=") {
             return self.set_precedence(text);
         }
@@ -348,6 +431,9 @@ impl Settings {
     /// The settings that differ from the default, as `set` reads them.
     pub fn settings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.lpo {
+            out.push("lpo".to_string());
+        }
         if let Some(x) = SCHEMES.iter().find(|x| x.0 == self.scheme) {
             out.push(format!("kw={}", x.1));
         }
@@ -370,12 +456,13 @@ impl Settings {
         out
     }
 
-    /// Give the symbols of `st`, a strategy's own store, the weights and
-    /// the precedence of these settings, from the input formulas that the
-    /// strategy uses. With `definitions`, a symbol that an input equation
-    /// defines weighs enough for the definition to rewrite it away, as by
-    /// default. Nothing changes with the default settings.
+    /// Give `st`, a strategy's own store, the order of these settings, and
+    /// its symbols their weights and precedence, from the input formulas
+    /// that the strategy uses. With `definitions`, a symbol that an input
+    /// equation defines weighs enough for the definition to rewrite it
+    /// away, as by default. Nothing changes with the default settings.
     pub fn apply(&self, st: &mut Store, problem: &Problem, using: &Using, definitions: bool) {
+        st.lpo = self.lpo;
         if !self.has_weights() && !self.has_precedence() {
             return;
         }
@@ -499,4 +586,35 @@ fn occurrences(st: &Store, roots: impl Iterator<Item = FId>) -> Vec<u64> {
         }
     }
     occ
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lpo_orients_by_precedence_first() {
+        let mut st = Store::new();
+        let (p, t) = (st.sym("p", 2, false), st.sym("t", 2, false));
+        let (f, g) = (st.sym("f", 1, false), st.sym("g", 1, false));
+        let (x, y, z) = (st.var(0), st.var(1), st.var(2));
+        // t(x, p(y, z)) and p(t(x, y), t(x, z)), with t above p
+        let pyz = st.app(p, vec![y, z]);
+        let left = st.app(t, vec![x, pyz]);
+        let (txy, txz) = (st.app(t, vec![x, y]), st.app(t, vec![x, z]));
+        let right = st.app(p, vec![txy, txz]);
+        // f(f(x)) and g(x), with g above f
+        let fx = st.app(f, vec![x]);
+        let ffx = st.app(f, vec![fx]);
+        let gx = st.app(g, vec![x]);
+        // KBO: the heavier side is above
+        assert!(term_gt(&st, right, left) && !term_gt(&st, left, right));
+        assert!(term_gt(&st, ffx, gx) && !term_gt(&st, gx, ffx));
+        st.lpo = true;
+        assert!(term_gt(&st, left, right) && !term_gt(&st, right, left));
+        assert!(term_gt(&st, gx, ffx) && !term_gt(&st, ffx, gx));
+        // a subterm is below, a variable only below terms that have it
+        assert!(term_gt(&st, ffx, fx) && term_gt(&st, fx, x) && !term_gt(&st, fx, y));
+        assert!(!term_gt(&st, x, fx) && !term_gt(&st, txy, txz) && !term_gt(&st, txz, txy));
+    }
 }

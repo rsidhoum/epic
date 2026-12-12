@@ -93,7 +93,7 @@ pub struct Strategy {
     /// Every symbol weighs 1 in the order on terms, also those that an
     /// input equation defines (`nodw`).
     flat_weights: bool,
-    /// The weights of the symbols in the order on terms and their
+    /// The order on terms (`lpo`), the weights of the symbols and their
     /// precedence (`kw=rare`, `kwc2`, `prec=rare+goal`, ...).
     order: order::Settings,
     /// Leave out the axioms that the selection does not take (`sine`,
@@ -479,6 +479,9 @@ mod tests {
             "eres:prec=occ+const-goal+eps:kw=rare",
             "cost:prec=revocc",
             "unit:prec=arity+eps",
+            "eres:lpo",
+            "unit:lpo:prec=rare-goal",
+            "cost:lpo:nodw",
             "eres:sos@0.5",
             "fifo@2",
             "unit:neg:q=2far.w/2w@neg/1age@-goal@1.25",
