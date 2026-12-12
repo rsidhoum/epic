@@ -66,8 +66,9 @@
 //! only are left out before the search, with `bce` the blocked ones, with
 //! `semf` those that the semantic filter takes out (`crate::prune`); with
 //! `pe`, the input clauses with a predicate are replaced by their
-//! resolvents on it (`elim`). On problems with equality, superposition and
-//! rewriting (`equality`).
+//! resolvents on it (`elim`); with `prep`, the input clauses simplify each
+//! other (`prep`). On problems with equality, superposition and rewriting
+//! (`equality`).
 
 mod abstraction;
 mod beta;
@@ -75,6 +76,7 @@ mod elim;
 mod equality;
 mod given;
 mod hints;
+mod prep;
 mod prune;
 mod select;
 mod subsume;
@@ -212,6 +214,10 @@ struct Stats {
     pub elim_preds: usize,
     pub elim_clauses: usize,
     pub elim_resolvents: usize,
+    /// Clauses that `prep` deleted as subsumed, and those it replaced by
+    /// a simpler clause.
+    pub prep_subsumed: usize,
+    pub prep_simplified: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -240,8 +246,8 @@ struct Stats {
     /// in forward subsumption (and subsumption resolution).
     pub us_make: u64,
     pub us_subsume: u64,
-    /// Time (µs) leaving input clauses out (`pure`, `bce`, `semf`), and
-    /// eliminating predicates (`pe`).
+    /// Time (µs) leaving input clauses out (`pure`, `bce`, `semf`),
+    /// eliminating predicates (`pe`), simplifying the input (`prep`).
     pub us_prune: u64,
     /// Full subsumption tests, after the prefilters.
     pub sub_tests: u64,
@@ -398,6 +404,10 @@ eres:pe     predicate elimination: the input clauses
             replaced by their resolvents on it, when
             these are no more than they (peN: at
             most N more); not with native equality
+eres:prep   simplify the input clauses by each other
+            before the search: subsumption, unit
+            deletion, subsumption resolution and
+            condensation
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,6 +508,8 @@ pub struct Options {
     /// Predicate elimination: replace the input clauses with a predicate by
     /// their resolvents on it, if these are at most this many more.
     pub pe: Option<u32>,
+    /// Simplify the input clauses by each other before the search.
+    pub prep: bool,
 }
 
 /// The set of support of `eres`.
@@ -545,6 +557,7 @@ impl Default for Options {
             bce: false,
             semf: false,
             pe: None,
+            prep: false,
         }
     }
 }
@@ -596,6 +609,7 @@ impl Options {
             ("bce", None) => self.bce = true,
             ("semf", None) => self.semf = true,
             ("pe", n) => self.pe = Some(n.unwrap_or(0)),
+            ("prep", None) => self.prep = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -706,8 +720,8 @@ pub struct Eres {
     children: FxHashMap<u32, Vec<u32>>,
     /// The clauses the refutation depends on, once there is one.
     proof: Vec<u32>,
-    /// Clauses derived now are derived before the search (`pe`): they join
-    /// the input clauses, given first, instead of the queues.
+    /// Clauses derived now are derived before the search (`pe`, `prep`):
+    /// they join the input clauses, given first, instead of the queues.
     preprocessing: bool,
     stats: Stats,
 }
@@ -932,6 +946,9 @@ impl Eres {
         if opts.pe.is_some() {
             me.eliminate_predicates(st, &fixed);
         }
+        if opts.prep {
+            me.interreduce(st, &fixed);
+        }
         let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);
         me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));
         // the definitions first
@@ -1064,7 +1081,9 @@ impl Eres {
         // backward subsumption, and subsumption resolution, of the active
         // clauses
         if self.opts.bs || self.opts.bsr {
-            self.backward(st, g);
+            let (subsumed, cut) = self.backward(st, g, self.opts.bs, self.opts.bsr);
+            self.stats.back_subsumed += subsumed;
+            self.stats.back_cut += cut;
         }
         let c = &self.clauses[g as usize];
         if self.opts.selection % 1000 == 11

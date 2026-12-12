@@ -399,16 +399,16 @@ impl Eres {
     }
 
     /// Backward simplification by clause `g`, which becomes active and is
-    /// made: backward subsumption (`bs`), then subsumption resolution
-    /// (`bsr`); then `g` joins `back`. An active clause `C` that `g`
+    /// made: backward subsumption (with `bs`), then subsumption resolution
+    /// (with `bsr`); then `g` joins `back`. An active clause `C` that `g`
     /// resolves a literal away from is dead, and `C` without it is a new
-    /// clause from `C` at its own variables and `g` at its values.
-    pub(super) fn backward(&mut self, st: &mut Store, g: u32) {
+    /// clause from `C` at its own variables and `g` at its values. Returns
+    /// how many clauses it deleted and how many it cut.
+    pub(super) fn backward(&mut self, st: &mut Store, g: u32, bs: bool, bsr: bool) -> (usize, usize) {
         let t0 = Instant::now();
-        if self.opts.bs {
-            self.backward_subsume(st, g);
-        }
-        let cuts = if self.opts.bsr { self.backward_cuts(st, g) } else { Vec::new() };
+        let subsumed = if bs { self.backward_subsume(st, g) } else { 0 };
+        let cuts = if bsr { self.backward_cuts(st, g) } else { Vec::new() };
+        let ncuts = cuts.len();
         for &(a, s) in self.clauses[g as usize].lits.iter() {
             let e = self.back.entry(lit_key(st, (a, s))).or_insert_with(|| (0, DTree::new()));
             e.0 += 1;
@@ -417,7 +417,6 @@ impl Eres {
         self.stats.us_subsume += t0.elapsed().as_micros() as u64;
         for (c, k, vals) in cuts {
             self.clauses[c as usize].dead = true;
-            self.stats.back_cut += 1;
             // before `C` without the literal is derived: not one of them
             self.kill_orphans(c);
             let n = self.clauses[c as usize].nvars;
@@ -427,6 +426,7 @@ impl Eres {
             let n = renumber(st, &mut lits, &mut pv);
             self.derive(st, lits, pv, n);
         }
+        (subsumed, ncuts)
     }
 
     /// Orphan deletion (`orphans`): active clause `c` was deleted by a
@@ -474,8 +474,8 @@ impl Eres {
     /// Backward subsumption (`bs`): clause `g`, which becomes active, kills
     /// the active clauses it subsumes (definitions stay). Each literal of
     /// `g` goes to an instance in such a clause, of the same sign.
-    /// Deletion only: no justification.
-    fn backward_subsume(&mut self, st: &Store, g: u32) {
+    /// Deletion only: no justification. Returns how many it kills.
+    fn backward_subsume(&mut self, st: &Store, g: u32) -> usize {
         let cands = self.back_candidates(st, g, false);
         let d = &self.clauses[g as usize];
         let mut victims = Vec::new();
@@ -497,11 +497,11 @@ impl Eres {
                 victims.push(c);
             }
         }
-        for c in victims {
+        for &c in &victims {
             self.clauses[c as usize].dead = true;
-            self.stats.back_subsumed += 1;
             self.kill_orphans(c);
         }
+        victims.len()
     }
 
     /// Backward subsumption resolution (`bsr`): the active clauses `C`

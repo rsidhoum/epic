@@ -279,4 +279,11 @@ mod tests {
         assert_eq!(options("pe").unwrap().pe, Some(0));
         assert_eq!(options("pe3:nosel").unwrap().pe, Some(3));
     }
+
+    #[test]
+    fn preprocessing_is_read() {
+        assert!(!options("nosel").unwrap().prep);
+        assert!(options("pe:prep").unwrap().prep);
+        assert!(options("prep2").is_none());
+    }
 }

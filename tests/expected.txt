@@ -349,3 +349,11 @@ goal.p                       Theorem              --strategies eres:sost:pe
 equality.p                   Theorem              --strategies eres:pe
 equality.p                   Theorem              --strategies eres:axioms:pe
 ho-choice.p                  Theorem              --strategies eres:lam:pe
+# the input clauses simplified by each other
+prep.p                       Unsatisfiable        --strategies eres:prep
+prep.p                       Unsatisfiable        --strategies eres:nosel:pure:pe:prep:fsr:bs
+prep-equality.p              Unsatisfiable        --strategies eres:prep
+prep-equality.p              Unsatisfiable        --strategies eres:axioms:prep
+pelletier/p34.p              Theorem              --strategies eres:prep
+nonunit.p                    Unsatisfiable        --strategies eres:sost:prep
+ho-pattern.p                 Theorem              --strategies eres:lam:prep
