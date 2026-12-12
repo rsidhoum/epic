@@ -176,7 +176,8 @@ impl Eres {
         true
     }
 
-    fn kill(&mut self, c: u32) {
+    /// Delete clause `c`: dead, and never picked.
+    pub(super) fn kill(&mut self, c: u32) {
         self.clauses[c as usize].dead = true;
         self.clauses[c as usize].active = true; // not to be picked
     }

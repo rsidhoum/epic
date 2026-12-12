@@ -67,13 +67,16 @@
 //! `semf` those that the semantic filter takes out (`crate::prune`); with
 //! `pe`, the input clauses with a predicate are replaced by their
 //! resolvents on it (`elim`); with `prep`, the input clauses simplify each
-//! other (`prep`). With `urr`, unit-resulting resolution (`urr`). On
-//! problems with equality, superposition and rewriting (`equality`).
+//! other (`prep`). With `urr`, unit-resulting resolution (`urr`); with
+//! `flr`, literals of new clauses are rewritten by equivalences that pairs
+//! of active clauses state (`flr`). On problems with equality,
+//! superposition and rewriting (`equality`).
 
 mod abstraction;
 mod beta;
 mod elim;
 mod equality;
+mod flr;
 mod given;
 mod hints;
 mod prep;
@@ -223,6 +226,8 @@ struct Stats {
     /// search for them ran out of steps.
     pub urr: usize,
     pub urr_out: usize,
+    /// Literals rewritten by forward literal rewriting (`flr`).
+    pub flr: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -417,6 +422,11 @@ eres:urr    unit-resulting resolution: a clause and
             unit clauses that resolve away all its
             literals but one give that one, at once
             (not in higher-order problems)
+eres:flr    forward literal rewriting: active clauses
+            L | M and ~L | ~M rewrite an instance of
+            ~L in a new clause to M (L to ~M), if
+            smaller; not complete, not on equations
+            nor in higher-order problems
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,6 +531,8 @@ pub struct Options {
     pub prep: bool,
     /// Unit-resulting resolution, beside resolution.
     pub urr: bool,
+    /// Forward literal rewriting by the equivalences of active clauses.
+    pub flr: bool,
 }
 
 /// The set of support of `eres`.
@@ -570,6 +582,7 @@ impl Default for Options {
             pe: None,
             prep: false,
             urr: false,
+            flr: false,
         }
     }
 }
@@ -623,6 +636,7 @@ impl Options {
             ("pe", n) => self.pe = Some(n.unwrap_or(0)),
             ("prep", None) => self.prep = true,
             ("urr", None) => self.urr = true,
+            ("flr", None) => self.flr = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -742,6 +756,13 @@ pub struct Eres {
     urr_units: FxHashMap<(SymId, bool), Index>,
     urr_lits: FxHashMap<(SymId, bool), Index>,
     urr_slots: Vec<(u32, u32)>,
+    /// With `flr`, the active clauses of two literals by their literals
+    /// with variables renamed (`flr::variant_key`), those whose literals
+    /// are rules, and the rules (clause, literal) by left side.
+    flr_keys: FxHashMap<[Lit; 2], Vec<u32>>,
+    flr_ruled: FxHashSet<u32>,
+    flr_rules: Vec<(u32, u8)>,
+    flr_index: FxHashMap<(SymId, bool), DTree>,
     stats: Stats,
 }
 
@@ -907,6 +928,10 @@ impl Eres {
             urr_units: FxHashMap::default(),
             urr_lits: FxHashMap::default(),
             urr_slots: Vec::new(),
+            flr_keys: FxHashMap::default(),
+            flr_ruled: FxHashSet::default(),
+            flr_rules: Vec::new(),
+            flr_index: FxHashMap::default(),
             stats: Stats::default(),
         };
         let levels = using.input_levels();
@@ -1071,6 +1096,9 @@ impl Eres {
         {
             return;
         }
+        if self.opts.flr && self.beta.is_none() && self.rewrite_given(st, g) {
+            return;
+        }
         // forward subsumption of the given clause by the active ones: new
         // clauses were only tested against those active at the time
         let c = &self.clauses[g as usize];
@@ -1106,6 +1134,9 @@ impl Eres {
             let (subsumed, cut) = self.backward(st, g, self.opts.bs, self.opts.bsr);
             self.stats.back_subsumed += subsumed;
             self.stats.back_cut += cut;
+        }
+        if self.opts.flr && self.beta.is_none() && lits.len() == 2 {
+            self.literal_rules(st, g);
         }
         if self.opts.urr && self.beta.is_none() {
             self.unit_resulting(st, g);
@@ -1346,6 +1377,15 @@ impl Eres {
         // unit deletion: a literal whose complement is an instance of an
         // active unit clause goes, and the unit is a premise
         let mut deleted = self.eq.is_some() || self.beta.is_some();
+        // forward literal rewriting, before unit deletion, which may then
+        // delete a rewritten literal
+        if self.opts.flr && !self.flr_index.is_empty() && self.rewrite_literals(st, &mut lits, &mut pv) {
+            deleted = true;
+            if tidy(&mut lits) {
+                self.stats.tautologies += 1;
+                return;
+            }
+        }
         let mut k = 0;
         while k < lits.len() {
             let (a, s) = lits[k];

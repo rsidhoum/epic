@@ -292,4 +292,10 @@ mod tests {
         assert!(!options("nosel").unwrap().urr);
         assert!(options("sos:urr").unwrap().urr);
     }
+
+    #[test]
+    fn literal_rewriting_is_read() {
+        assert!(!options("urr").unwrap().flr);
+        assert!(options("flr:urr").unwrap().flr);
+    }
 }

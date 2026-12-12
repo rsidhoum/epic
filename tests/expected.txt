@@ -364,3 +364,11 @@ pelletier/p36.p              Theorem              --strategies eres:sos:urr
 equality.p                   Theorem              --strategies eres:axioms:urr
 prep-equality.p              Unsatisfiable        --strategies eres:urr
 ho-cantor.p                  Theorem              --strategies eres:lam:urr
+# forward literal rewriting (not complete: pelletier p39 gives up with
+# it); not on equations, nothing in higher-order problems
+flr.p                        Unsatisfiable        --strategies eres:flr
+flr.p                        Unsatisfiable        --strategies eres:nosel:urr:flr
+flr-symmetry.p               Unsatisfiable        --strategies eres:flr
+pelletier/p22.p              Theorem              --strategies eres:flr
+equality.p                   Theorem              --strategies eres:axioms:flr
+ho-choice.p                  Theorem              --strategies eres:lam:flr
