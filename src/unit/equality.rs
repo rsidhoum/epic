@@ -405,7 +405,7 @@ impl Units {
                 let size = self.facts[f as usize].size;
                 if let Some(r) = self.new_rule(st, lits, n, base, eqs, size) {
                     let w = self.rules[r as usize].lits.iter().map(|l| atom_weight(st, l.0)).sum();
-                    self.enqueue(Recipe::Rule(r), w);
+                    self.enqueue(st, Recipe::Rule(r), w);
                 }
             }
         }
@@ -433,7 +433,7 @@ impl Units {
             self.stats.subsumed += 1;
             self.forget(before);
         } else {
-            self.enqueue(Recipe::Fact(f), w);
+            self.enqueue(st, Recipe::Fact(f), w);
             self.stats.kept += 1;
         }
     }
@@ -554,6 +554,6 @@ impl Units {
 }
 
 /// The weight of an atom, as `canon_under` gives it.
-fn atom_weight(st: &Store, a: AtomId) -> u32 {
+pub(super) fn atom_weight(st: &Store, a: AtomId) -> u32 {
     st.atoms[a as usize].args.iter().fold(1u32, |w, &t| w.saturating_add(st.terms[t as usize].weight))
 }

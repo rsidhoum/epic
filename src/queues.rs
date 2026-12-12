@@ -22,12 +22,24 @@ pub const MAX_CRITS: usize = 3;
 pub enum Class {
     /// Without a positive literal.
     Neg,
+    /// Without a negative literal.
+    Pos,
+    /// Of one literal.
+    Unit,
+    /// Without variables.
+    Ground,
+    /// With at most one positive literal.
+    Horn,
 }
 
 impl Class {
     fn named(name: &str) -> Option<Class> {
         match name {
             "neg" => Some(Class::Neg),
+            "pos" => Some(Class::Pos),
+            "unit" => Some(Class::Unit),
+            "ground" => Some(Class::Ground),
+            "horn" => Some(Class::Horn),
             _ => None,
         }
     }
@@ -43,6 +55,16 @@ pub enum Crit {
     /// Inference steps from the input on the longest path of the
     /// derivation.
     Depth,
+    /// The number of literals.
+    Lits,
+    /// The number of positive literals.
+    PLits,
+    /// The number of distinct variables.
+    Vars,
+    /// The weight of the heaviest literal.
+    MaxLit,
+    /// 0 for the clauses of the class, 1 for the others: the class first.
+    Is(Class),
 }
 
 impl Crit {
@@ -51,7 +73,11 @@ impl Crit {
             "age" => Some(Crit::Age),
             "w" => Some(Crit::W),
             "depth" => Some(Crit::Depth),
-            _ => None,
+            "lits" => Some(Crit::Lits),
+            "plits" => Some(Crit::PLits),
+            "vars" => Some(Crit::Vars),
+            "maxlit" => Some(Crit::MaxLit),
+            _ => Class::named(name).map(Crit::Is),
         }
     }
 }
@@ -169,7 +195,8 @@ impl Plan {
     }
 }
 
-/// What the queues know of a clause.
+/// What the queues know of a clause. `maxlit` may be left 0 when the plan
+/// does not use it (`Plan::uses`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Features {
     /// Its number: clauses are numbered in the order they are made, and
@@ -177,8 +204,13 @@ pub struct Features {
     pub id: u32,
     pub w: u32,
     pub depth: u32,
-    /// It has no positive literal.
-    pub neg: bool,
+    /// Its literals, and the positive ones among them.
+    pub lits: u32,
+    pub plits: u32,
+    /// Its distinct variables: none if it is ground.
+    pub vars: u32,
+    /// The weight of its heaviest literal.
+    pub maxlit: u32,
 }
 
 impl Features {
@@ -187,12 +219,21 @@ impl Features {
             Crit::Age => self.id,
             Crit::W => self.w,
             Crit::Depth => self.depth,
+            Crit::Lits => self.lits,
+            Crit::PLits => self.plits,
+            Crit::Vars => self.vars,
+            Crit::MaxLit => self.maxlit,
+            Crit::Is(class) => !self.is(class) as u32,
         }
     }
 
     fn is(&self, c: Class) -> bool {
         match c {
-            Class::Neg => self.neg,
+            Class::Neg => self.plits == 0,
+            Class::Pos => self.plits == self.lits,
+            Class::Unit => self.lits == 1,
+            Class::Ground => self.vars == 0,
+            Class::Horn => self.plits <= 1,
         }
     }
 }
@@ -259,6 +300,11 @@ impl Queues {
         Queues { plan, heaps, total, picks: 0 }
     }
 
+    /// Does a queue order by `c`?
+    pub fn uses(&self, c: Crit) -> bool {
+        self.plan.uses(c)
+    }
+
     /// Put a clause into every used queue that takes it; false if none
     /// does (then it is never given).
     pub fn push(&mut self, f: &Features) -> bool {
@@ -317,7 +363,7 @@ mod tests {
     use super::*;
 
     fn clause(id: u32, w: u32, depth: u32, neg: bool) -> Features {
-        Features { id, w, depth, neg }
+        Features { id, w, depth, lits: 1, plits: !neg as u32, ..Features::default() }
     }
 
     fn picks(q: &mut Queues, n: usize) -> Vec<u32> {
@@ -343,7 +389,9 @@ mod tests {
             "1age.",
             "1age/",
             "1size",
-            "1w@pos",
+            "1w@size",
+            "1w@-",
+            "1unit@w",
             "1w@",
             "0w/0age",
             "1age.w.depth.age",
@@ -414,6 +462,38 @@ mod tests {
         q.push(&clause(2, 7, 1, false));
         q.push(&clause(3, 7, 1, false));
         assert_eq!(picks(&mut q, 4), [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn classes_and_shapes() {
+        let p = Plan::parse("1age/2unit.w/2horn.lits.w/1-depth.w/1-ground.vars@-pos").unwrap();
+        assert_eq!(p.queues()[1].order(), [(Crit::Is(Class::Unit), false), (Crit::W, false)]);
+        assert_eq!(p.queues()[4].order(), [(Crit::Is(Class::Ground), true), (Crit::Vars, false)]);
+        assert_eq!(p.queues()[4].only, Some((Class::Pos, true)));
+        assert!(p.uses(Crit::Lits) && !p.uses(Crit::MaxLit));
+        let f = |lits, plits, vars| Features { lits, plits, vars, ..Features::default() };
+        let is =
+            |x: Features| [Class::Neg, Class::Pos, Class::Unit, Class::Ground, Class::Horn].map(|c| x.is(c));
+        assert_eq!(is(f(1, 0, 0)), [true, false, true, true, true]);
+        assert_eq!(is(f(1, 1, 2)), [false, true, true, false, true]);
+        assert_eq!(is(f(3, 2, 1)), [false, false, false, false, false]);
+        assert_eq!(is(f(2, 2, 0)), [false, true, false, true, false]);
+        // units first, the lightest of them; then the others by weight
+        let spec = [QueueSpec::new(1, &[(Crit::Is(Class::Unit), false), (Crit::W, false)], None)];
+        let mut q = Queues::new(Plan::new(&spec));
+        let clauses = [(2, 5), (1, 9), (3, 1), (1, 4)];
+        for (id, &(lits, w)) in clauses.iter().enumerate() {
+            q.push(&Features { id: id as u32, w, lits, ..Features::default() });
+        }
+        assert_eq!(picks(&mut q, 4), [3, 1, 2, 0]);
+        // the most literals first, ties by the heaviest literal
+        let spec = [QueueSpec::new(1, &[(Crit::Lits, true), (Crit::MaxLit, false)], None)];
+        let mut q = Queues::new(Plan::new(&spec));
+        let clauses = [(2, 5), (1, 9), (2, 3), (3, 4)];
+        for (id, &(lits, maxlit)) in clauses.iter().enumerate() {
+            q.push(&Features { id: id as u32, maxlit, lits, ..Features::default() });
+        }
+        assert_eq!(picks(&mut q, 4), [3, 2, 0, 1]);
     }
 
     #[test]

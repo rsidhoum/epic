@@ -177,10 +177,15 @@ eres:depth  the age picks take the shallowest
 eres:q=PLAN queues of given clauses, in place of aN
             and depth (default 1age/4w@neg/4w@-neg):
             queues joined by /, each with its picks
-            per round, its order (age w depth joined
-            by .; -: largest first), maybe @neg or
-            @-neg: only clauses without a positive
-            literal, or only the others
+            per round, its order (criteria joined
+            by .; -: largest first), maybe @C or
+            @-C: only the clauses of class C, or
+            only the others. Criteria: age w depth
+            lits plits (positive literals) vars
+            maxlit (heaviest literal), or a class:
+            0 in it, 1 out. Classes: neg pos (no
+            positive, no negative literal) unit
+            ground horn
 eres:wait   the input clauses wait in the queues as
             derived ones do, instead of being given
             first
@@ -486,7 +491,7 @@ impl Eres {
         // the definitions first
         me.inputs_left.make_contiguous().sort_by_key(|&c| !me.clauses[c as usize].definition);
         if opts.wait {
-            me.wait_inputs();
+            me.wait_inputs(st);
         }
         me
     }
@@ -843,7 +848,7 @@ impl Eres {
         );
         self.clauses[id as usize].guesses = guesses;
         self.clauses[id as usize].depth = depth;
-        self.enqueue(id, GUESS_COST * guesses);
+        self.enqueue(st, id, GUESS_COST * guesses);
         self.stats.kept += 1;
     }
 

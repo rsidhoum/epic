@@ -1,17 +1,25 @@
 //! The choice of the given clause: the queues of the clauses that wait.
 
-use super::Eres;
-use crate::queues::Features;
+use super::{Eres, lit_weight};
+use crate::queues::{Crit, Features};
+use crate::store::Store;
 
 impl Eres {
     /// Put a kept clause in the queues, its weight raised by `penalty`.
-    pub(super) fn enqueue(&mut self, id: u32, penalty: u32) {
+    pub(super) fn enqueue(&mut self, st: &Store, id: u32, penalty: u32) {
         let c = &self.clauses[id as usize];
+        let maxlit = match self.queues.uses(Crit::MaxLit) {
+            true => c.lits.iter().map(|l| lit_weight(st, l.0)).max().unwrap_or(0),
+            false => 0,
+        };
         let f = Features {
             id,
             w: c.weight.saturating_add(penalty),
             depth: c.depth,
-            neg: c.lits.iter().all(|l| !l.1),
+            lits: c.lits.len() as u32,
+            plits: c.lits.iter().filter(|l| l.1).count() as u32,
+            vars: c.nvars,
+            maxlit,
         };
         if !self.queues.push(&f) {
             self.stats.unqueued += 1;
@@ -21,12 +29,12 @@ impl Eres {
     /// With `wait`: the input clauses other than definitions go to the
     /// queues, in the order of their numbers, and wait as derived clauses
     /// do.
-    pub(super) fn wait_inputs(&mut self) {
+    pub(super) fn wait_inputs(&mut self, st: &Store) {
         for c in std::mem::take(&mut self.inputs_left) {
             if self.clauses[c as usize].definition {
                 self.inputs_left.push_back(c);
             } else {
-                self.enqueue(c, 0);
+                self.enqueue(st, c, 0);
             }
         }
     }

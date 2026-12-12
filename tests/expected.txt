@@ -124,3 +124,9 @@ queues.p                     Unsatisfiable        --strategies eres:q=1w@-neg
 queues.p                     GaveUp               --strategies eres:wait:q=1w@-neg
 group.p                      Unsatisfiable        --strategies eres:wait
 ho-induction.p               Theorem              --strategies eres:pattern:wait
+# criteria on the shape of a clause; @horn leaves the case split out
+queues.p                     Unsatisfiable        --strategies eres:q=1age/2unit.w/2horn.lits.w/1-depth.w
+queues.p                     Unsatisfiable        --strategies eres:wait:q=1maxlit.vars/1-plits@-ground
+queues.p                     GaveUp               --strategies eres:wait:q=1w@horn
+cd.p                         Unsatisfiable        --strategies unit:q=2ground.w/2vars.w/1depth.w/1age
+cd.p                         Unsatisfiable        --strategies unit:neg:q=1maxlit/1-horn.w

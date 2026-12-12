@@ -1,22 +1,56 @@
 //! The choice of the given fact: the queues of the recipes that wait.
 
-use super::{Recipe, Units};
+use super::equality::atom_weight;
+use super::{REFLEXIVITY, Recipe, SWAPPED, Units};
 use crate::queues::Features;
+use crate::store::Store;
+use crate::under::vars_of;
 
 impl Units {
-    /// Keep a recipe, of weight `key`, in the queues.
-    pub(super) fn enqueue(&mut self, recipe: Recipe, key: u32) {
+    /// Keep a recipe, of weight `key`, in the queues. The variables of a
+    /// step are those that `canon_under` has just counted in `hvars`, when
+    /// `leaf` weighed its result.
+    pub(super) fn enqueue(&mut self, st: &Store, recipe: Recipe, key: u32) {
         let id = self.recipes.len() as u32;
-        let neg = match recipe {
-            Recipe::Step { rule, res, .. } => !self.rules[rule as usize].lits[res as usize].1,
-            Recipe::Fact(f) => !self.facts[f as usize].val,
-            Recipe::Rule(r) => self.rules[r as usize].lits.iter().all(|l| !l.1),
-        };
+        let mut f = Features { id, w: key, lits: 1, maxlit: key, ..Features::default() };
+        match recipe {
+            Recipe::Step { rule, res, start, .. } => {
+                let x = &self.rules[rule as usize];
+                let facts = &self.rprem[start as usize..start as usize + x.lits.len() - 1];
+                f.plits = x.lits[res as usize].1 as u32;
+                f.vars = self.hvars.len() as u32;
+                f.depth = self.depth(rule, facts.iter().copied());
+            }
+            Recipe::Fact(g) => {
+                let x = &self.facts[g as usize];
+                (f.plits, f.vars, f.depth) = (x.val as u32, x.nvars, x.depth);
+            }
+            Recipe::Rule(r) => {
+                let x = &self.rules[r as usize];
+                let mut vars = Vec::new();
+                for &(a, _) in x.lits.iter() {
+                    st.atoms[a as usize].args.iter().for_each(|&t| vars_of(st, t, &mut vars));
+                }
+                f.lits = x.lits.len() as u32;
+                f.plits = x.lits.iter().filter(|l| l.1).count() as u32;
+                f.vars = vars.len() as u32;
+                f.maxlit = x.lits.iter().map(|l| atom_weight(st, l.0)).max().unwrap_or(0);
+                f.depth = self.depth(r, std::iter::empty());
+            }
+        }
         self.recipes.push(recipe);
         self.taken.push(false);
-        if !self.queues.push(&Features { id, w: key, depth: 0, neg }) {
+        if !self.queues.push(&f) {
             self.stats.unqueued += 1;
         }
+    }
+
+    /// The depth of what rule `r` and the facts `facts` make: one more than
+    /// the deepest of those facts and of the equations that rewrote `r`.
+    fn depth(&self, r: u32, facts: impl Iterator<Item = u32>) -> u32 {
+        let eqs = self.rules[r as usize].eqs.iter().map(|e| e.0);
+        let facts = facts.filter(|&f| f != REFLEXIVITY).map(|f| f & !SWAPPED);
+        1 + facts.chain(eqs).map(|f| self.facts[f as usize].depth).max().unwrap_or(0)
     }
 
     /// The recipe of the next given fact.
@@ -41,7 +75,8 @@ mod tests {
         assert_eq!(options("neg").unwrap().plan(), Plan::unit(4));
         assert_eq!(options("w32:r8").unwrap().plan(), Plan::unit(8));
         assert_eq!(Some(options("neg:q=2w@neg/1age").unwrap().plan()), Plan::parse("2w@neg/1age"));
-        for refused in ["r4:q=1w", "q=1w:r4", "q=1depth.w", "q=1x"] {
+        assert!(options("q=1depth.w").is_some());
+        for refused in ["r4:q=1w", "q=1w:r4", "q=1x"] {
             assert!(options(refused).is_none(), "{refused}");
         }
     }

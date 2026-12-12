@@ -376,7 +376,7 @@ impl Eres {
             self.define(st, id, &head);
             // it waits for its turn like a derived clause
             self.inputs_left.pop_back();
-            self.enqueue(id, GUESS_COST);
+            self.enqueue(st, id, GUESS_COST);
         }
         self.stats.lambdas += 1;
         Some(())

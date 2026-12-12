@@ -37,7 +37,7 @@ use crate::clausify::{Lit, clause_form, distribute};
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
 use crate::problem::Using;
-use crate::queues::{Crit, Plan, Queues};
+use crate::queues::{Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{Premise, closed_values};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -97,6 +97,9 @@ struct Fact {
     just: Option<Box<[Pair]>>,
     /// The size of its derivation: steps in the tree (inputs 0).
     size: u32,
+    /// Inference steps from the input on the longest path of its
+    /// derivation.
+    depth: u32,
     active: bool,
     dead: bool,
 }
@@ -156,9 +159,9 @@ pub const SETTINGS: &str = "\
 unit:wN     heaviest fact kept (64)
 unit:vN     most distinct variables in a fact
 unit:rN     lightest facts taken per oldest one (4)
-unit:q=PLAN queues of facts, as eres:q= but without
-            depth, in place of rN (default 4w/1age);
-            @neg: only negative facts
+unit:q=PLAN queues of facts, as eres:q=, in place of
+            rN (default 4w/1age); @neg: only negative
+            facts
 unit:neg    derive negative facts too
 unit:axioms equality by its axioms
 ";
@@ -196,10 +199,9 @@ impl Options {
     /// Reads a setting of the strategy string (`neg`, `w48`); false if it
     /// is not one of `unit`, or if it mixes `q=` with `rN`.
     pub fn set(&mut self, s: &str) -> bool {
-        // a plan has digits, which `setting` would split at; facts have no
-        // depth
+        // a plan has digits, which `setting` would split at
         if let Some(plan) = s.strip_prefix("q=") {
-            self.plan = Plan::parse(plan).filter(|p| self.ratio.is_none() && !p.uses(Crit::Depth));
+            self.plan = Plan::parse(plan).filter(|_| self.ratio.is_none());
             return self.plan.is_some();
         }
         match crate::strategy::setting(s) {
@@ -396,6 +398,7 @@ impl Units {
             ids,
             just: Some(Box::new([])),
             size: 0,
+            depth: 0,
             active: false,
             dead: false,
         });
@@ -546,6 +549,7 @@ impl Units {
             }
         }
         let id = self.facts.len() as u32;
+        let depth = 1 + prem.iter().map(|p| self.facts[p.0 as usize].depth).max().unwrap_or(0);
         self.facts.push(Fact {
             atom: lit.0,
             val: lit.1,
@@ -555,6 +559,7 @@ impl Units {
             ids: Box::new([]),
             just: None,
             size,
+            depth,
             active: false,
             dead: false,
         });
@@ -938,7 +943,7 @@ impl Units {
         let sizes =
             prem.iter().filter(|p| p.1 != REFLEXIVITY).map(|p| self.facts[(p.1 & !SWAPPED) as usize].size);
         let size = 1 + sizes.sum::<u32>();
-        self.enqueue(Recipe::Step { rule: r, res: p as u32, size, start: rstart }, w);
+        self.enqueue(st, Recipe::Step { rule: r, res: p as u32, size, start: rstart }, w);
         self.stats.kept += 1;
         false
     }
