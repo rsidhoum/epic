@@ -106,7 +106,9 @@ mod split;
 mod subsume;
 mod urr;
 
-use crate::clausify::{Defs, Lit, NAME_ABOVE, Shared, clause_form, clausify_from, distribute, expand_defs};
+use crate::clausify::{
+    Defs, InputClause, Lit, NAME_ABOVE, Shared, clause_form, clausify_from, distribute, expand_defs,
+};
 use crate::euf::NoLemmas;
 use crate::hol::Lambda;
 use crate::index::dtree::DTree;
@@ -1055,6 +1057,105 @@ fn clause_weight(st: &Store, lits: &[Lit]) -> u32 {
     lits.iter().fold(0u32, |w, &(a, _)| w.saturating_add(lit_weight(st, a)))
 }
 
+/// The clausal form of the input formulas that a strategy uses.
+pub struct InputClauseSet {
+    /// The clauses, each with its input formula, in the order of the
+    /// inputs; their variables are lifted variables (`vmap`).
+    pub clauses: Vec<(u32, InputClause)>,
+    /// Per input formula: is its clausal form made with definitions?
+    pub named: Vec<bool>,
+    /// What the atoms `$defN` of those definitions stand for.
+    pub defs: Defs,
+    /// The number of the next definition.
+    pub ndefs: usize,
+    /// Is an input clause empty? The input is then false.
+    pub refuted: bool,
+    /// The definitions made, and the subformulas that got a name already
+    /// made for an equal one (`naming`).
+    pub names: usize,
+    pub shared_names: usize,
+}
+
+/// The clauses of the lifted input formulas that `using` keeps: by
+/// distribution, so that each clause follows propositionally from its
+/// formula, or with definitions numbered from `start` when that would make
+/// over `MAX_CLAUSES` clauses. Clauses over `MAX_SIZE` are left out. With
+/// `naming` (`nmN`), every input is clausified with definitions, which name
+/// its subformulas above that size and share the names of equal ones (but
+/// in higher-order problems).
+pub fn input_clause_set(
+    st: &mut Store,
+    lifted: &[Lifted],
+    using: &Using,
+    start: usize,
+    naming: Option<u32>,
+) -> InputClauseSet {
+    let mut set = InputClauseSet {
+        clauses: Vec::new(),
+        named: Vec::new(),
+        defs: Defs::default(),
+        ndefs: start,
+        refuted: false,
+        names: 0,
+        shared_names: 0,
+    };
+    let named = naming.filter(|_| using.higher.is_none());
+    let mut shared = Shared::default();
+    for (i, l) in lifted.iter().enumerate() {
+        set.named.push(false);
+        if using.left_out[i] {
+            continue;
+        }
+        // the lifted variables, as 0..k
+        let map: FxHashMap<u32, TermId> =
+            l.gvars.iter().enumerate().map(|(k, &(v, _))| (v, st.var(k as u32))).collect();
+        let env = |v: u32| map.get(&v).copied();
+        let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
+        let distributed = if named.is_some() { None } else { distribute(st, f, true, MAX_CLAUSES) };
+        let clauses = match distributed {
+            Some(clauses) => {
+                let mut out = Vec::new();
+                // (a large clause is left out before it is renumbered)
+                for lits in clauses {
+                    if tree_size(st, &lits) > MAX_SIZE {
+                        continue;
+                    }
+                    // the variables in order of occurrence, as `input_clause`
+                    let (lits, order) = numbered(st, &lits);
+                    let vmap = order.iter().map(|&v| l.gvars[v as usize].0).collect();
+                    out.push(InputClause { lits, nvars: order.len() as u32, vmap });
+                }
+                out
+            }
+            None => {
+                // too many clauses, or `naming`: name subformulas by
+                // definitions
+                let above = named.map_or(NAME_ABOVE, |n| n as usize);
+                let share = named.map(|_| &mut shared);
+                let (mut cs, defs, n) = clausify_from(st, std::slice::from_ref(l), set.ndefs, above, share);
+                set.names += n - set.ndefs;
+                set.ndefs = n;
+                set.defs.extend(defs);
+                set.named[i] = true;
+                // as `distribute` does: no repeated literal, no tautology
+                if named.is_some() {
+                    cs.retain_mut(|c| !tidy(&mut c.lits));
+                }
+                cs
+            }
+        };
+        for c in clauses {
+            if c.lits.is_empty() {
+                set.refuted = true;
+            } else if tree_size(st, &c.lits) <= MAX_SIZE {
+                set.clauses.push((i as u32, c));
+            }
+        }
+    }
+    set.shared_names = shared.hits;
+    set
+}
+
 /// The literals `lits` with their variables numbered `0..` in order of
 /// occurrence, and those variables in that order.
 fn numbered(st: &mut Store, lits: &[Lit]) -> (Vec<Lit>, Vec<u32>) {
@@ -1265,73 +1366,28 @@ impl Eres {
         };
         me.deadline(end);
         let levels = using.input_levels();
+        let set = input_clause_set(st, lifted, using, me.ndefs, opts.naming);
+        me.gvars = lifted.iter().map(|l| l.gvars.clone()).collect();
+        (me.defs, me.ndefs) = (set.defs, set.ndefs);
+        if set.refuted {
+            me.refuted = Some(Default::default()); // an input is false: the SAT solver sees it
+        }
         // per input clause: does it stay, whatever the settings?
         let mut fixed = Vec::new();
-        // with `nmN`, the names of equal subformulas are shared
-        let mut shared = Shared::default();
-        for (i, l) in lifted.iter().enumerate() {
-            me.gvars.push(l.gvars.clone());
-            if using.left_out[i] {
-                continue;
+        for (i, c) in set.clauses {
+            let i = i as usize;
+            let own = me.gvars[i].clone().into_boxed_slice();
+            let id = me.push(st, c.lits, c.nvars, Origin::Input, own, c.vmap, Some(Box::new([])));
+            me.mark_input(id, using.goal[i], levels[i]);
+            me.inputs_left.push_back(id);
+            me.stats.input_clauses += 1;
+            let head = using.higher.as_ref().and_then(|h| h.1[i].as_ref());
+            if let (false, Some(head)) = (set.named[i], head) {
+                me.define(st, id, head);
             }
-            // the lifted variables, as 0..k
-            let map: FxHashMap<u32, TermId> =
-                l.gvars.iter().enumerate().map(|(k, &(v, _))| (v, st.var(k as u32))).collect();
-            let env = |v: u32| map.get(&v).copied();
-            let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
-            // with `nmN`, every input is named (but in higher-order problems)
-            let named = opts.naming.filter(|_| using.higher.is_none());
-            let clauses = if named.is_some() { None } else { distribute(st, f, true, MAX_CLAUSES) };
-            match clauses {
-                Some(clauses) => {
-                    for c in clauses {
-                        if c.is_empty() {
-                            me.refuted = Some(Default::default()); // the input is false: the SAT solver sees it
-                        } else {
-                            let id = me.input_clause(st, i as u32, c);
-                            if let Some(id) = id {
-                                me.mark_input(id, using.goal[i], levels[i]);
-                            }
-                            let head = using.higher.as_ref().and_then(|h| h.1[i].as_ref());
-                            if let (Some(id), Some(head)) = (id, head) {
-                                me.define(st, id, head);
-                            }
-                        }
-                    }
-                }
-                None => {
-                    // too many clauses, or `nmN`: name subformulas by
-                    // definitions
-                    let above = named.map_or(NAME_ABOVE, |n| n as usize);
-                    let share = named.map(|_| &mut shared);
-                    let (cs, defs, n) = clausify_from(st, std::slice::from_ref(l), me.ndefs, above, share);
-                    me.stats.names += n - me.ndefs;
-                    me.ndefs = n;
-                    me.defs.extend(defs);
-                    for mut c in cs {
-                        // as `distribute` does: no repeated literal, no
-                        // tautology
-                        if named.is_some() && tidy(&mut c.lits) {
-                            continue;
-                        }
-                        if c.lits.is_empty() {
-                            me.refuted = Some(Default::default());
-                            continue;
-                        }
-                        if tree_size(st, &c.lits) > MAX_SIZE {
-                            continue;
-                        }
-                        let own = me.gvars[i].clone().into_boxed_slice();
-                        let id = me.push(st, c.lits, c.nvars, Origin::Input, own, c.vmap, Some(Box::new([])));
-                        me.mark_input(id, using.goal[i], levels[i]);
-                        me.inputs_left.push_back(id);
-                        me.stats.input_clauses += 1;
-                    }
-                }
-            }
-            fixed.resize(me.clauses.len(), using.own[i]);
+            fixed.push(using.own[i]);
         }
-        me.stats.shared_names = shared.hits;
+        (me.stats.names, me.stats.shared_names) = (set.names, set.shared_names);
         if opts.pure || opts.bce || opts.semf {
             me.prune(st, &fixed);
         }
