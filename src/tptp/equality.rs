@@ -266,6 +266,7 @@ pub fn equality_axioms(statements: &[Statement]) -> Vec<Statement> {
             cnf: false,
             file: file.clone(),
             thf: None,
+            written: None,
         })
         .collect()
 }

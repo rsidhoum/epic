@@ -465,6 +465,7 @@ impl Loader {
                 cnf,
                 file: file.clone(),
                 thf: None,
+                written: None,
             });
         }
     }

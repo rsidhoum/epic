@@ -135,6 +135,8 @@ pub struct Symbols {
     generality: Vec<u32>,
     /// Per symbol, is it a function symbol (not a predicate)?
     function: Vec<bool>,
+    /// Per statement, its place in the input (before `--shuffle`).
+    place: Vec<usize>,
 }
 
 impl Symbols {
@@ -161,6 +163,7 @@ impl Symbols {
             }
             me.kinds.push(kind);
             me.symbols.push(symbols);
+            me.place.push(s.written.as_ref().map_or(me.place.len(), |w| w.index));
         }
         me.function = vec![false; ids.len()];
         for (&(predicate, _, _), &x) in &ids {
@@ -176,8 +179,10 @@ impl Symbols {
         let Some(guess) = guess.filter(|_| !given.contains(&true)) else {
             return given;
         };
-        // the formulas of the input, in order, without εpic's own axioms
-        let axioms: Vec<usize> = (0..self.kinds.len()).filter(|&k| self.kinds[k] == Kind::Axiom).collect();
+        // the formulas of the input in its order, without εpic's own axioms
+        let mut axioms: Vec<usize> =
+            (0..self.kinds.len()).filter(|&k| self.kinds[k] == Kind::Axiom).collect();
+        axioms.sort_by_key(|&k| self.place[k]);
         let mut goal = given;
         for &k in axioms.iter().rev().take(guess.last as usize) {
             goal[k] = true;
@@ -303,7 +308,7 @@ mod tests {
 
     fn statement(role: Role, form: PForm, file: &str) -> Statement {
         let (role_name, file) = (String::new(), Arc::from(file));
-        Statement { name: String::new(), role, form, role_name, cnf: false, file, thf: None }
+        Statement { name: String::new(), role, form, role_name, cnf: false, file, thf: None, written: None }
     }
 
     fn levels(forms: Vec<(Role, PForm)>, settings: Settings) -> Vec<u32> {

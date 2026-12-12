@@ -128,6 +128,7 @@ pub fn encode(input: &[ThfStatement]) -> Result<(Vec<Statement>, Sorts), String>
             cnf: false,
             file: src.file.clone(),
             thf: Some(one_line(&src.text).into()),
+            written: None,
         });
     }
     me.define();
@@ -146,6 +147,7 @@ pub fn encode(input: &[ThfStatement]) -> Result<(Vec<Statement>, Sorts), String>
         cnf: false,
         file: file.clone(),
         thf: None,
+        written: None,
     };
     // the definitions come first, so that the conjecture stays last
     let names: FxHashSet<String> = out.iter().map(|s: &Statement| s.name.clone()).collect();

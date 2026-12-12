@@ -359,6 +359,7 @@ impl Eres {
                 cnf: false,
                 file: TEMPLATES.into(),
                 thf: None,
+                written: None,
             },
         };
         lambda.declare(&mut x.sorts);

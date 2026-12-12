@@ -23,6 +23,7 @@ mod queues;
 mod refutation;
 mod rewrite;
 mod run;
+mod shuffle;
 mod sine;
 mod store;
 mod strategy;
@@ -72,10 +73,13 @@ fn prove(mut args: Args) -> ExitCode {
     if limited {
         run::watchdog(name.clone(), Duration::from_secs_f64(args.time));
     }
-    let (statements, sorts) = match problem::load(&args.file, args.root.clone()) {
+    let (mut statements, sorts) = match problem::load(&args.file, args.root.clone()) {
         Ok(s) => s,
         Err(e) => return reject(&name, e),
     };
+    if let Some(seed) = args.shuffle {
+        shuffle::input(&mut statements, seed);
+    }
     if args.print_tptp {
         for s in &statements {
             println!("{}", tptp::show_statement(s));

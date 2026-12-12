@@ -678,7 +678,7 @@ impl Printer<'_> {
                 // the conjectures, negated together
                 let conj: Vec<usize> = inp.sources.iter().map(|&s| p.leaf(stmts, s)).collect();
                 let fs: Vec<String> =
-                    inp.sources.iter().map(|&s| tptp::show_formula(&stmts[s].form)).collect();
+                    inp.sources.iter().map(|&s| tptp::show_formula(stmts[s].written_form())).collect();
                 let formula =
                     if fs.len() == 1 { format!("~ {}", fs[0]) } else { format!("~ ({})", fs.join(" & ")) };
                 let r = p.add(Rec {

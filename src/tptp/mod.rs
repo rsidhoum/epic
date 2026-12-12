@@ -66,6 +66,26 @@ pub struct Statement {
     pub file: Arc<str>,
     /// The higher-order formula that `form` translates, as written.
     pub thf: Option<Arc<str>>,
+    /// With `--shuffle`, the statement as the input has it: `form` is a
+    /// reordering of its formula.
+    pub written: Option<Arc<Written>>,
+}
+
+/// A statement as the input has it, before `--shuffle` moved it and
+/// reordered the operands in its formula.
+#[derive(Debug)]
+pub struct Written {
+    /// Its place among the statements.
+    pub index: usize,
+    /// Its formula, which a proof cites.
+    pub form: PForm,
+}
+
+impl Statement {
+    /// The formula as the input writes it.
+    pub fn written_form(&self) -> &PForm {
+        self.written.as_ref().map_or(&self.form, |w| &w.form)
+    }
 }
 
 fn free_vars_term(t: &PTerm, bound: &mut Vec<String>, out: &mut Vec<String>) {

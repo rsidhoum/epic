@@ -220,3 +220,10 @@ ho-choice.p                  Theorem              --strategies fifo:lam:sine
 guess.p                      Unsatisfiable        --strategies eres:sine:gtg
 guess.p                      Unsatisfiable        --strategies fifo:sine:gtgp
 guess.p                      GaveUp               --strategies fifo:sine:gtgs,cost:sine:gtgs,unit:sine:gtgs,eres:sine:gtgs
+# shuffled input: the search sees another order, the proof cites the input
+shuffle.p                    Theorem              --strategies eres --shuffle 3
+shuffle.p                    Theorem              --shuffle 1
+nonunit.p                    Unsatisfiable        --strategies eres --shuffle 3
+equality.p                   Theorem              --shuffle 2
+ho-choice.p                  Theorem              --strategies eres:lam --shuffle 5
+guess.p                      Unsatisfiable        --strategies eres:sine:gtgp --shuffle 2

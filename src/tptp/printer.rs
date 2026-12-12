@@ -110,8 +110,9 @@ fn literals<'f>(f: &'f PForm, out: &mut Vec<&'f PForm>) {
 /// The statement as it stands in its file, as a leaf of a TSTP derivation:
 /// its language (`fof` or `cnf`), its formula and its `file()` source.
 pub fn leaf(s: &Statement) -> (&'static str, String, String) {
+    let form = s.written_form();
     let mut lits = Vec::new();
-    literals(&s.form, &mut lits);
+    literals(form, &mut lits);
     let mut clause = String::new();
     let is_clause = s.cnf
         && lits.iter().enumerate().all(|(i, l)| {
@@ -120,7 +121,7 @@ pub fn leaf(s: &Statement) -> (&'static str, String, String) {
             }
             show_literal(l, &mut clause)
         });
-    let body = if is_clause { format!("({})", clause) } else { show_formula(&s.form) };
+    let body = if is_clause { format!("({})", clause) } else { show_formula(form) };
     if &*s.file == EQUALITY_AXIOMS {
         return ("fof", body, "introduced(theory(equality),[])".into());
     }
