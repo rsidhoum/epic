@@ -380,3 +380,4 @@ nores.p                      Unsatisfiable        --strategies eres:axioms:urr:n
 nores.p                      GaveUp               --strategies eres:nores
 group.p                      Unsatisfiable        --strategies eres:nores
 dismatching.p                Unsatisfiable        --strategies fifo:dism,cost:dism
+activity.p                   Unsatisfiable        --strategies fifo:act4,cost:act4

@@ -54,51 +54,60 @@ impl Shape {
     /// Atom occurrences (with their values) that justify the value. Where
     /// there is a choice, the justification with the fewest `open` ones.
     pub fn justify(&self, vals: &[bool], open: &[bool]) -> Vec<(u32, bool)> {
+        self.justify_by(vals, &|just| just.iter().filter(|(i, _)| open[*i as usize]).count() as u64)
+    }
+
+    /// The same, where there is a choice, the justification of least
+    /// `cost` (the first one on a tie).
+    pub fn justify_by(&self, vals: &[bool], cost: &Cost) -> Vec<(u32, bool)> {
         let mut out = Vec::new();
-        self.justify_into(vals, open, &mut out);
+        self.justify_into(vals, cost, &mut out);
         out
     }
 
-    fn justify_into(&self, vals: &[bool], open: &[bool], out: &mut Vec<(u32, bool)>) {
+    fn justify_into(&self, vals: &[bool], cost: &Cost, out: &mut Vec<(u32, bool)>) {
         match self {
             Shape::Const(_) => {}
             Shape::Atom(i) => out.push((*i, vals[*i as usize])),
-            Shape::Not(a) => a.justify_into(vals, open, out),
+            Shape::Not(a) => a.justify_into(vals, cost, out),
             Shape::And(xs) | Shape::Or(xs) => {
                 let value = self.eval(vals);
                 if value == matches!(self, Shape::And(_)) {
-                    xs.iter().for_each(|x| x.justify_into(vals, open, out));
+                    xs.iter().for_each(|x| x.justify_into(vals, cost, out));
                 } else {
-                    out.extend(cheapest(xs.iter().filter(|x| x.eval(vals) == value), vals, open));
+                    out.extend(cheapest(xs.iter().filter(|x| x.eval(vals) == value), vals, cost));
                 }
             }
             Shape::Imp(a, b) => {
                 let (na, vb) = (!a.eval(vals), b.eval(vals));
                 if na || vb {
                     let sides = na.then_some(&**a).into_iter().chain(vb.then_some(&**b));
-                    out.extend(cheapest(sides, vals, open));
+                    out.extend(cheapest(sides, vals, cost));
                 } else {
-                    a.justify_into(vals, open, out);
-                    b.justify_into(vals, open, out);
+                    a.justify_into(vals, cost, out);
+                    b.justify_into(vals, cost, out);
                 }
             }
             Shape::Iff(a, b) => {
-                a.justify_into(vals, open, out);
-                b.justify_into(vals, open, out);
+                a.justify_into(vals, cost, out);
+                b.justify_into(vals, cost, out);
             }
         }
     }
 }
 
-/// The justification of one of the shapes with the fewest open occurrences.
-fn cheapest<'a>(shapes: impl Iterator<Item = &'a Shape>, vals: &[bool], open: &[bool]) -> Vec<(u32, bool)> {
-    let mut best: Option<(usize, Vec<(u32, bool)>)> = None;
+/// The cost of a justification: its atom occurrences with their values.
+pub type Cost<'a> = dyn Fn(&[(u32, bool)]) -> u64 + 'a;
+
+/// The justification of one of the shapes of least cost.
+fn cheapest<'a>(shapes: impl Iterator<Item = &'a Shape>, vals: &[bool], cost: &Cost) -> Vec<(u32, bool)> {
+    let mut best: Option<(u64, Vec<(u32, bool)>)> = None;
     for s in shapes {
-        let just = s.justify(vals, open);
-        let cost = just.iter().filter(|(i, _)| open[*i as usize]).count();
-        if best.as_ref().is_none_or(|(c, _)| cost < *c) {
-            best = Some((cost, just));
-            if cost == 0 {
+        let just = s.justify_by(vals, cost);
+        let c = cost(&just);
+        if best.as_ref().is_none_or(|(b, _)| c < *b) {
+            best = Some((c, just));
+            if c == 0 {
                 break;
             }
         }

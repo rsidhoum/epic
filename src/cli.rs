@@ -147,6 +147,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             age_ratio: 1,
             cheapest_first: false,
             dismatching: false,
+            activity: 0,
         },
     };
     let mut file = None;

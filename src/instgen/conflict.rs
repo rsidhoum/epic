@@ -38,6 +38,9 @@ pub(super) struct Lit {
     pub(super) always: bool,
     /// Waiting in the queue of literals to expand.
     pub(super) queued: bool,
+    /// The instances made from its conflicts (as the literal of the
+    /// instance specialized).
+    pub(super) activity: u32,
 }
 
 /// A conflict found and not yet turned into an instance: literal `lit` of
@@ -288,6 +291,7 @@ impl InstGen<'_> {
             fresh: true,
             always: false,
             queued: false,
+            activity: 0,
         });
         self.lit_of.insert((atom, val), id);
         self.lit_index.entry((pred, val)).or_insert_with(Index::new).insert(&fp, id);

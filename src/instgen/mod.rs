@@ -22,7 +22,10 @@
 //! For the current variant of an instance of an active schema we *select*
 //! literals that justify its matrix in M; so we do for the input formulas
 //! and for the bodies of the terms that are not active (those are
-//! witnesses). A *conflict* is a pair of selected literals of opposite sign
+//! witnesses). Where M leaves a choice, an instance takes the justification
+//! with the fewest open literals; with literal activity (`actN`, as
+//! iProver's), it gives up first the literals that have made many
+//! instances. A *conflict* is a pair of selected literals of opposite sign
 //! that unify, and asks for a more specific instance. Which literals unify
 //! is computed once, when a literal is first met. Each round looks only at
 //! literals that are newly selected (or selected by a new instance), and
@@ -75,6 +78,10 @@ pub struct Options {
     /// Dismatching constraints: an instance made from another blocks its
     /// own instances there (see `conflict`).
     pub dismatching: bool,
+    /// Literal activity, if not 0: where the model leaves a choice, an
+    /// instance gives up a selected literal for every this many instances
+    /// that the literal has made (see `select_in_instances`).
+    pub activity: u32,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
@@ -86,6 +93,10 @@ fifo:dism, cost:dism
             made from another blocks the instances
             of itself that a later conflict of the
             other one asks for
+fifo:actN, cost:actN
+            literal activity: a selected literal
+            that made N instances is given up for
+            another one true in the model
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
@@ -97,15 +108,18 @@ pub struct Settings {
     pub axioms: bool,
     /// See `Options::dismatching`.
     pub dismatching: bool,
+    /// See `Options::activity`.
+    pub activity: u32,
 }
 
 impl Settings {
-    /// Reads a setting of the strategy string (`axioms`, `dism`); false if
-    /// it is not one of `fifo` and `cost`.
+    /// Reads a setting of the strategy string (`axioms`, `dism`, `act500`);
+    /// false if it is not one of `fifo` and `cost`.
     pub fn set(&mut self, s: &str) -> bool {
-        match s {
-            "axioms" => self.axioms = true,
-            "dism" => self.dismatching = true,
+        match crate::strategy::setting(s) {
+            ("axioms", None) => self.axioms = true,
+            ("dism", None) => self.dismatching = true,
+            ("act", Some(n)) if n > 0 => self.activity = n,
             _ => return false,
         }
         true
@@ -119,6 +133,8 @@ struct Stats {
     unifications: usize,
     /// Instances that a dismatching constraint blocked.
     dismatched: usize,
+    /// Justifications of instances that literal activity changed.
+    moved: usize,
 }
 
 pub struct InstGen<'a> {
@@ -378,6 +394,7 @@ impl<'a> InstGen<'a> {
             self.add_inst(key);
             if (self.r.instances(), self.insts.len()) != size {
                 added += 1;
+                self.lits[p.lit as usize].activity += 1;
             }
         }
         let more = self.superposition(batch);
@@ -539,6 +556,23 @@ impl<'a> InstGen<'a> {
                 continue; // not (yet) constrained by the SAT problem
             }
             let mut just = shape.justify(&vals, &var.open);
+            if self.opts.activity > 0 {
+                let busy = self.busy(&var.pats, &just);
+                if busy > 0 {
+                    // the busiest literals are given up where the model
+                    // leaves a choice: the justifications are ordered by
+                    // the activity of their literals, then as before
+                    let cost = |j: &[(u32, bool)]| {
+                        (self.busy(&var.pats, j) << 32)
+                            + j.iter().filter(|x| var.open[x.0 as usize]).count() as u64
+                    };
+                    let other = shape.justify_by(&vals, &cost);
+                    if self.busy(&var.pats, &other) < busy {
+                        self.stats.moved += 1;
+                        just = other;
+                    }
+                }
+            }
             just.sort_unstable();
             just.dedup();
             let lits: Vec<(AtomId, AtomId, bool)> =
@@ -547,6 +581,17 @@ impl<'a> InstGen<'a> {
                 self.select((a, v), g, Some((i as u32, k as u32)), selected);
             }
         }
+    }
+
+    /// With literal activity: how busy the literals of a justification of
+    /// an instance (its atoms `pats`) are, each counted once per `activity`
+    /// instances it has made.
+    fn busy(&self, pats: &[AtomId], just: &[(u32, bool)]) -> u64 {
+        let level = |&(occ, v): &(u32, bool)| {
+            let l = self.lit_of.get(&(pats[occ as usize], v));
+            l.map_or(0, |&l| (self.lits[l as usize].activity / self.opts.activity) as u64)
+        };
+        just.iter().map(level).sum()
     }
 
     fn trace_round(&self, active: &[bool], selected: &[u32]) {
