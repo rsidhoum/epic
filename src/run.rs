@@ -112,8 +112,8 @@ impl Run<'_> {
             let share = self.args.shares.get(m.number).copied().filter(|&x| x > 0.0).unwrap_or(1.0);
             m.used += t0.elapsed().as_secs_f64() / share;
             match step {
-                Step::Continue => {}
-                Step::Stopped => {
+                Step::Continue if !self.over_memory(&self.args.strategies[m.number], &mut *m.search) => {}
+                Step::Continue | Step::Stopped => {
                     members.remove(i);
                 }
                 Step::Done(outcome) => {
@@ -123,6 +123,17 @@ impl Run<'_> {
                 }
             }
         }
+    }
+
+    /// Is the store of the search over the memory limit? The search then
+    /// stops; -v says so.
+    fn over_memory<'a>(&self, strategy: &Strategy, search: &mut (dyn Search<'a> + 'a)) -> bool {
+        let Some(mb) = self.args.memory_limit else { return false };
+        let over = search.refutation().st.bytes() > mb.saturating_mul(1 << 20);
+        if over && self.args.verbose {
+            println!("% memory: {strategy} stops, its store is over {mb} MB");
+        }
+        over
     }
 
     /// Is the list a schedule, with times?
@@ -167,8 +178,8 @@ impl Run<'_> {
             };
             loop {
                 match search.step() {
-                    Step::Continue => {}
-                    Step::Stopped => {
+                    Step::Continue if !self.over_memory(&strategy, &mut *search) => {}
+                    Step::Continue | Step::Stopped => {
                         turns.stopped(number, false);
                         break;
                     }

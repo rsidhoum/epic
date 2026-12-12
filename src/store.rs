@@ -189,6 +189,28 @@ impl Store {
         }
     }
 
+    /// About how many bytes the store takes: its tables, without what their
+    /// entries point to (arguments, operands, names). Cheap enough to be
+    /// checked after every step of a search (`--memory-limit`).
+    pub fn bytes(&self) -> usize {
+        use std::mem::size_of;
+        // a hash table entry: the key, the value, a control byte
+        fn table<K, V>(m: &FxHashMap<K, V>) -> usize {
+            m.capacity() * (size_of::<(K, V)>() + 1)
+        }
+        self.syms.capacity() * size_of::<Symbol>()
+            + self.terms.capacity() * size_of::<TermInfo>()
+            + self.atoms.capacity() * size_of::<AtomInfo>()
+            + self.forms.capacity() * (size_of::<FNode>() + 1)
+            + self.types.capacity() * size_of::<EpsType>()
+            + table(&self.sym_map)
+            + table(&self.term_map)
+            + table(&self.term_more)
+            + table(&self.atom_map)
+            + table(&self.form_map)
+            + table(&self.type_map)
+    }
+
     /// The epsilon type of a symbol, if it is an epsilon symbol.
     pub fn eps_type_of_sym(&self, s: SymId) -> Option<u32> {
         match self.syms[s as usize].kind {

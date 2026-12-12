@@ -34,6 +34,8 @@ struct Running {
     child: Child,
     /// Its time is what is left of the run's, not a slice of its own.
     to_the_end: bool,
+    /// Killed for its memory.
+    over_memory: bool,
 }
 
 /// Runs the strategies of `args` in child processes; the exit code.
@@ -83,10 +85,19 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
                     let _ = tx.send((id, out));
                 });
             }
-            running.push(Running { id, number, strategy: *strategy, child, to_the_end: slice.is_none() });
+            let to_the_end = slice.is_none();
+            running.push(Running { id, number, strategy: *strategy, child, to_the_end, over_memory: false });
         }
         if running.is_empty() {
             break;
+        }
+        if let Some(mb) = args.memory_limit {
+            for r in running.iter_mut().filter(|r| !r.over_memory) {
+                if resident(r.child.id()).is_some_and(|kb| kb > mb.saturating_mul(1024)) {
+                    let _ = r.child.kill();
+                    r.over_memory = true;
+                }
+            }
         }
         let (id, out) = match rx.recv_timeout(POLL) {
             Ok(message) => message,
@@ -117,7 +128,8 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
             }
             _ => turns.stopped(r.number, false),
         }
-        ends.push(format!("{} {}", r.strategy, how(status, exit)));
+        let how = if r.over_memory { "memory".to_string() } else { how(status, exit) };
+        ends.push(format!("{} {how}", r.strategy));
     }
     if run::claim_report() {
         let mut out = std::io::stdout().lock();
@@ -158,6 +170,13 @@ fn spawn(exe: &Path, args: &Args, strategy: &Strategy, time: Option<Duration>) -
     c.arg("--age-ratio").arg(o.age_ratio.to_string());
     c.arg(&args.file);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()
+}
+
+/// The resident memory of a process, in kB (`VmRSS` in /proc).
+fn resident(pid: u32) -> Option<usize> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+    line.split_whitespace().next()?.parse().ok()
 }
 
 /// Kills the children, and waits for them to end.

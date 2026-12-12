@@ -106,6 +106,9 @@ Strategies:
                         (epic with -s and -t), at most --cores at a
                         time, in turn as a schedule: a child that runs
                         out of memory does not end the others
+      --memory-limit MB with --processes, kill a child whose memory is
+                        over MB megabytes; without, stop a search whose
+                        store of terms, atoms and formulas is over it
 
 Instance generation:
       --batch N         most instances added per round (2048), unless the
@@ -145,6 +148,8 @@ pub struct Args {
     pub repeat: bool,
     /// Run each strategy in a child process.
     pub processes: bool,
+    /// Megabytes: of a child process, or of the store of a search.
+    pub memory_limit: Option<usize>,
     pub instgen: instgen::Options,
 }
 
@@ -186,6 +191,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         cores: 0,
         repeat: false,
         processes: false,
+        memory_limit: None,
         instgen: instgen::Options {
             batch: 2048,
             max_weight: 400,
@@ -227,6 +233,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--cores" => a.cores = parse_value(&arg, &value()?)?,
             "--repeat" => a.repeat = true,
             "--processes" => a.processes = true,
+            "--memory-limit" => a.memory_limit = Some(parse_value(&arg, &value()?)?),
             "--shares" => {
                 a.shares = value()?.split(',').map(|x| parse_value(&arg, x)).collect::<Result<_, _>>()?
             }
