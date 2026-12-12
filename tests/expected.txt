@@ -385,3 +385,6 @@ selection-instances.p        Theorem              --strategies fifo:sel=+sign,co
 conflict-queues.p            Theorem              --strategies fifo:q=1w@goal,cost:q=1w@unit
 conflict-queues.p            GaveUp               --strategies fifo:q=1w@-goal
 conflict-queues.p            Theorem              --strategies fifo:q=2goal.w/1age,cost:q=4depth.far/1vars.maxlit.sym/1lits.age
+restarts.p                   Unsatisfiable        --strategies fifo:learn10,cost:learn30:lf3
+group.p                      Unsatisfiable        --strategies fifo:learn5
+ho-induction.p               Theorem              --strategies fifo:lam:learn5

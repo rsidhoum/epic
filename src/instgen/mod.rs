@@ -34,7 +34,10 @@
 //! conflict in a pool. The pool is consumed in batches, alternately the
 //! cheapest and the oldest pending conflict, or from the queues of a plan
 //! (`q=`, see `conflict`), and a pending conflict is only turned into an
-//! instance when it is taken.
+//! instance when it is taken. With learning restarts (`learnN`), the
+//! instances, the selection and the conflicts are forgotten at growing
+//! intervals, and the search starts again from the most general
+//! instances, in the SAT problem it has built.
 //!
 //! With native equality, unit superposition between the selected literals
 //! asks for instances too (see `equality`).
@@ -92,6 +95,12 @@ pub struct Options {
     /// If set: the pending conflicts are taken from these queues, in place
     /// of the cheapest and the oldest in turn (see `conflict`).
     pub plan: Option<Plan>,
+    /// Learning restarts, if not 0: once this many instances are made, the
+    /// search starts again from the most general instances, with the SAT
+    /// problem it has built (see `restart`).
+    pub learn: u32,
+    /// The interval between restarts grows by this factor.
+    pub learn_factor: u32,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
@@ -126,6 +135,14 @@ fifo:q=PLAN, cost:q=PLAN
             one), lits (atoms of its block); the
             classes unit and goal (a block of a
             conjecture)
+fifo:learnN, cost:learnN
+            learning restarts: after N instances,
+            start again from the most general ones,
+            keeping the SAT problem, as iProver's
+            --inst_learning_loop_flag
+fifo:lfN, cost:lfN
+            the instances between two restarts grow
+            by the factor N (2)
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
@@ -143,6 +160,10 @@ pub struct Settings {
     pub selection: Criteria,
     /// See `Options::plan`.
     pub plan: Option<Plan>,
+    /// See `Options::learn`.
+    pub learn: u32,
+    /// See `Options::learn_factor`; 0 for the default, 2.
+    pub learn_factor: u32,
 }
 
 impl Settings {
@@ -163,6 +184,8 @@ impl Settings {
             ("axioms", None) => self.axioms = true,
             ("dism", None) => self.dismatching = true,
             ("act", Some(n)) if n > 0 => self.activity = n,
+            ("learn", Some(n)) if n > 0 => self.learn = n,
+            ("lf", Some(n)) if n > 0 => self.learn_factor = n,
             _ => return false,
         }
         true
@@ -182,6 +205,8 @@ struct Stats {
     reselected: usize,
     /// Pending conflicts that no queue of the plan takes.
     unqueued: usize,
+    /// Learning restarts.
+    restarts: usize,
 }
 
 pub struct InstGen<'a> {
@@ -254,6 +279,12 @@ pub struct InstGen<'a> {
     /// With a plan: the queues of the pending conflicts, by their numbers
     /// in `pool`, in place of `pool_by_cost` and the oldest.
     queues: Option<Queues>,
+    /// With learning restarts: the instances made since the last start
+    /// that call for the next one, the instances at that start, and the
+    /// critical formulas and lemmas of the SAT problem then.
+    learn_bound: usize,
+    learn_base: usize,
+    learn_sat: (usize, usize),
 }
 
 /// The rank of the worst literal of a justification (see `Criteria`).
@@ -361,6 +392,9 @@ impl<'a> InstGen<'a> {
             pool_oldest: 0,
             pool_picks: 0,
             queues: opts.plan.map(Queues::new),
+            learn_bound: opts.learn as usize,
+            learn_base: 0,
+            learn_sat: (0, 0),
         };
         me.left_out = using.left_out;
         if opts.selection.uses_conjecture() || opts.plan.is_some_and(|p| p.uses(Crit::Far)) {
@@ -388,7 +422,49 @@ impl<'a> InstGen<'a> {
         let atoms = me.r.add_inputs_except(&me.left_out);
         me.register(atoms);
         me.initial = false;
+        me.learn_base = me.insts.len();
         me
+    }
+
+    /// A learning restart, as iProver's: the instances, the selected
+    /// literals and the conflicts are forgotten, and every schema is back
+    /// to its most general instance. The SAT problem stays, with all the
+    /// critical formulas made so far: its models now guide the search from
+    /// the start, and the instances they ask for again cost nothing new.
+    fn restart(&mut self) {
+        self.stats.restarts += 1;
+        self.learn_bound = self.learn_bound.saturating_mul(self.opts.learn_factor.max(1) as usize);
+        self.insts.clear();
+        self.inst_keys.clear();
+        self.made.clear();
+        self.made_from.clear();
+        self.lits.clear();
+        self.lit_of.clear();
+        self.lit_index.clear();
+        self.queue.clear();
+        self.queue_by_cost.clear();
+        self.queue_picks = 0;
+        self.pool.clear();
+        self.pool_by_cost.clear();
+        self.pool_live = 0;
+        self.pool_oldest = 0;
+        self.pool_picks = 0;
+        self.queues = self.opts.plan.map(Queues::new);
+        if let Some(old) = &self.eq {
+            // its facts depend on the selected literals
+            let (clashes, lemmas) = (old.nclashes, old.nlemmas);
+            let kept = self.r.inputs.iter().zip(&self.left_out).filter(|x| !x.1).map(|x| x.0.form);
+            let mut eq = Equality::new(self.r.st, kept, self.opts.max_weight);
+            (eq.nclashes, eq.nlemmas) = (clashes, lemmas);
+            self.eq = Some(eq);
+        }
+        for si in 0..self.schemas.len() {
+            let n = self.schemas[si].templates.len() as u32;
+            let theta: Vec<TermId> = (0..n).map(|i| self.r.st.var(i)).collect();
+            self.add_inst((si as u32, theta), 0);
+        }
+        self.learn_base = self.insts.len();
+        self.learn_sat = (self.r.instances(), self.r.lemmas());
     }
 
     /// Which types head a block of their own.
@@ -444,6 +520,14 @@ impl<'a> InstGen<'a> {
 
     /// One round: a SAT call, then the instances its model asks for.
     fn round(&mut self) -> Step {
+        // a restart without new critical formulas would only search again
+        // as from the last one
+        if self.opts.learn > 0
+            && self.insts.len() - self.learn_base >= self.learn_bound
+            && (self.r.instances(), self.r.lemmas()) != self.learn_sat
+        {
+            self.restart();
+        }
         self.r.stats.rounds += 1;
         self.unfold_atoms();
         match self.r.solve() {

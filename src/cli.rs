@@ -150,6 +150,8 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             activity: 0,
             selection: instgen::Criteria::default(),
             plan: None,
+            learn: 0,
+            learn_factor: 2,
         },
     };
     let mut file = None;

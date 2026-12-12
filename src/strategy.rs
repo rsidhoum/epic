@@ -179,6 +179,8 @@ impl Strategy {
                     activity: s.activity,
                     selection: s.selection,
                     plan: s.plan,
+                    learn: s.learn,
+                    learn_factor: if s.learn_factor > 0 { s.learn_factor } else { options.learn_factor },
                     ..options
                 };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
