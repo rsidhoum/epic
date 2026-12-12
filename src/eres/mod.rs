@@ -103,7 +103,7 @@ mod select;
 mod subsume;
 mod urr;
 
-use crate::clausify::{Defs, Lit, NAME_ABOVE, clause_form, clausify_from, distribute, expand_defs};
+use crate::clausify::{Defs, Lit, NAME_ABOVE, Shared, clause_form, clausify_from, distribute, expand_defs};
 use crate::euf::NoLemmas;
 use crate::hol::Lambda;
 use crate::index::dtree::DTree;
@@ -213,8 +213,10 @@ struct Clause {
 struct Stats {
     pub input_clauses: usize,
     /// Atoms `$defN` that name subformulas of the input (`nmN`, or inputs
-    /// of too many clauses).
+    /// of too many clauses), and with `nmN` the subformulas that got a name
+    /// made before for the same clauses.
     pub names: usize,
+    pub shared_names: usize,
     pub given: usize,
     pub generated: usize,
     pub tautologies: usize,
@@ -477,7 +479,8 @@ eres:orphans
             inferred from it go too
 eres:nmN    name the subformulas of more than N
             clauses in every input (else only in
-            inputs of more than 256 clauses, N 16)
+            inputs of more than 256 clauses, N 16);
+            equal subformulas share their name
 eres:pure   leave out the input clauses with a
             predicate of one sign only in the
             clauses left (not equality)
@@ -1243,6 +1246,8 @@ impl Eres {
         let levels = using.input_levels();
         // per input clause: does it stay, whatever the settings?
         let mut fixed = Vec::new();
+        // with `nmN`, the names of equal subformulas are shared
+        let mut shared = Shared::default();
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
             if using.left_out[i] {
@@ -1277,7 +1282,8 @@ impl Eres {
                     // too many clauses, or `nmN`: name subformulas by
                     // definitions
                     let above = named.map_or(NAME_ABOVE, |n| n as usize);
-                    let (cs, defs, n) = clausify_from(st, std::slice::from_ref(l), me.ndefs, above);
+                    let share = named.map(|_| &mut shared);
+                    let (cs, defs, n) = clausify_from(st, std::slice::from_ref(l), me.ndefs, above, share);
                     me.stats.names += n - me.ndefs;
                     me.ndefs = n;
                     me.defs.extend(defs);
@@ -1304,6 +1310,7 @@ impl Eres {
             }
             fixed.resize(me.clauses.len(), using.own[i]);
         }
+        me.stats.shared_names = shared.hits;
         if opts.pure || opts.bce || opts.semf {
             me.prune(st, &fixed);
         }

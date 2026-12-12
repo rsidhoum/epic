@@ -20,21 +20,36 @@ pub struct InputClause {
 /// introduces: by predicate, the variables and the formula it stands for.
 pub type Defs = FxHashMap<SymId, (Box<[u32]>, FId)>;
 
+/// The names made so far, by what they stand for with its variables
+/// numbered `0..` in order of occurrence, so that a subformula named again,
+/// in this input or another, gets the same name (`eres:nmN`).
+#[derive(Default)]
+pub struct Shared {
+    names: FxHashMap<FId, SymId>,
+    /// Names given again.
+    pub hits: usize,
+}
+
 /// The clauses of the lifted input formulas, with the definitions of the
 /// atoms they introduce, numbered from `$def{start}` on; also the number
 /// after the last one. A disjunction is named when it would multiply out
 /// to more than `above` clauses (`NAME_ABOVE` unless a strategy says).
+/// With `shared`, a name already made for the same clauses is used again,
+/// and makes no definition clauses: those of its first use stand for
+/// every instance.
 pub fn clausify_from(
     st: &mut Store,
     inputs: &[Lifted],
     start: usize,
     above: usize,
+    mut shared: Option<&mut Shared>,
 ) -> (Vec<InputClause>, Defs, usize) {
     let mut defs = start;
     let mut all = Vec::new();
     let mut bodies = Defs::default();
     for l in inputs {
-        let mut cnf = Cnf { st, defs, above, extra: Vec::new(), bodies: &mut bodies };
+        let shared = shared.as_deref_mut();
+        let mut cnf = Cnf { st, defs, above, shared, extra: Vec::new(), bodies: &mut bodies };
         let mut cs = cnf.clauses(l.lifted, true);
         cs.extend(std::mem::take(&mut cnf.extra));
         defs = cnf.defs;
@@ -122,6 +137,8 @@ struct Cnf<'a> {
     defs: usize,
     /// A product of more clauses than this is named.
     above: usize,
+    /// The names to use again, if they are shared.
+    shared: Option<&'a mut Shared>,
     /// Definition clauses produced on the way.
     extra: Vec<Vec<Lit>>,
     /// What each definition stands for.
@@ -219,7 +236,18 @@ impl<'a> Cnf<'a> {
                 }
             }
         }
+        let key = self.shared.is_some().then(|| self.key(&cs, &vars));
+        if let (Some(key), Some(shared)) = (key, &mut self.shared)
+            && let Some(&p) = shared.names.get(&key)
+        {
+            shared.hits += 1;
+            let args: Vec<TermId> = vars.iter().map(|&v| self.st.var(v)).collect();
+            return (self.st.atom(p, args), true);
+        }
         let p = self.st.sym(&format!("$def{}", self.defs), vars.len() as u32, true);
+        if let (Some(key), Some(shared)) = (key, &mut self.shared) {
+            shared.names.insert(key, p);
+        }
         self.defs += 1;
         let conj: Vec<FId> = cs.iter().map(|c| clause_form(self.st, c)).collect();
         let body = self.st.f_and(conj);
@@ -231,6 +259,18 @@ impl<'a> Cnf<'a> {
             self.extra.push(c);
         }
         (d, true)
+    }
+
+    /// The conjunction of the clauses `cs`, their variables `vars` numbered
+    /// `0..`: two sets of clauses equal up to the names of their variables
+    /// have the same.
+    fn key(&mut self, cs: &[Vec<Lit>], vars: &[u32]) -> FId {
+        let conj: Vec<FId> = cs.iter().map(|c| clause_form(self.st, c)).collect();
+        let body = self.st.f_and(conj);
+        let targets: Vec<TermId> = (0..vars.len() as u32).map(|k| self.st.var(k)).collect();
+        let map: FxHashMap<u32, TermId> = vars.iter().copied().zip(targets).collect();
+        let env = |v: u32| map.get(&v).copied();
+        self.st.subst_form(body, &env, &mut FxHashMap::default(), &mut FxHashMap::default())
     }
 }
 
