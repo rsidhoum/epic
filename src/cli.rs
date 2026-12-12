@@ -68,6 +68,9 @@ Strategies:
                                       before the search
                           NAME:ms     move quantifiers inward
                                       (miniscoping) before the search
+                          NAME:defimp keep p => F or F => p of a
+                                      definition p <=> F where p is used
+                                      in one polarity only
                           NAME:nodw   every symbol weighs 1 in the order
                                       on terms, also one that an input
                                       equation defines, which then is

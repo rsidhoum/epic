@@ -1,6 +1,8 @@
 //! Rewriting of the input formulas before the search, by settings common to
 //! every search: `simp` drops `$true` and `$false` and merges nested
-//! connectives (`simplify`), `ms` moves quantifiers inward (`miniscope`).
+//! connectives (`simplify`), `ms` moves quantifiers inward (`miniscope`),
+//! `defimp` keeps one direction of a definition used in one polarity
+//! (`one_way`).
 //!
 //! A strategy with such a setting rewrites each statement F into a formula
 //! M, in its own store. The search reads the translation of M in place of
@@ -49,6 +51,9 @@ pub struct Settings {
     pub simp: bool,
     /// Move quantifiers inward (`ms`).
     pub ms: bool,
+    /// Keep one direction of a definition whose predicate is used in one
+    /// polarity only (`defimp`).
+    pub defimp: bool,
 }
 
 impl Settings {
@@ -57,6 +62,7 @@ impl Settings {
         match s {
             "simp" => self.simp = true,
             "ms" => self.ms = true,
+            "defimp" => self.defimp = true,
             _ => return false,
         }
         true
@@ -64,7 +70,7 @@ impl Settings {
 
     /// The settings that `set` reads to make these.
     pub fn settings(&self) -> Vec<String> {
-        let all = [(self.simp, "simp"), (self.ms, "ms")];
+        let all = [(self.simp, "simp"), (self.ms, "ms"), (self.defimp, "defimp")];
         all.iter().filter(|s| s.0).map(|s| s.1.to_string()).collect()
     }
 
@@ -72,8 +78,10 @@ impl Settings {
     /// changes it. The statements are closed, with one variable per
     /// quantifier, each with a name of its own (`Apart`).
     fn apply(&self, statements: &[Statement]) -> Vec<Option<PForm>> {
-        let rewrite = |s: &Statement| {
-            let (mut f, mut changed) = (s.form.clone(), false);
+        let weakened = if self.defimp { one_way(statements) } else { vec![None; statements.len()] };
+        let rewrite = |(s, w): (&Statement, Option<PForm>)| {
+            let mut changed = w.is_some();
+            let mut f = w.unwrap_or_else(|| s.form.clone());
             if self.simp {
                 f = simplify(f, &mut changed);
             }
@@ -82,7 +90,128 @@ impl Settings {
             }
             changed.then_some(f)
         };
-        statements.iter().map(rewrite).collect()
+        statements.iter().zip(weakened).map(rewrite).collect()
+    }
+}
+
+/// The polarities of a predicate: it occurs asserted, denied.
+const POS: u8 = 1;
+const NEG: u8 = 2;
+
+/// A predicate: name and arity.
+type Key<'a> = (&'a str, usize);
+
+/// Per statement, if it is the definition of a predicate `p` (see
+/// `definition`) that occurs in one polarity only in the other statements
+/// (εpic's own axioms and the conjecture included), the definition with
+/// one direction left: `p => F` if `p` occurs only positively, or nowhere,
+/// `F => p` if only negatively. A model of the problem with it gives one of
+/// the problem with the definition, where `p` is read as F: the other
+/// statements stay true, as `p` only grows (or shrinks) where they want it
+/// to. A predicate with two definitions keeps them: each is the other's
+/// use under an equivalence, and so are the predicates of F, so that the
+/// definitions weakened together say nothing of each other's predicates.
+fn one_way(statements: &[Statement]) -> Vec<Option<PForm>> {
+    let heads: Vec<Option<(Key, bool)>> = statements
+        .iter()
+        .map(|s| if s.role == Role::Conjecture || own(s) { None } else { definition(&s.form) })
+        .collect();
+    let (mut uses, mut defined) = (FxHashMap::default(), FxHashMap::default());
+    for (s, head) in statements.iter().zip(&heads) {
+        match head {
+            Some((p, _)) => {
+                *defined.entry(*p).or_insert(0) += 1;
+                polarities(&s.form, 0, Some(*p), &mut uses);
+            }
+            None => polarities(&s.form, if s.role == Role::Conjecture { -1 } else { 1 }, None, &mut uses),
+        }
+    }
+    let weaken = |(s, head): (&Statement, &Option<(Key, bool)>)| {
+        let (p, left) = (*head)?;
+        let bits = uses.get(&p).copied().unwrap_or(0);
+        let positive = match (bits & NEG == 0, bits & POS == 0) {
+            _ if defined[&p] > 1 => return None,
+            (true, _) => true,
+            (false, true) => false,
+            (false, false) => return None,
+        };
+        Some(implication(&s.form, left, positive))
+    };
+    statements.iter().zip(&heads).map(weaken).collect()
+}
+
+/// The predicate of a definition `! [X1,..,Xn] : (p(X1,..,Xn) <=> F)`, and
+/// whether it is on the left (`! [..] : (F <=> p(..))` is one too): the Xi
+/// are distinct variables, the free variables of F are among them, and `p`
+/// does not occur in F.
+fn definition(f: &PForm) -> Option<(Key<'_>, bool)> {
+    let mut f = f;
+    while let PForm::Forall(_, body) = f {
+        f = body;
+    }
+    let PForm::Iff(a, b) = f else { return None };
+    defines(a, b).map(|p| (p, true)).or_else(|| defines(b, a).map(|p| (p, false)))
+}
+
+/// The predicate of the atom `a`, if `a <=> f` defines it (see
+/// `definition`).
+fn defines<'a>(a: &'a PForm, f: &PForm) -> Option<Key<'a>> {
+    let PForm::Atom(p, args) = a else { return None };
+    let mut vars: Vec<&str> = Vec::new();
+    for t in args {
+        match t {
+            PTerm::Var(x) if !vars.contains(&x.as_str()) => vars.push(x),
+            _ => return None,
+        }
+    }
+    let mut free = Vec::new();
+    free_vars(f, &mut Vec::new(), &mut free);
+    let mut uses = FxHashMap::default();
+    polarities(f, 0, None, &mut uses);
+    let key = (p.as_str(), args.len());
+    (free.iter().all(|x| vars.contains(&x.as_str())) && !uses.contains_key(&key)).then_some(key)
+}
+
+/// Add the polarities of the predicates of `f`, of polarity `pol`, to
+/// `uses`, but not those of the defined atom `head` of a definition.
+fn polarities<'a>(f: &'a PForm, pol: i8, head: Option<Key>, uses: &mut FxHashMap<Key<'a>, u8>) {
+    match f {
+        PForm::True | PForm::False | PForm::Eq(..) => {}
+        PForm::Atom(p, args) => {
+            let key = (p.as_str(), args.len());
+            if head != Some(key) {
+                *uses.entry(key).or_default() |= match pol {
+                    1 => POS,
+                    -1 => NEG,
+                    _ => POS | NEG,
+                };
+            }
+        }
+        PForm::Not(a) => polarities(a, -pol, head, uses),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| polarities(x, pol, head, uses)),
+        PForm::Imp(a, b) => {
+            polarities(a, -pol, head, uses);
+            polarities(b, pol, head, uses);
+        }
+        PForm::Iff(a, b) => {
+            polarities(a, 0, head, uses);
+            polarities(b, 0, head, uses);
+        }
+        PForm::Forall(_, b) | PForm::Exists(_, b) => polarities(b, pol, head, uses),
+    }
+}
+
+/// The definition `f` (see `definition`, `left`: the atom is on the left)
+/// with only `p => F` (`positive`) or `F => p` left.
+fn implication(f: &PForm, left: bool, positive: bool) -> PForm {
+    match f {
+        PForm::Forall(vs, body) => PForm::Forall(vs.clone(), Box::new(implication(body, left, positive))),
+        PForm::Iff(a, b) => {
+            let (atom, other) = if left { (a, b) } else { (b, a) };
+            let (a, b) = if positive { (atom, other) } else { (other, atom) };
+            PForm::Imp(a.clone(), b.clone())
+        }
+        _ => unreachable!("not a definition"),
     }
 }
 
@@ -1077,6 +1206,41 @@ mod tests {
         same("! [X] : ~ p(X)");
         same("! [X] : (p(X) => q(X))");
         same("! [X] : (p(X) | q(X))");
+    }
+
+    /// Which definitions keep one direction, and which.
+    #[test]
+    fn a_definition_used_in_one_polarity_keeps_one_direction() {
+        let weakened = |forms: &[(&str, Role)]| {
+            let statements: Vec<Statement> = forms.iter().map(|(f, r)| statement("s", *r, f)).collect();
+            let shown = |f: Option<PForm>| f.map(|f| crate::tptp::show_formula(&f));
+            one_way(&statements).into_iter().map(shown).collect::<Vec<_>>()
+        };
+        let show = |src: &str| Some(crate::tptp::show_formula(&formula(src)));
+        let (ax, conj) = (Role::Axiom, Role::Conjecture);
+        let d = "! [X] : (p(X) <=> ? [Y] : r(X,Y))";
+        // only positive, only negative (in the conjecture), on the right
+        let w = weakened(&[(d, ax), ("p(a)", ax)]);
+        assert_eq!(w, [show("! [X] : (p(X) => ? [Y] : r(X,Y))"), None]);
+        let w = weakened(&[(d, ax), ("p(a)", conj)]);
+        assert_eq!(w, [show("! [X] : ((? [Y] : r(X,Y)) => p(X))"), None]);
+        let w = weakened(&[("! [X] : ((? [Y] : r(X,Y)) <=> p(X))", ax), ("~ p(a)", ax)]);
+        assert_eq!(w, [show("! [X] : ((? [Y] : r(X,Y)) => p(X))"), None]);
+        // nowhere else
+        assert_eq!(weakened(&[(d, ax)]), [show("! [X] : (p(X) => ? [Y] : r(X,Y))")]);
+        // both polarities, under an equivalence, two definitions, p in F,
+        // a conjecture, an argument that is no variable, a free variable
+        assert_eq!(weakened(&[(d, ax), ("p(a) => p(b)", ax)]), [None, None]);
+        assert_eq!(weakened(&[(d, ax), ("p(a) <=> q(b)", ax)]), [None, None]);
+        assert_eq!(weakened(&[(d, ax), ("! [X] : (p(X) <=> s(X))", ax)]), [None, None]);
+        assert_eq!(weakened(&[("! [X] : (p(X) <=> p(f(X)))", ax)]), [None]);
+        assert_eq!(weakened(&[(d, conj)]), [None]);
+        assert_eq!(weakened(&[("! [X] : (p(f(X)) <=> r(X,X))", ax)]), [None]);
+        assert_eq!(weakened(&[("! [X,Y] : (p(X) <=> r(X,f(Y)))", ax)]), [None]);
+        // the predicates of F are used under an equivalence: q keeps its
+        // definition
+        let w = weakened(&[("! [X] : (p(X) <=> q(X))", ax), ("! [X] : (q(X) <=> r(X,X))", ax)]);
+        assert_eq!(w, [show("! [X] : (p(X) => q(X))"), None]);
     }
 
     /// Without a change, the search reads the input formulas.

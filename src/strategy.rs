@@ -572,6 +572,8 @@ mod tests {
             "fifo:simp",
             "eres:ms",
             "unit:neg:simp:ms",
+            "unit:defimp",
+            "cost:axioms:simp:ms:defimp:updr",
             "eres:nodw:simp:sine",
         ]
         .iter()
