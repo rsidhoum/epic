@@ -73,8 +73,6 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 const NONE: u32 = u32::MAX;
-/// In place of the selected literal: every literal infers (`sost`).
-const ALL: u32 = u32::MAX - 1;
 
 /// The most clauses that the clausal form of one input formula may have.
 const MAX_CLAUSES: usize = 256;
@@ -102,10 +100,11 @@ struct Clause {
     /// buckets: a clause can only subsume clauses with at least as many in
     /// every bucket.
     fv: [u8; 32],
-    /// The selected (negative) literal, or `NONE` for a clause without
-    /// negative literals; of a definition, the literal it defines; `ALL`
-    /// for an input clause that infers on all its literals (`sost`).
-    sel: u32,
+    /// The selected literals: the clause infers on them alone. Empty when
+    /// none is selected: it infers on its maximal literals. Of a
+    /// definition, the literal it defines; every literal of an input
+    /// clause outside the support with `sost`.
+    sel: Box<[u32]>,
     /// Does it define its selected literal (see `beta`)?
     definition: bool,
     /// The most primitive substitutions on a path of its derivation.
@@ -667,15 +666,14 @@ impl Eres {
             let pred = st.atoms[a as usize].pred;
             self.units.entry((pred, s)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
         }
-        let sel = self.clauses[g as usize].sel;
         let eq = self.eq_pred();
         let elig = self.eligible(st, g);
         self.abstract_given(st, g, &elig);
-        if self.clauses[g as usize].definition && sel != NONE {
+        if self.clauses[g as usize].definition && !self.clauses[g as usize].sel.is_empty() {
             self.given_definition(st, g);
             return;
         }
-        if sel == NONE {
+        if !self.single_negative(g) {
             for &i in &elig {
                 let (pi, si) = (st.atoms[lits[i].0 as usize].pred, lits[i].1);
                 for j in 0..lits.len() {

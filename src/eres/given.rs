@@ -1,6 +1,6 @@
 //! The choice of the given clause: the queues of the clauses that wait.
 
-use super::{ALL, Eres, Sos, Task, lit_weight};
+use super::{Eres, Sos, Task, lit_weight};
 use crate::queues::{Crit, Features};
 use crate::store::Store;
 
@@ -59,7 +59,7 @@ impl Eres {
         self.inputs_left.make_contiguous().sort_by_key(key);
         if self.opts.sos == Sos::Total {
             for c in self.clauses.iter_mut().filter(|c| !c.goal && !c.definition) {
-                c.sel = ALL;
+                c.sel = (0..c.lits.len() as u32).collect();
             }
         }
     }

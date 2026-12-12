@@ -52,8 +52,9 @@ impl Eres {
     /// is given.
     pub(super) fn given_definition(&mut self, st: &Store, g: u32) {
         let x = &self.clauses[g as usize];
-        let Some(b) = self.beta.as_ref().filter(|_| x.sel != NONE) else { return };
-        let (sel, sign) = (x.sel, x.lits[x.sel as usize].1);
+        let Some(&sel) = x.sel.first() else { return };
+        let Some(b) = self.beta.as_ref() else { return };
+        let sign = x.lits[sel as usize].1;
         for &(c, i) in &b.variables {
             let y = &self.clauses[c as usize];
             if !y.dead && y.lits[i as usize].1 != sign {
@@ -80,7 +81,7 @@ impl Eres {
             let info = &st.atoms[a as usize];
             if b.heads.atom(st, a) == Some(key) {
                 b.defined.entry(key).or_default()[s as usize].push((c, i as u32));
-                self.clauses[c as usize].sel = i as u32;
+                self.clauses[c as usize].sel = Box::new([i as u32]);
             } else if !(Some(info.pred) == eq
                 && s
                 && lits.len() == 1
