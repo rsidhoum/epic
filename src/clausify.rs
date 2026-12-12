@@ -295,20 +295,77 @@ fn collect_vars(st: &Store, t: TermId, out: &mut Vec<u32>, seen: &mut FxHashSet<
 /// The clauses of `f` (of `~f` if not `pos`) by distribution, literals as
 /// (atom, sign), without tautologies; None if there are more than `max`.
 pub fn distribute(st: &Store, f: FId, pos: bool, max: usize) -> Option<Vec<Vec<Lit>>> {
-    let concat = |xs: &[FId], p: bool| -> Option<Vec<Vec<Lit>>> {
+    let mut d = Distribute { st, max, shared: shared_nodes(st, f), memo: FxHashMap::default() };
+    d.clauses(f, pos)
+}
+
+/// The compound subformulas of `f` that distribution may meet more than
+/// once: those under more than one connective (an equivalence counts twice,
+/// as it distributes each side twice).
+fn shared_nodes(st: &Store, f: FId) -> FxHashSet<FId> {
+    let mut parents: FxHashMap<FId, u32> = FxHashMap::default();
+    let mut shared = FxHashSet::default();
+    let mut todo = vec![f];
+    while let Some(g) = todo.pop() {
+        let (children, times): (&[FId], u32) = match &st.forms[g as usize] {
+            FNode::True | FNode::False | FNode::Atom(_) => (&[], 1),
+            FNode::Not(x) => (std::slice::from_ref(x), 1),
+            FNode::And(xs) | FNode::Or(xs) => (xs, 1),
+            FNode::Imp(a, b) => (&[*a, *b][..], 1),
+            FNode::Iff(a, b) => (&[*a, *b][..], 2),
+        };
+        for &x in children {
+            let n = parents.entry(x).or_insert(0);
+            *n += times;
+            if *n == times {
+                todo.push(x);
+            }
+            if *n > 1 && !matches!(st.forms[x as usize], FNode::True | FNode::False | FNode::Atom(_)) {
+                shared.insert(x);
+            }
+        }
+    }
+    shared
+}
+
+/// Distribution, with the clauses of the shared subformulas remembered
+/// (by subformula and polarity): an equivalence made of two implications
+/// has each side twice, and nested ones multiply that.
+struct Distribute<'a> {
+    st: &'a Store,
+    max: usize,
+    shared: FxHashSet<FId>,
+    memo: FxHashMap<(FId, bool), Option<Vec<Vec<Lit>>>>,
+}
+
+impl Distribute<'_> {
+    fn clauses(&mut self, f: FId, pos: bool) -> Option<Vec<Vec<Lit>>> {
+        let remember = self.shared.contains(&f);
+        if remember && let Some(r) = self.memo.get(&(f, pos)) {
+            return r.clone();
+        }
+        let r = self.distribute(f, pos);
+        if remember {
+            self.memo.insert((f, pos), r.clone());
+        }
+        r
+    }
+
+    fn concat(&mut self, xs: &[FId], p: bool) -> Option<Vec<Vec<Lit>>> {
         let mut out = Vec::new();
         for &x in xs {
-            out.extend(distribute(st, x, p, max)?);
-            if out.len() > max {
+            out.extend(self.clauses(x, p)?);
+            if out.len() > self.max {
                 return None;
             }
         }
         Some(out)
-    };
-    let product = |xs: &[(FId, bool)]| -> Option<Vec<Vec<Lit>>> {
+    }
+
+    fn product(&mut self, xs: &[(FId, bool)]) -> Option<Vec<Vec<Lit>>> {
         let mut acc: Vec<Vec<Lit>> = vec![Vec::new()];
         for &(x, p) in xs {
-            let cs = distribute(st, x, p, max)?;
+            let cs = self.clauses(x, p)?;
             let mut next = Vec::new();
             for a in &acc {
                 for c in &cs {
@@ -320,7 +377,7 @@ pub fn distribute(st: &Store, f: FId, pos: bool, max: usize) -> Option<Vec<Vec<L
                         continue; // a tautology: an atom with both signs
                     }
                     next.push(d);
-                    if next.len() > max {
+                    if next.len() > self.max {
                         return None;
                     }
                 }
@@ -328,44 +385,47 @@ pub fn distribute(st: &Store, f: FId, pos: bool, max: usize) -> Option<Vec<Vec<L
             acc = next;
         }
         Some(acc)
-    };
-    match &st.forms[f as usize] {
-        FNode::True => Some(if pos { Vec::new() } else { vec![Vec::new()] }),
-        FNode::False => Some(if pos { vec![Vec::new()] } else { Vec::new() }),
-        FNode::Atom(a) => Some(vec![vec![(*a, pos)]]),
-        FNode::Not(x) => distribute(st, *x, !pos, max),
-        FNode::And(xs) => {
-            if pos {
-                concat(xs, true)
-            } else {
-                product(&xs.iter().map(|&x| (x, false)).collect::<Vec<_>>())
+    }
+
+    fn distribute(&mut self, f: FId, pos: bool) -> Option<Vec<Vec<Lit>>> {
+        match &self.st.forms[f as usize] {
+            FNode::True => Some(if pos { Vec::new() } else { vec![Vec::new()] }),
+            FNode::False => Some(if pos { vec![Vec::new()] } else { Vec::new() }),
+            FNode::Atom(a) => Some(vec![vec![(*a, pos)]]),
+            FNode::Not(x) => self.clauses(*x, !pos),
+            FNode::And(xs) => {
+                if pos {
+                    self.concat(xs, true)
+                } else {
+                    self.product(&xs.iter().map(|&x| (x, false)).collect::<Vec<_>>())
+                }
             }
-        }
-        FNode::Or(xs) => {
-            if pos {
-                product(&xs.iter().map(|&x| (x, true)).collect::<Vec<_>>())
-            } else {
-                concat(xs, false)
+            FNode::Or(xs) => {
+                if pos {
+                    self.product(&xs.iter().map(|&x| (x, true)).collect::<Vec<_>>())
+                } else {
+                    self.concat(xs, false)
+                }
             }
-        }
-        FNode::Imp(a, b) => {
-            if pos {
-                product(&[(*a, false), (*b, true)])
-            } else {
-                let mut out = distribute(st, *a, true, max)?;
-                out.extend(distribute(st, *b, false, max)?);
-                (out.len() <= max).then_some(out)
+            &FNode::Imp(a, b) => {
+                if pos {
+                    self.product(&[(a, false), (b, true)])
+                } else {
+                    let mut out = self.clauses(a, true)?;
+                    out.extend(self.clauses(b, false)?);
+                    (out.len() <= self.max).then_some(out)
+                }
             }
-        }
-        FNode::Iff(a, b) => {
-            let (x, y) = if pos {
-                (product(&[(*a, false), (*b, true)])?, product(&[(*a, true), (*b, false)])?)
-            } else {
-                (product(&[(*a, true), (*b, true)])?, product(&[(*a, false), (*b, false)])?)
-            };
-            let mut out = x;
-            out.extend(y);
-            (out.len() <= max).then_some(out)
+            &FNode::Iff(a, b) => {
+                let (x, y) = if pos {
+                    (self.product(&[(a, false), (b, true)])?, self.product(&[(a, true), (b, false)])?)
+                } else {
+                    (self.product(&[(a, true), (b, true)])?, self.product(&[(a, false), (b, false)])?)
+                };
+                let mut out = x;
+                out.extend(y);
+                (out.len() <= self.max).then_some(out)
+            }
         }
     }
 }
