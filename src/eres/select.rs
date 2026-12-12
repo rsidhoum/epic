@@ -1,7 +1,7 @@
 //! The literals of a clause that take part in inferences: the selected
 //! literal, or else the maximal ones.
 
-use super::{Eres, NONE, lit_weight};
+use super::{ALL, Eres, NONE, lit_weight};
 use crate::clausify::Lit;
 use crate::store::Store;
 
@@ -31,10 +31,12 @@ impl Eres {
     }
 
     /// The literals clause `g` infers on: the selected one, else the
-    /// maximal ones.
+    /// maximal ones (all of them with `ALL`).
     pub(super) fn eligible(&self, st: &Store, g: u32) -> Vec<usize> {
         let c = &self.clauses[g as usize];
-        if c.sel != NONE {
+        if c.sel == ALL {
+            (0..c.lits.len()).collect()
+        } else if c.sel != NONE {
             vec![c.sel as usize]
         } else {
             let eq = self.eq_pred();

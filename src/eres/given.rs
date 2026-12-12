@@ -1,6 +1,6 @@
 //! The choice of the given clause: the queues of the clauses that wait.
 
-use super::{Eres, lit_weight};
+use super::{ALL, Eres, Sos, Task, lit_weight};
 use crate::queues::{Crit, Features};
 use crate::store::Store;
 
@@ -44,6 +44,42 @@ impl Eres {
         }
     }
 
+    /// With `sos`, before the first pick: the input clauses outside the
+    /// support are given first (after the definitions): their inferences
+    /// with each other are dropped anyway; with `sost` they infer on all
+    /// their literals. Without a goal clause nothing is given, since the
+    /// search would be plain `eres`.
+    pub(super) fn support(&mut self) {
+        if !self.clauses.iter().any(|c| c.goal) {
+            self.inputs_left.clear();
+            return;
+        }
+        let clauses = &self.clauses;
+        let key = |&c: &u32| (!clauses[c as usize].definition, clauses[c as usize].goal);
+        self.inputs_left.make_contiguous().sort_by_key(key);
+        if self.opts.sos == Sos::Total {
+            for c in self.clauses.iter_mut().filter(|c| !c.goal && !c.definition) {
+                c.sel = ALL;
+            }
+        }
+    }
+
+    /// With `sos`, after a clause outside the support is given: of its
+    /// inferences (all those queued, since the list was empty when it was
+    /// picked), keep those with a partner in the support or a definition.
+    /// Simplifications are not restricted.
+    pub(super) fn keep_supported(&mut self) {
+        let (c, before) = (&self.clauses, self.tasks.len());
+        let goal = |x: u32| c[x as usize].goal;
+        self.tasks.retain(|&t| match t {
+            Task::Resolve(a, _, b, _) | Task::Superpose(a, _, _, b, _, _) => {
+                goal(a) || goal(b) || c[a as usize].definition || c[b as usize].definition
+            }
+            Task::Factor(x, ..) | Task::Reflect(x, _) | Task::EqFactor(x, ..) => goal(x),
+        });
+        self.stats.unsupported += before - self.tasks.len();
+    }
+
     /// The next given clause: the input clauses left first, then the
     /// queues in turn.
     pub(super) fn pick(&mut self) -> Option<u32> {
@@ -59,7 +95,7 @@ impl Eres {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Options;
+    use super::super::{Options, Sos};
     use crate::queues::Plan;
     use crate::weights::Weights;
 
@@ -87,5 +123,12 @@ mod tests {
         let w = options("nwc30:cm15").unwrap();
         assert_eq!(w.weights, Weights { cm: 15, nwc: 30, ..Weights::default() });
         assert!(options("fw").is_none() && options("fx2").is_none());
+    }
+
+    #[test]
+    fn support_is_read() {
+        assert_eq!(options("nosel").unwrap().sos, Sos::Off);
+        assert_eq!(options("sos:nosel").unwrap().sos, Sos::On);
+        assert_eq!(options("sost").unwrap().sos, Sos::Total);
     }
 }

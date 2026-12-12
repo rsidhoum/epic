@@ -73,6 +73,8 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 const NONE: u32 = u32::MAX;
+/// In place of the selected literal: every literal infers (`sost`).
+const ALL: u32 = u32::MAX - 1;
 
 /// The most clauses that the clausal form of one input formula may have.
 const MAX_CLAUSES: usize = 256;
@@ -101,7 +103,8 @@ struct Clause {
     /// every bucket.
     fv: [u8; 32],
     /// The selected (negative) literal, or `NONE` for a clause without
-    /// negative literals; of a definition, the literal it defines.
+    /// negative literals; of a definition, the literal it defines; `ALL`
+    /// for an input clause that infers on all its literals (`sost`).
     sel: u32,
     /// Does it define its selected literal (see `beta`)?
     definition: bool,
@@ -137,6 +140,8 @@ struct Stats {
     pub subsumed_given: usize,
     /// Kept clauses that no queue takes: never given.
     pub unqueued: usize,
+    /// Inferences dropped by the set of support.
+    pub unsupported: usize,
     /// Literals deleted by unit clauses.
     pub deleted_lits: usize,
     pub kept: usize,
@@ -207,6 +212,11 @@ eres:nwcN   clauses that do not descend from the
 eres:wait   the input clauses wait in the queues as
             derived ones do, instead of being given
             first
+eres:sos    set of support: every inference has a
+            premise that descends from the goal
+            (incomplete; gives up without a goal)
+eres:sost   sos, where the input clauses outside
+            the support infer on all their literals
 eres:axioms equality by its axioms
 ";
 
@@ -241,6 +251,20 @@ pub struct Options {
     pub wait: bool,
     /// The parameters of the weight `w` of the queues.
     pub weights: Weights,
+    /// Set of support: only inferences with a premise that descends from
+    /// the goal.
+    pub sos: Sos,
+}
+
+/// The set of support of `eres`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sos {
+    Off,
+    On,
+    /// With the input clauses that do not descend from the goal eligible
+    /// on all their literals (Vampire's total selection for the set of
+    /// support), so that the goal reaches literals that selection hides.
+    Total,
 }
 
 impl Default for Options {
@@ -256,6 +280,7 @@ impl Default for Options {
             plan: None,
             wait: false,
             weights: Weights::default(),
+            sos: Sos::Off,
         }
     }
 }
@@ -282,6 +307,8 @@ impl Options {
             ("pattern", None) => self.pattern = true,
             ("axioms", None) => self.axioms = true,
             ("wait", None) => self.wait = true,
+            ("sos", None) => self.sos = Sos::On,
+            ("sost", None) => self.sos = Sos::Total,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -423,6 +450,9 @@ impl Saturate for Eres {
             }
             let Some(g) = self.pick() else { return Status::Saturated };
             self.given(st, g);
+            if self.opts.sos != Sos::Off && !self.clauses[g as usize].goal {
+                self.keep_supported();
+            }
         }
     }
 
@@ -526,6 +556,9 @@ impl Eres {
         me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));
         // the definitions first
         me.inputs_left.make_contiguous().sort_by_key(|&c| !me.clauses[c as usize].definition);
+        if opts.sos != Sos::Off {
+            me.support();
+        }
         if opts.wait {
             me.wait_inputs(st);
         }

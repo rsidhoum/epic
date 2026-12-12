@@ -187,7 +187,7 @@ impl Eres {
     /// `elig`, index it, and rewrite the active clauses with it.
     pub(super) fn given_equality(&mut self, st: &mut Store, g: u32, elig: &[usize]) {
         let lits = self.clauses[g as usize].lits.clone();
-        let selected = self.clauses[g as usize].sel != NONE;
+        let selected = !matches!(self.clauses[g as usize].sel, NONE | ALL);
         let mut froms: Vec<(u32, u32)> = Vec::new();
         let mut intos: Vec<(u32, TermId)> = Vec::new();
         for &i in elig {

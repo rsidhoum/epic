@@ -153,3 +153,13 @@ goal.p                       Theorem              --strategies eres:wait:nwc5:cm
 goal.p                       Theorem              --strategies unit:neg:nwc30:cm20:q=2far.w/2w/1age
 principia.p                  Unsatisfiable        --strategies unit:q=4far.w/1age
 nonunit.p                    Unsatisfiable        --strategies eres:nwc30:cm30
+# set of support: with selection the goal cannot reach c(X) in ~b(X) | c(X)
+# unless the axioms infer on all their literals (sost); no goal, no search
+goal.p                       GaveUp               --strategies eres:sos
+goal.p                       Theorem              --strategies eres:sost
+goal.p                       Theorem              --strategies eres:nosel:sos
+goal.p                       Theorem              --strategies eres:wait:sost
+queues.p                     Unsatisfiable        --strategies eres:sost
+planning.p                   Unsatisfiable        --strategies eres:nosel:sos
+ho-induction.p               Theorem              --strategies eres:pattern:sos
+nonunit.p                    GaveUp               --strategies eres:sost
