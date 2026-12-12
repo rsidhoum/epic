@@ -74,8 +74,11 @@
 //! resolution with `urr`, as Vampire's `br=off`. With `satcheck`, as E's
 //! SAT check, the pairs that give the given clauses with their variables at
 //! `bot` go to the SAT solver every so many picks, which then solves: they
-//! are critical formulas, so an unsatisfiable answer is a refutation. On
-//! problems with equality, superposition and rewriting (`equality`).
+//! are critical formulas, so an unsatisfiable answer is a refutation. With
+//! `gs`, global subsumption: a new clause loses the literals that unit
+//! propagation over the made clauses, variables read as constants, shows
+//! unnecessary (`global`). On problems with equality, superposition and
+//! rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -83,6 +86,7 @@ mod elim;
 mod equality;
 mod flr;
 mod given;
+mod global;
 mod hints;
 mod prep;
 mod prune;
@@ -110,6 +114,7 @@ use crate::weights::{Weigher, Weights, goal_symbols};
 use abstraction::Abstraction;
 use beta::Beta;
 use equality::{Equality, Simplified};
+use global::Ground;
 use hints::Hints;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -126,6 +131,13 @@ const GUESS_COST: u32 = 5;
 
 /// The most conflicts of the SAT solver in one check of `satcheck`.
 const SAT_CONFLICTS: i32 = 10_000;
+
+/// The most watches that global subsumption visits for one clause.
+const GS_BUDGET: usize = 20_000;
+
+/// The most premises that global subsumption adds to a clause: each is a
+/// chain of critical formulas in the proof.
+const GS_CONE: usize = 64;
 
 enum Origin {
     /// A clause of an input formula: it stands at the input's terms.
@@ -277,6 +289,13 @@ struct Stats {
     pub proof_pairs: usize,
     /// Calls of the SAT solver on the given clauses at `bot` (`satcheck`).
     pub sat_checks: usize,
+    /// New clauses that global subsumption tried to shorten (`gs`), the
+    /// literals it cut, and the clauses it holds.
+    pub global_tries: usize,
+    pub global_cut: usize,
+    pub ground_clauses: usize,
+    /// Time (µs) in global subsumption.
+    pub us_global: u64,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -455,6 +474,12 @@ eres:satcheckN
             set to one constant, and is solved (at
             most 10000 conflicts): unsatisfiable,
             it is a refutation
+eres:gs     global subsumption: a new clause loses
+            the literals that unit propagation over
+            the input and given clauses, their
+            variables read as constants, shows
+            unnecessary (not in higher-order
+            problems)
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,6 +598,10 @@ pub struct Options {
     /// clauses given since the last time with their variables at `bot`,
     /// and is solved, as E's `--satcheck`.
     pub satcheck: u32,
+    /// Global subsumption: a new clause loses the literals that unit
+    /// propagation over the input and given clauses, variables read as
+    /// constants, shows unnecessary.
+    pub gs: bool,
 }
 
 /// The set of support of `eres`.
@@ -626,6 +655,7 @@ impl Default for Options {
             nores: false,
             literals: order::Literals::Standard,
             satcheck: 0,
+            gs: false,
         }
     }
 }
@@ -688,6 +718,7 @@ impl Options {
             ("nores", None) => self.nores = true,
             ("satcheck", None) => self.satcheck = 500,
             ("satcheck", Some(n)) if n > 0 => self.satcheck = n,
+            ("gs", None) => self.gs = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -744,6 +775,7 @@ impl Options {
             (self.urr, "urr"),
             (self.flr, "flr"),
             (self.nores, "nores"),
+            (self.gs, "gs"),
         ];
         out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
         let numbers =
@@ -885,6 +917,8 @@ pub struct Eres {
     /// With `satcheck`, the pairs of the clauses given since the last
     /// check, at `bot`.
     sat_pending: Vec<Pair>,
+    /// With `gs`, the made clauses for global subsumption.
+    ground: Option<Ground>,
     stats: Stats,
 }
 
@@ -1065,6 +1099,7 @@ impl Eres {
             flr_rules: Vec::new(),
             flr_index: FxHashMap::default(),
             sat_pending: Vec::new(),
+            ground: None,
             stats: Stats::default(),
         };
         let levels = using.input_levels();
@@ -1129,6 +1164,9 @@ impl Eres {
         if opts.prep {
             me.interreduce(st, &fixed);
         }
+        if opts.gs && me.beta.is_none() && me.refuted.is_none() {
+            me.ground_inputs(st);
+        }
         let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);
         me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));
         // the definitions first
@@ -1155,6 +1193,40 @@ impl Eres {
         let m: FxHashMap<u32, TermId> = x.ids.iter().map(|&v| (v, self.bot)).collect();
         let own = x.own.clone();
         self.sat_pending.extend(chain(st, &own, &m));
+    }
+
+    /// With `gs`, before the search: global subsumption starts from the
+    /// input clauses, made (those that `pe` and `prep` derived, too).
+    fn ground_inputs(&mut self, st: &mut Store) {
+        self.ground = Some(Ground::default());
+        let live: Vec<u32> =
+            self.inputs_left.iter().copied().filter(|&c| !self.clauses[c as usize].dead).collect();
+        for c in live {
+            self.make(st, c);
+            self.ground_add(st, c);
+        }
+    }
+
+    /// With `gs`: clause `c`, made, joins the clauses of global
+    /// subsumption; if they are then unsatisfiable by unit propagation,
+    /// those it used refute the input at `bot`.
+    fn ground_add(&mut self, st: &mut Store, c: u32) {
+        let Some(g) = &mut self.ground else { return };
+        let t0 = Instant::now();
+        let x = &self.clauses[c as usize];
+        debug_assert!(x.just.is_some(), "only made clauses are premises of global subsumption");
+        let cone = g.add(&x.lits, c);
+        self.stats.ground_clauses = g.len();
+        self.stats.us_global += t0.elapsed().as_micros() as u64;
+        if let Some(cone) = cone {
+            let pv = cone.iter().map(|&p| (p, self.identity(st, p))).collect();
+            self.refute(st, pv);
+        }
+    }
+
+    /// The variables of clause `p`, as the values of its own variables.
+    fn identity(&self, st: &mut Store, p: u32) -> Box<[TermId]> {
+        (0..self.clauses[p as usize].nvars).map(|j| st.var(j)).collect()
     }
 
     /// With `satcheck`: a check of the pairs of the clauses given since the
@@ -1276,6 +1348,7 @@ impl Eres {
         if self.opts.satcheck > 0 {
             self.check_later(st, g);
         }
+        self.ground_add(st, g);
         if !self.hints.is_empty() {
             let c = &self.clauses[g as usize];
             self.stats.hints_met += self.hints.meet(st, &c.lits, c.nvars, c.weight, c.mask, &c.fv);
@@ -1609,6 +1682,36 @@ impl Eres {
                 n = renumber(st, &mut lits, &mut pv);
             }
             self.stats.us_subsume += t0.elapsed().as_micros() as u64;
+        }
+        // global subsumption: the literals that the made clauses, variables
+        // read as constants, show unnecessary go, and the clauses used are
+        // premises at the values of their own variables, as the clause's
+        if self.opts.gs
+            && let Some(g) = &mut self.ground
+        {
+            let t0 = Instant::now();
+            self.stats.global_tries += 1;
+            let cut = g.shorten(&lits, GS_BUDGET).filter(|c| c.cone.len() <= GS_CONE);
+            self.stats.us_global += t0.elapsed().as_micros() as u64;
+            if let Some(cut) = cut {
+                for &p in &cut.cone {
+                    let vals = self.identity(st, p);
+                    pv.push((p, vals));
+                }
+                self.stats.global_cut += lits.len() - cut.keep.len();
+                lits = cut.keep.iter().map(|&k| lits[k]).collect();
+                n = renumber(st, &mut lits, &mut pv);
+                if lits.is_empty() {
+                    self.refute(st, pv);
+                    return;
+                }
+                let weight = clause_weight(st, &lits);
+                let (mask, fv) = (clause_mask(st, &lits), features(st, &lits));
+                if self.forward_subsumed(st, &lits, weight, mask, &fv) {
+                    self.stats.subsumed += 1;
+                    return;
+                }
+            }
         }
         let guesses = pv.iter().map(|p| self.clauses[p.0 as usize].guesses).max().unwrap_or(0);
         let guesses = guesses + self.guess as u32;

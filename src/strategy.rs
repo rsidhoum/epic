@@ -492,6 +492,7 @@ mod tests {
             "eres:urr:flr:nores",
             "eres:satcheck",
             "eres:satcheck20:fsr",
+            "eres:gs:prep",
             "fifo:sg4:lam",
             "eres:nodw",
             "unit:neg:nodw",
