@@ -2,9 +2,11 @@
 
 use super::{Eres, GUESS_COST, Origin, Sos, Task, clause_weight, lit_weight};
 use crate::clausify::Lit;
+use crate::problem::Using;
 use crate::queues::{Crit, Features, Queues};
 use crate::store::{Store, TermId};
 use crate::subsume::clause_mask;
+use crate::translate::Lifted;
 use crate::weights::Weigher;
 use std::time::Instant;
 
@@ -92,6 +94,33 @@ impl Eres {
             *pruned += 1;
             false
         });
+    }
+
+    /// With `deepen`, once the search has run out of clauses: the search
+    /// again from the input (`lifted`, `using`, as `Eres::new` takes
+    /// them), with every limit that dropped clauses doubled. None if no
+    /// limit dropped any, or if none can grow.
+    pub fn deeper(&self, st: &mut Store, lifted: &[Lifted], using: &Using) -> Option<Eres> {
+        let (s, mut o) = (&self.stats, self.opts);
+        let twice = |n: u32| n.saturating_mul(2);
+        if s.heavy > 0 {
+            o.max_weight = twice(o.max_weight);
+        }
+        if o.act != 0 && s.given >= o.act as usize {
+            o.act = twice(o.act);
+        }
+        if s.limited > 0 {
+            o.lrs = twice(o.lrs);
+        }
+        if s.pruned > 0 {
+            o.keep = twice(o.keep);
+        }
+        if o == self.opts {
+            return None;
+        }
+        let mut next = Eres::new(st, lifted, self.bot, o, using);
+        next.stats.deepened = s.deepened + 1;
+        Some(next)
     }
 
     /// With `sos`, before the first pick: the input clauses outside the
@@ -228,6 +257,7 @@ mod tests {
         assert!(options("lrs0").is_none());
         assert_eq!(options("keep500000").unwrap().keep, 500000);
         assert!(options("keep0").is_none());
+        assert!(!options("nosel").unwrap().deepen && options("w20:deepen").unwrap().deepen);
     }
 
     #[test]

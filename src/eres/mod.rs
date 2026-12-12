@@ -45,7 +45,9 @@
 //! the input clauses wait in the queues too; a plan may give first the
 //! clauses that subsume a hint (`hints`). With `lrs`, a new clause that
 //! the queues will not give before the end of the search (as the picks so
-//! far let one estimate) is dropped at once. Forward subsumption against
+//! far let one estimate) is dropped at once. With `deepen`, a search that
+//! runs out of clauses after its limits dropped some starts again from the
+//! input clauses with those limits doubled. Forward subsumption against
 //! the active clauses (`subsume`). Unit deletion by the active unit clauses
 //! (a literal whose complement is an instance of one goes, and the unit
 //! counts as a premise). With `fsr`, subsumption resolution, its
@@ -173,6 +175,9 @@ struct Stats {
     pub limited: usize,
     /// Waiting clauses deleted by `keepN`.
     pub pruned: usize,
+    /// Times the search started again from the input with larger limits
+    /// (`deepen`): these statistics are those of the last start.
+    pub deepened: usize,
     /// Clauses put in the queues that subsume a hint not met yet.
     pub hinted: usize,
     /// Hints met: subsumed by a given clause.
@@ -316,6 +321,10 @@ eres:lrsN   lrs, with N/10 times that estimate (lrs5
 eres:keepN  when more than N clauses wait, the
             derived ones that the next N/2 picks
             would not take are deleted (incomplete)
+eres:deepen when the search runs out of clauses
+            after wN, actN, lrs or keepN dropped
+            some, start again from the input with
+            those limits doubled
 eres:fwN    in the weight w of the queues, function
             and predicate symbols weigh N (1)
 eres:vwN    variables weigh N in w (1)
@@ -410,6 +419,11 @@ pub struct Options {
     /// the derived ones that the next `keep / 2` picks would not take are
     /// deleted, as E's `--delete-bad-limit` does. A bound on the memory.
     pub keep: u32,
+    /// When the search runs out of clauses after a limit (`max_weight`,
+    /// `act`, `lrs`, `keep`) dropped some, start again from the input
+    /// clauses with those limits doubled, rather than give up: iterative
+    /// deepening, as iProver's `--sup_iter_deepening`.
+    pub deepen: bool,
     /// The input clauses (but the definitions of a higher-order problem)
     /// wait in the queues, instead of being given before any other, as in
     /// Vampire and E.
@@ -471,6 +485,7 @@ impl Default for Options {
             act: 0,
             lrs: 0,
             keep: 0,
+            deepen: false,
             wait: false,
             lvage: false,
             weights: Weights::default(),
@@ -519,6 +534,7 @@ impl Options {
             ("lrs", None) => self.lrs = 10,
             ("lrs", Some(n)) if n > 0 => self.lrs = n,
             ("keep", Some(n)) if n > 0 => self.keep = n,
+            ("deepen", None) => self.deepen = true,
             ("sos", None) => self.sos = Sos::On,
             ("sost", None) => self.sos = Sos::Total,
             ("fsr", None) => self.fsr = true,

@@ -27,7 +27,9 @@
 //! oldest fact every `ratio` picks, or from the queues of a plan (`q=`,
 //! `crate::queues`); facts heavier than `max_weight` are dropped; a fact that an active fact subsumes is dropped, and an active
 //! fact that a new one subsumes is retired. With `lrs`, so is a step whose
-//! fact the queues will not give before the end of the search. On
+//! fact the queues will not give before the end of the search. With
+//! `deepen`, a search that runs out of facts after its limits dropped some
+//! starts again from the input with those limits doubled. On
 //! problems with equality, superposition from the equations among the
 //! facts, and rewriting (`equality`).
 
@@ -152,6 +154,9 @@ struct Stats {
     pub unsupported: usize,
     /// Steps dropped by `lrs`: beyond the limits of the queues.
     pub limited: usize,
+    /// Times the search started again from the input with larger limits
+    /// (`deepen`): these statistics are those of the last start.
+    pub deepened: usize,
     /// Variants of active facts, dropped.
     pub variants: usize,
     /// Recipes built into facts, when picked.
@@ -190,6 +195,10 @@ unit:actN   stop (give up) when N facts have been
 unit:lrs    limited resource strategy, as eres:lrs,
             for the unit-resulting steps; unit:lrsN
             as eres:lrsN
+unit:deepen when the search runs out of facts after
+            wN, vN, actN or lrs dropped some, start
+            again from the input with those limits
+            doubled
 unit:neg    derive negative facts too
 unit:lvage  input facts and rules are as deep as their
             level, as eres:lvage
@@ -224,6 +233,10 @@ pub struct Options {
     /// the search cannot give before its end are dropped; the estimate of
     /// what it can give is multiplied by `lrs` tenths.
     pub lrs: u32,
+    /// When the search runs out of facts after a limit (`max_weight`,
+    /// `max_vars`, `act`, `lrs`) dropped some, start again from the input
+    /// with those limits doubled, rather than give up.
+    pub deepen: bool,
     /// The parameters of the weight `w` of the queues.
     pub weights: Weights,
     /// Set of support: only the unit-resulting steps that use a fact or
@@ -247,6 +260,7 @@ impl Default for Options {
             rq: false,
             act: 0,
             lrs: 0,
+            deepen: false,
             weights: Weights::default(),
             sos: false,
             lvage: false,
@@ -281,6 +295,7 @@ impl Options {
             ("act", Some(n)) => self.act = n,
             ("lrs", None) => self.lrs = 10,
             ("lrs", Some(n)) if n > 0 => self.lrs = n,
+            ("deepen", None) => self.deepen = true,
             ("w", Some(n)) => self.max_weight = n,
             ("r", Some(n)) if self.plan.is_none() => self.ratio = Some(n as usize),
             ("v", Some(n)) => self.max_vars = n,

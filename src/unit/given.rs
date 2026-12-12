@@ -2,8 +2,10 @@
 
 use super::equality::atom_weight;
 use super::{REFLEXIVITY, Recipe, SWAPPED, Units};
+use crate::problem::Using;
 use crate::queues::{Crit, Features};
 use crate::store::Store;
+use crate::translate::Lifted;
 use crate::under::vars_of;
 use std::time::Instant;
 
@@ -127,6 +129,31 @@ impl Units {
         facts.fold(self.rules[r as usize].level, u32::min)
     }
 
+    /// With `deepen`, once the search has run out of facts: the search
+    /// again from the input (`lifted`, `using`, as `Units::new` takes
+    /// them), with every limit that dropped facts doubled (`max_weight`
+    /// and `max_vars` both, as `heavy` counts the two). None if no limit
+    /// dropped any, or if none can grow.
+    pub fn deeper(&self, st: &mut Store, lifted: &[Lifted], using: &Using) -> Option<Units> {
+        let (s, mut o) = (&self.stats, self.opts);
+        let twice = |n: u32| n.saturating_mul(2);
+        if s.heavy > 0 {
+            (o.max_weight, o.max_vars) = (twice(o.max_weight), twice(o.max_vars));
+        }
+        if o.act != 0 && s.given >= o.act as usize {
+            o.act = twice(o.act);
+        }
+        if s.limited > 0 {
+            o.lrs = twice(o.lrs);
+        }
+        if o == self.opts {
+            return None;
+        }
+        let mut next = Units::new(st, lifted, self.bot, o, using);
+        next.stats.deepened = s.deepened + 1;
+        Some(next)
+    }
+
     /// The recipe of the next given fact; none once `act` facts have
     /// been given.
     pub(super) fn pick(&mut self) -> Option<u32> {
@@ -157,6 +184,7 @@ mod tests {
         assert_eq!((options("neg").unwrap().lrs, options("lrs").unwrap().lrs), (0, 10));
         assert_eq!(options("act30:lrs15").unwrap().lrs, 15);
         assert!(options("lrs0").is_none());
+        assert!(!options("neg").unwrap().deepen && options("w32:deepen").unwrap().deepen);
     }
 
     #[test]

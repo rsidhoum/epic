@@ -127,6 +127,13 @@ needs; the search then gives up.
 | `lrs`, `lrsN` | limited resource strategy: a new clause that the queues cannot give before the time limit (or `actN`), as the rate of the picks so far says, is dropped; `lrsN` takes N/10 of that estimate |
 | `eres:keepN` | when more than N clauses wait, the derived ones that the next N/2 picks would not take are deleted: a bound on the memory |
 
+With `deepen`, a search that runs out of clauses after one of its limits
+dropped some (`wN`, and `vN` in `unit`, included) does not give up: it
+starts again from the input, with every limit that dropped clauses
+doubled, as iProver's iterative deepening. It gives up only when no
+limit dropped anything; `-v` counts the starts as `deepened`, and the
+other counters are those of the last start.
+
 ## Hints
 
 `--hints FILE` reads formulas (FOF or CNF) that the search may aim at,
@@ -153,9 +160,10 @@ eres:q=1age/2w@lv0/2w@-lv0       the goal level and the others in turn
 eres:act2000:lrs                 at most 2000 given clauses; what they cannot
                                  reach is dropped early
 eres:keep200000                  at most 200 000 waiting clauses
+unit:w32:deepen                  facts of at most 32 symbols, then 64, ...
 eres:seed7:q=1age/4rnd           a random order, the same for seed 7
 ```
 
 `-v` prints the counters of the search: `given`, `kept`, and those of
 the settings (`unqueued`, `unsupported`, `limited`, `pruned`, `hinted`,
-`hints_met`).
+`hints_met`, `deepened`).

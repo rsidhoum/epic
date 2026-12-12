@@ -299,3 +299,22 @@ goal.p                       Theorem              --strategies eres:wait:lvage:q
 group.p                      Unsatisfiable        --strategies eres:lvage:depth
 group.p                      Unsatisfiable        --strategies unit:lvage:q=1depth.w/1level.w
 ho-induction.p               Theorem              --strategies eres:pattern:wait:lvage:q=1level.w/1depth.w
+# deepening: a search that runs out of clauses after its limits dropped
+# some starts again from the input with those limits doubled; lrs.p
+# eres:w1:deepen starts three times (-v: deepened 2); without a limit
+# that dropped something it gives up as before
+lrs.p                        GaveUp               --strategies eres:w3
+lrs.p                        Unsatisfiable        --strategies eres:w3:deepen
+lrs.p                        Unsatisfiable        --strategies eres:w1:deepen
+lrs.p                        Unsatisfiable        --strategies eres:act14:deepen
+lrs.p                        Unsatisfiable        --strategies eres:keep20:deepen
+lrs.p                        Unsatisfiable        --strategies eres:act30:lrs1:deepen
+lrs.p                        GaveUp               --strategies unit:w3
+lrs.p                        Unsatisfiable        --strategies unit:w3:deepen
+lrs.p                        Unsatisfiable        --strategies unit:act11:deepen
+lrs.p                        Unsatisfiable        --strategies unit:act30:lrs1:deepen
+group.p                      GaveUp               --strategies eres:w4,unit:w4
+group.p                      Unsatisfiable        --strategies eres:w4:deepen
+group.p                      Unsatisfiable        --strategies unit:w4:deepen
+ho-induction.p               Theorem              --strategies eres:pattern:w4:deepen
+goal.p                       GaveUp               --strategies eres:sos:deepen

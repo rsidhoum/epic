@@ -177,7 +177,10 @@ impl Strategy {
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
                 self.count(problem, &using, &mut r.stats);
                 let units = Units::new(r.st, &lifted, r.bot, o, &using);
-                Some(Box::new(Saturation::new(r, units)))
+                let again: Option<Again<'a, Units>> = o.deepen.then(|| {
+                    Box::new(move |st: &mut Store, old: &Units| old.deeper(st, &lifted, &using)) as _
+                });
+                Some(Box::new(Saturation::new(r, units, again)))
             }
             Kind::Eres(o) => {
                 let lifted = problem.lift(st)?;
@@ -185,7 +188,10 @@ impl Strategy {
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
                 self.count(problem, &using, &mut r.stats);
                 let eres = Eres::new(r.st, &lifted, r.bot, o, &using);
-                Some(Box::new(Saturation::new(r, eres)))
+                let again: Option<Again<'a, Eres>> = o.deepen.then(|| {
+                    Box::new(move |st: &mut Store, old: &Eres| old.deeper(st, &lifted, &using)) as _
+                });
+                Some(Box::new(Saturation::new(r, eres, again)))
             }
         }
     }
@@ -220,20 +226,38 @@ pub trait Saturate {
     }
 }
 
+/// With deepening (`eres:deepen`, `unit:deepen`): from a procedure that
+/// has run out of clauses, the same procedure again from the input, with
+/// larger limits; none if its limits dropped nothing.
+type Again<'a, S> = Box<dyn FnMut(&mut Store, &S) -> Option<S> + 'a>;
+
 /// The search of a saturation procedure: the critical formulas of its
 /// refutation make the SAT problem unsatisfiable.
 struct Saturation<'a, S> {
     r: Refutation<'a>,
     procedure: S,
-    /// The lambda terms defined in the refutation.
+    /// The lambda terms of the procedure defined in the refutation.
     defined: usize,
+    again: Option<Again<'a, S>>,
 }
 
 impl<'a, S: Saturate> Saturation<'a, S> {
-    fn new(mut r: Refutation<'a>, mut procedure: S) -> Self {
+    fn new(mut r: Refutation<'a>, mut procedure: S, again: Option<Again<'a, S>>) -> Self {
         r.add_inputs();
         procedure.deadline(r.config.deadline);
-        Saturation { r, procedure, defined: 0 }
+        Saturation { r, procedure, defined: 0, again }
+    }
+
+    /// With deepening, once the procedure has run out of clauses: start it
+    /// again, if it can go further. The refutation keeps the lambda terms
+    /// defined so far (the new procedure names its own afresh).
+    fn deepen(&mut self) -> bool {
+        let Some(again) = &mut self.again else { return false };
+        let Some(next) = again(self.r.st, &self.procedure) else { return false };
+        self.procedure = next;
+        self.procedure.deadline(self.r.config.deadline);
+        self.defined = 0;
+        true
     }
 }
 
@@ -245,6 +269,7 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
         self.r.stats.rounds += 1;
         let (pairs, lemmas) = match self.procedure.saturate(self.r.st, self.r.config.until(SLICE)) {
             Status::Running => return Step::Continue,
+            Status::Saturated if self.deepen() => return Step::Continue,
             Status::Saturated => return Step::Stopped,
             Status::Refuted(pairs, lemmas) => (pairs, lemmas),
         };
