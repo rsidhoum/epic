@@ -1,7 +1,7 @@
 //! The command line.
 
 use crate::strategy::Strategy;
-use crate::{eres, herbrand, instgen, schedule, unit};
+use crate::{eres, fmb, herbrand, instgen, schedule, unit};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -48,6 +48,7 @@ Strategies:
                                       critical formula over the
                                       constants; a model if none
                                       refutes
+                          fmb         finite models, size by size
                         with settings, as unit:neg:w48 or eres:nosel:
 {settings}                          NAME:sine   keep only the axioms reached from
                                       the conjecture through rare
@@ -229,11 +230,12 @@ pub enum Command {
 
 /// The usage text; each search describes its own settings.
 pub fn usage() -> String {
-    let settings: String = [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS, herbrand::SETTINGS]
-        .concat()
-        .lines()
-        .map(|line| format!("{:26}{line}\n", ""))
-        .collect();
+    let settings: String =
+        [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS, herbrand::SETTINGS, fmb::SETTINGS]
+            .concat()
+            .lines()
+            .map(|line| format!("{:26}{line}\n", ""))
+            .collect();
     USAGE.replace("{settings}", &settings)
 }
 

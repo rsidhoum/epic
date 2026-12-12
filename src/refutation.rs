@@ -60,7 +60,8 @@ pub struct Terminate {
 }
 
 impl Terminate {
-    pub fn new(deadline: Option<Instant>) -> Self {
+    /// Stops the SAT solver at the deadline.
+    pub(crate) fn new(deadline: Option<Instant>) -> Self {
         Terminate { deadline }
     }
 }

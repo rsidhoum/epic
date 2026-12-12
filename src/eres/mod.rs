@@ -1070,6 +1070,8 @@ pub struct InputClauseSet {
     pub ndefs: usize,
     /// Is an input clause empty? The input is then false.
     pub refuted: bool,
+    /// The number of clauses left out for their size.
+    pub dropped: usize,
     /// The definitions made, and the subformulas that got a name already
     /// made for an equal one (`naming`).
     pub names: usize,
@@ -1096,6 +1098,7 @@ pub fn input_clause_set(
         defs: Defs::default(),
         ndefs: start,
         refuted: false,
+        dropped: 0,
         names: 0,
         shared_names: 0,
     };
@@ -1118,6 +1121,7 @@ pub fn input_clause_set(
                 // (a large clause is left out before it is renumbered)
                 for lits in clauses {
                     if tree_size(st, &lits) > MAX_SIZE {
+                        set.dropped += 1;
                         continue;
                     }
                     // the variables in order of occurrence, as `input_clause`
@@ -1149,6 +1153,8 @@ pub fn input_clause_set(
                 set.refuted = true;
             } else if tree_size(st, &c.lits) <= MAX_SIZE {
                 set.clauses.push((i as u32, c));
+            } else {
+                set.dropped += 1;
             }
         }
     }

@@ -76,7 +76,7 @@ fn no_model_for_theorems() {
     let mut failures = Vec::new();
     for file in &files {
         let out = Command::new(env!("CARGO_BIN_EXE_epic"))
-            .args(["-t", "1", "--no-proof", "--strategies", "herbrand"])
+            .args(["-t", "1", "--no-proof", "--strategies", "fmb,herbrand"])
             .arg(root.join("examples").join(file))
             .output()
             .expect("cannot run epic");

@@ -1,0 +1,471 @@
+//! `fmb`: finite models of a first-order problem, size by size.
+//!
+//! The clauses are those of eres (`eres::input_clause_set`) over every
+//! input formula, but the axioms of equality, which identity makes true;
+//! there the epsilon terms of existential force are function symbols, as
+//! Skolem functions would be. Each clause is flattened: a term `f(s)`
+//! becomes a fresh variable `y` with the literal `f(y1..yk) != y`. For
+//! the domain sizes 1, 2, ... in turn, the flat clauses are grounded on
+//! the tuples that use the newest element, with a SAT variable per
+//! predicate atom `p(d)` and per function value `f(d) = e`; a function
+//! has at most one value at each tuple, and at least one under the
+//! assumption that the size is the current one. An unsatisfiable answer
+//! only means that no model has this size: the next size follows. A
+//! satisfiable one gives the tables of the problem's symbols.
+//!
+//! The search proves nothing. Its only answer is a structure, which
+//! `model::check` evaluates with epsilon semantics on the input formulas
+//! and on the statements: a satisfiable answer rests on that check alone.
+//!
+//! The search stops (it gives up) past the largest size (`fmb:mN`), when
+//! a size would ground over `fmb:iN` thousand clauses, and, when every
+//! term of the clauses is a variable or a closed term, past the number of
+//! closed terms: their values then form a model of the clauses if any
+//! model does.
+
+use crate::eres;
+use crate::model::{self, Checked, Structure};
+use crate::problem::Problem;
+use crate::refutation::{Config, Refutation, Solver, Terminate, new_solver};
+use crate::sine::Selection;
+use crate::store::{Store, SymId, SymKind, TermId, TermNode};
+use crate::strategy::{Outcome, SLICE, Search, Step, setting};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::time::Instant;
+
+pub const SETTINGS: &str = "\
+fmb:mN      largest domain tried (16)
+fmb:iN      at most N thousand ground clauses per
+            size (4000)
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// The largest domain tried.
+    pub max_size: u32,
+    /// The most ground clauses of one size, in thousands.
+    pub max_instances: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { max_size: 16, max_instances: 4000 }
+    }
+}
+
+impl Options {
+    /// Reads a setting of the strategy string; false if it is not one of
+    /// `fmb`.
+    pub fn set(&mut self, s: &str) -> bool {
+        match setting(s) {
+            ("m", Some(n)) => self.max_size = n,
+            ("i", Some(n)) => self.max_instances = n,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The settings that differ from the default ones, as `set` reads them.
+    pub fn settings(&self) -> Vec<String> {
+        let d = Options::default();
+        let mut out = Vec::new();
+        if self.max_size != d.max_size {
+            out.push(format!("m{}", self.max_size));
+        }
+        if self.max_instances != d.max_instances {
+            out.push(format!("i{}", self.max_instances));
+        }
+        out
+    }
+}
+
+/// A flat clause: its literals have no term but variables.
+struct Flat {
+    nvars: u32,
+    /// `p(x1..xk)` or its negation.
+    preds: Vec<(SymId, Box<[u32]>, bool)>,
+    /// `f(x1..xk) != y`.
+    funcs: Vec<(SymId, Box<[u32]>, u32)>,
+    /// `x = y` or `x != y`.
+    eqs: Vec<(u32, u32, bool)>,
+}
+
+#[derive(Debug, Default)]
+struct Stats {
+    /// The domain size tried last.
+    size: u32,
+    /// The ground clauses added.
+    ground: usize,
+    /// The calls of the SAT solver.
+    calls: usize,
+}
+
+pub struct Fmb<'a> {
+    r: Refutation<'a>,
+    problem: &'a Problem,
+    clauses: Vec<Flat>,
+    /// The function symbols of the clauses, with their arities.
+    funcs: Vec<(SymId, u32)>,
+    /// With every term a variable or closed: the number of closed terms,
+    /// the largest size worth trying.
+    bound: Option<u32>,
+    /// The size being tried, and whether its clauses are all in the SAT
+    /// problem.
+    n: u32,
+    grounded: bool,
+    /// Where the grounding of the size is: a flat clause, and a tuple
+    /// among those that use the newest element.
+    next: (usize, u64),
+    sat: Solver,
+    nvars: i32,
+    /// The SAT variables of the atoms `p(d)`.
+    pvars: FxHashMap<(SymId, Box<[u32]>), i32>,
+    /// The SAT variables of the values `f(d) = e`, by `(f, d e)`.
+    fvars: FxHashMap<(SymId, Box<[u32]>), i32>,
+    /// The variable assumed for the size being tried: under it, the
+    /// functions are total.
+    assumed: i32,
+    opts: Options,
+    stats: Stats,
+    model: Option<Checked>,
+}
+
+impl<'a> Fmb<'a> {
+    /// The search, unless the problem is higher-order, has interpreted
+    /// symbols or epsilon terms of its own (see `model::applies`), or a
+    /// clause of it is empty or too large.
+    pub fn new(st: &'a mut Store, problem: &'a Problem, config: &'a Config, opts: Options) -> Option<Self> {
+        model::applies(problem, st).ok()?;
+        let lifted = problem.lift(st)?;
+        let using = problem.using(st, false, false, false, Selection::default());
+        let set = eres::input_clause_set(st, &lifted, &using, 0, None);
+        if set.refuted || set.dropped > 0 {
+            return None;
+        }
+        let eq = st.find_sym("=", 2, true);
+        let mut closed = FxHashSet::default();
+        let mut epr = true;
+        let mut clauses = Vec::new();
+        let mut funcs = FxHashMap::default();
+        for (_, c) in &set.clauses {
+            for &(a, _) in &c.lits {
+                for &t in st.atoms[a as usize].args.iter() {
+                    if st.is_ground(t) {
+                        crate::rewrite::subterms(st, t, &mut Vec::new(), &mut closed);
+                    } else if st.is_var(t).is_none() {
+                        epr = false;
+                    }
+                }
+            }
+            clauses.push(flatten(st, &c.lits, c.nvars, eq, &mut funcs));
+        }
+        let bound = epr.then(|| closed.len().max(1).min(u32::MAX as usize) as u32);
+        let mut funcs: Vec<(SymId, u32)> = funcs.into_iter().collect();
+        funcs.sort_unstable();
+        let r = Refutation::new(st, problem, config);
+        Some(Fmb {
+            r,
+            problem,
+            clauses,
+            funcs,
+            bound,
+            n: 1,
+            grounded: false,
+            next: (0, 0),
+            sat: new_solver(None),
+            nvars: 0,
+            pvars: FxHashMap::default(),
+            fvars: FxHashMap::default(),
+            assumed: 0,
+            opts,
+            stats: Stats::default(),
+            model: None,
+        })
+    }
+
+    fn fresh(&mut self) -> i32 {
+        self.nvars += 1;
+        self.nvars
+    }
+
+    /// The ground clauses of size `n` that are new, until `until`; true
+    /// when all are in.
+    fn ground(&mut self, until: Instant) -> bool {
+        let n = self.n;
+        while self.next.0 < self.clauses.len() {
+            let (k, start) = self.next;
+            let total = new_tuples(n, self.clauses[k].nvars);
+            let mut i = start;
+            while i < total {
+                let tuple = nth_new_tuple(n, self.clauses[k].nvars, i);
+                self.instance(k, &tuple);
+                i += 1;
+                if i.is_multiple_of(4096) && Instant::now() >= until {
+                    self.next = (k, i);
+                    return false;
+                }
+            }
+            self.next = (k + 1, 0);
+        }
+        // a function has at most one value, and one under the size
+        self.assumed = self.fresh();
+        let size = self.assumed;
+        for (f, arity) in self.funcs.clone() {
+            for i in 0..(n as u64).pow(arity) {
+                let d: Vec<u32> = (0..arity).map(|j| (i / (n as u64).pow(j) % n as u64) as u32).collect();
+                let vals: Vec<i32> = (0..n)
+                    .map(|e| sat_var(&mut self.fvars, &mut self.nvars, (f, value_key(&d, e))))
+                    .collect();
+                let old = d.iter().all(|&x| x + 1 < n);
+                for e2 in 0..n as usize {
+                    for e1 in 0..e2 {
+                        if !old || e2 + 1 == n as usize {
+                            self.sat.add_clause([-vals[e1], -vals[e2]]);
+                        }
+                    }
+                }
+                self.sat.add_clause(vals.iter().copied().chain([-size]));
+            }
+        }
+        true
+    }
+
+    /// The instance of flat clause `k` where its variables are `tuple`.
+    fn instance(&mut self, k: usize, tuple: &[u32]) {
+        let c = &self.clauses[k];
+        if c.eqs.iter().any(|&(x, y, s)| (tuple[x as usize] == tuple[y as usize]) == s) {
+            return; // true
+        }
+        let mut lits = Vec::with_capacity(c.preds.len() + c.funcs.len());
+        for (p, args, s) in &c.preds {
+            let key = (*p, args.iter().map(|&x| tuple[x as usize]).collect());
+            let x = sat_var(&mut self.pvars, &mut self.nvars, key);
+            lits.push(if *s { x } else { -x });
+        }
+        for (f, args, y) in &c.funcs {
+            let key = (*f, args.iter().chain([y]).map(|&x| tuple[x as usize]).collect());
+            lits.push(-sat_var(&mut self.fvars, &mut self.nvars, key));
+        }
+        self.sat.add_clause(lits);
+        self.stats.ground += 1;
+    }
+
+    /// The structure of the last SAT model, on the symbols of the problem.
+    fn structure(&self) -> Structure {
+        let st = &*self.r.st;
+        let n = self.n;
+        let mut m = Structure { n, ..Structure::default() };
+        let true_in = |v: i32| self.sat.value(v) == Some(true);
+        for (&(p, ref args), &v) in &self.pvars {
+            if st.syms[p as usize].kind != SymKind::Pred || !true_in(v) {
+                continue;
+            }
+            let Some(size) = m.table_size(args.len() as u32) else { continue };
+            let at = m.index(args);
+            m.preds.entry(p).or_insert_with(|| vec![false; size])[at] = true;
+        }
+        for &(f, arity) in &self.funcs {
+            if st.syms[f as usize].kind != SymKind::Func {
+                continue;
+            }
+            let Some(size) = m.table_size(arity) else { continue };
+            let mut table = vec![0; size];
+            for (i, slot) in table.iter_mut().enumerate() {
+                let d: Vec<u32> = (0..arity).map(|j| (i / (n as usize).pow(j) % n as usize) as u32).collect();
+                let value =
+                    (0..n).find(|&e| self.fvars.get(&(f, value_key(&d, e))).is_some_and(|&v| true_in(v)));
+                *slot = value.unwrap_or(0);
+            }
+            m.funcs.insert(f, table);
+        }
+        m
+    }
+}
+
+impl<'a> Search<'a> for Fmb<'a> {
+    fn step(&mut self) -> Step {
+        if self.r.config.expired() {
+            return Step::Done(Outcome::Timeout);
+        }
+        self.r.stats.rounds += 1;
+        let until = self.r.config.until(SLICE);
+        if !self.grounded {
+            if self.n > self.opts.max_size || self.bound.is_some_and(|b| self.n > b) {
+                return Step::Stopped;
+            }
+            if self.next == (0, 0) {
+                // the size of the grounding, before anything is made: the
+                // new instances, and about one clause per value of a function
+                let n = self.n as u64;
+                let count =
+                    self.clauses.iter().fold(0u64, |s, c| s.saturating_add(new_tuples(self.n, c.nvars)));
+                let values =
+                    self.funcs.iter().fold(0u64, |s, &(_, k)| s.saturating_add(n.saturating_pow(k + 1)));
+                if count.saturating_add(values) > self.opts.max_instances as u64 * 1000 {
+                    return Step::Stopped;
+                }
+                self.stats.size = self.n;
+            }
+            if !self.ground(until) {
+                return Step::Continue;
+            }
+            self.grounded = true;
+        }
+        self.sat.set_callbacks(Some(Terminate::new(Some(self.r.config.until(4 * SLICE)))));
+        self.stats.calls += 1;
+        let t0 = Instant::now();
+        let answer = self.sat.solve_with([self.assumed]);
+        self.r.stats.sat_ms += t0.elapsed().as_millis();
+        match answer {
+            None if self.r.config.expired() => Step::Done(Outcome::Timeout),
+            None => Step::Continue,
+            Some(false) => {
+                self.n += 1;
+                (self.grounded, self.next) = (false, (0, 0));
+                Step::Continue
+            }
+            Some(true) => match model::check(self.r.st, self.problem, self.structure()) {
+                Ok(checked) => {
+                    self.model = Some(checked);
+                    Step::Done(Outcome::Satisfiable)
+                }
+                Err(e) => {
+                    eprintln!("% fmb: {e}");
+                    Step::Stopped
+                }
+            },
+        }
+    }
+
+    fn refutation(&mut self) -> &mut Refutation<'a> {
+        &mut self.r
+    }
+
+    fn statistics(&self) -> String {
+        format!("{:?}", self.stats)
+    }
+
+    fn model(&mut self) -> Option<Checked> {
+        self.model.take()
+    }
+}
+
+/// The SAT variable of `key` in `vars`, made if new.
+fn sat_var(vars: &mut FxHashMap<(SymId, Box<[u32]>), i32>, nvars: &mut i32, key: (SymId, Box<[u32]>)) -> i32 {
+    *vars.entry(key).or_insert_with(|| {
+        *nvars += 1;
+        *nvars
+    })
+}
+
+/// The key of the value `f(d) = e`: `d` then `e`.
+fn value_key(d: &[u32], e: u32) -> Box<[u32]> {
+    d.iter().copied().chain([e]).collect()
+}
+
+/// The clause `lits` (over the variables `0..nvars`), flattened; the
+/// function symbols it has go to `funcs`, with their arities.
+fn flatten(
+    st: &Store,
+    lits: &[(u32, bool)],
+    nvars: u32,
+    eq: Option<SymId>,
+    funcs: &mut FxHashMap<SymId, u32>,
+) -> Flat {
+    let mut c = Flat { nvars, preds: Vec::new(), funcs: Vec::new(), eqs: Vec::new() };
+    let mut named: FxHashMap<TermId, u32> = FxHashMap::default();
+    for &(a, sign) in lits {
+        let info = &st.atoms[a as usize];
+        let args: Box<[u32]> =
+            info.args.iter().map(|&t| flat_term(st, t, &mut c, &mut named, funcs)).collect();
+        if Some(info.pred) == eq {
+            c.eqs.push((args[0], args[1], sign));
+        } else {
+            c.preds.push((info.pred, args, sign));
+        }
+    }
+    c
+}
+
+/// The variable that stands for `t` in the flat clause `c`.
+fn flat_term(
+    st: &Store,
+    t: TermId,
+    c: &mut Flat,
+    named: &mut FxHashMap<TermId, u32>,
+    funcs: &mut FxHashMap<SymId, u32>,
+) -> u32 {
+    match &st.terms[t as usize].node {
+        TermNode::Var(v) => *v,
+        TermNode::App(f, args) => {
+            if let Some(&y) = named.get(&t) {
+                return y;
+            }
+            let xs: Box<[u32]> = args.iter().map(|&a| flat_term(st, a, c, named, funcs)).collect();
+            let y = c.nvars;
+            c.nvars += 1;
+            funcs.insert(*f, args.len() as u32);
+            c.funcs.push((*f, xs, y));
+            named.insert(t, y);
+            y
+        }
+    }
+}
+
+/// The number of tuples of `v` elements of `0..n` that use `n - 1`: those
+/// new at size `n`.
+fn new_tuples(n: u32, v: u32) -> u64 {
+    if v == 0 {
+        return (n == 1) as u64;
+    }
+    (n as u64).saturating_pow(v) - (n as u64 - 1).saturating_pow(v)
+}
+
+/// The `i`-th of those tuples: they are ordered by the first place of
+/// `n - 1`, before which come elements below `n - 1`, after which any.
+fn nth_new_tuple(n: u32, v: u32, mut i: u64) -> Vec<u32> {
+    let (n, m) = (n as u64, n as u64 - 1);
+    let mut t = vec![0u32; v as usize];
+    for j in 0..v as usize {
+        let count = m.pow(j as u32) * n.pow(v - 1 - j as u32);
+        if i < count {
+            for slot in t[j + 1..].iter_mut().rev() {
+                *slot = (i % n) as u32;
+                i /= n;
+            }
+            for slot in t[..j].iter_mut().rev() {
+                *slot = (i % m) as u32;
+                i /= m;
+            }
+            t[j] = m as u32;
+            return t;
+        }
+        i -= count;
+    }
+    t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The new tuples of a size are those that use its newest element,
+    /// each once.
+    #[test]
+    fn new_tuples_are_enumerated_once() {
+        for n in 1..5u32 {
+            for v in 0..4u32 {
+                let count = new_tuples(n, v);
+                let all: FxHashSet<Vec<u32>> = (0..count).map(|i| nth_new_tuple(n, v, i)).collect();
+                assert_eq!(all.len() as u64, count, "{n} {v}");
+                let want = (0..(n as u64).pow(v))
+                    .filter(|&i| {
+                        v == 0 && n == 1 || (0..v).any(|j| i / (n as u64).pow(j) % n as u64 == n as u64 - 1)
+                    })
+                    .count();
+                assert_eq!(count, want as u64, "{n} {v}");
+                assert!(all.iter().all(|t| t.iter().all(|&x| x < n) && (v == 0 || t.contains(&(n - 1)))));
+            }
+        }
+    }
+}
