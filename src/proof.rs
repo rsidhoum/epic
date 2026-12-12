@@ -21,6 +21,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::clausify::InputClause;
 use crate::model::Structure;
 use crate::problem::Problem;
 use crate::refutation::Proof;
@@ -728,40 +729,57 @@ fn print_elements(st: &Store, m: &Structure, elem: &dyn Fn(u32) -> String) {
 /// included, and comment lines that say what the epsilon symbols in them
 /// stand for, those in their bodies too: `% eps0(X1) = @+[X0] : r(X0,X1)`.
 pub fn show_terms(st: &Store, terms: &[TermId]) -> (Vec<String>, Vec<String>) {
-    let mut p = Printer {
-        st,
-        eps: fresh_prefix(&["eps", "epsilon", "sK_eps"], &symbol_names(st)),
-        tdef: String::new(),
-        named: FxHashSet::default(),
-        names: FxHashMap::default(),
-        defs: Vec::new(),
-        recs: Vec::new(),
-        choice: FxHashMap::default(),
-        leaves: FxHashMap::default(),
-        first_order: FxHashMap::default(),
-    };
+    let mut p = Printer::plain(st, fresh_prefix(&["eps", "epsilon", "sK_eps"], &symbol_names(st)));
     let mut u = Uses::default();
     let shown = terms.iter().map(|&t| p.term(t, None, &mut u)).collect();
-    // the epsilon symbols, and those of their bodies
-    let mut types: Vec<u32> = Vec::new();
-    let mut todo = u.types;
-    while let Some(k) = todo.pop() {
-        if !types.contains(&k) {
-            types.push(k);
-            let mut u = Uses::default();
-            p.form(st.types[k as usize].body, None, &mut u);
-            todo.extend(u.types);
-        }
-    }
-    types.sort_unstable();
-    let mut lines = Vec::new();
-    for k in types {
-        let ty = &st.types[k as usize];
-        let params = (1..=ty.nparams).map(|i| format!("X{i}")).collect();
-        let body = p.form(ty.body, None, &mut Uses::default());
-        lines.push(format!("% {} = @+[X0] : {body}", p.app(ty.sym, params)));
-    }
+    let lines = p.type_lines(u.types);
     (shown, lines)
+}
+
+/// Print clauses of the input formulas (`--print-clauses`) between the SZS
+/// output lines, each inferred from the formulas of its input with the
+/// status `esa`: read as Skolem functions, the epsilon symbols make the
+/// clauses as satisfiable as the formulas. The predicates `$defN` that
+/// name subformulas are renamed, as the epsilon symbols are. Comment lines
+/// say what the epsilon symbols stand for.
+pub fn print_clauses(st: &Store, problem: &Problem, clauses: &[(u32, InputClause)]) {
+    let mut syms = symbol_names(st);
+    let eps = fresh_prefix(&["eps", "epsilon", "sK_eps"], &syms);
+    syms.insert(eps.as_str());
+    let def = fresh_prefix(&["def", "epic_def", "sK_def"], &syms);
+    let taken: FxHashSet<&str> = problem.statements.iter().map(|s| s.name.as_str()).collect();
+    let cname = fresh_prefix(&["c", "cl", "epic_c"], &taken);
+    let mut p = Printer::plain(st, eps);
+    let mut u = Uses::default();
+    println!("% SZS output start ListOfCNF for {}", problem.name);
+    for (k, (i, c)) in clauses.iter().enumerate() {
+        let mut lits = Vec::new();
+        for &(a, sign) in &c.lits {
+            let atom = &st.atoms[a as usize];
+            let args: Vec<String> = atom.args.iter().map(|&t| p.term(t, None, &mut u)).collect();
+            let name = &st.syms[atom.pred as usize].name;
+            lits.push(if name == "=" && args.len() == 2 {
+                format!("{} {} {}", args[0], if sign { "=" } else { "!=" }, args[1])
+            } else {
+                let name = name.strip_prefix("$def").map_or_else(|| name.clone(), |n| format!("{def}{n}"));
+                let head = if args.is_empty() { name } else { format!("{name}({})", args.join(",")) };
+                if sign { head } else { format!("~ {head}") }
+            });
+        }
+        let input = &problem.inputs[*i as usize];
+        let role = if input.role == Role::Axiom { "plain" } else { "negated_conjecture" };
+        let parents: Vec<&str> = input.sources.iter().map(|&s| problem.statements[s].name.as_str()).collect();
+        println!(
+            "cnf({cname}{},{role},({}),inference(clausify,[status(esa)],[{}])).",
+            k + 1,
+            lits.join(" | "),
+            parents.join(",")
+        );
+    }
+    for line in p.type_lines(u.types) {
+        println!("{line}");
+    }
+    println!("% SZS output end ListOfCNF for {}", problem.name);
 }
 
 /// The function and predicate symbols of a statement, as (name, arity,
@@ -884,6 +902,47 @@ impl<'a> Printer<'a> {
         };
         p.plan_names(&printed_formulas(st, &problem.inputs, proof));
         p
+    }
+
+    /// A printer of terms and formulas without named terms, whose epsilon
+    /// symbols have the prefix `eps`.
+    fn plain(st: &'a Store, eps: String) -> Self {
+        Printer {
+            st,
+            eps,
+            tdef: String::new(),
+            named: FxHashSet::default(),
+            names: FxHashMap::default(),
+            defs: Vec::new(),
+            recs: Vec::new(),
+            choice: FxHashMap::default(),
+            leaves: FxHashMap::default(),
+            first_order: FxHashMap::default(),
+        }
+    }
+
+    /// Comment lines that say what the epsilon symbols of the types `todo`
+    /// stand for, and those of their bodies, in the order of the types.
+    fn type_lines(&mut self, mut todo: Vec<u32>) -> Vec<String> {
+        let st = self.st;
+        let mut types: Vec<u32> = Vec::new();
+        while let Some(k) = todo.pop() {
+            if !types.contains(&k) {
+                types.push(k);
+                let mut u = Uses::default();
+                self.form(st.types[k as usize].body, None, &mut u);
+                todo.extend(u.types);
+            }
+        }
+        types.sort_unstable();
+        let mut lines = Vec::new();
+        for k in types {
+            let ty = &st.types[k as usize];
+            let params = (1..=ty.nparams).map(|i| format!("X{i}")).collect();
+            let body = self.form(ty.body, None, &mut Uses::default());
+            lines.push(format!("% {} = @+[X0] : {body}", self.app(ty.sym, params)));
+        }
+        lines
     }
 
     /// The names of the records in `order`: their own for the formulas of

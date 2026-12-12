@@ -96,16 +96,20 @@ fn prove(mut args: Args) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    if args.print_translation {
+    if args.print_translation || args.print_clauses {
         let mut st = Store::new();
         st.def_weights = tptp::definition_weights(&statements, &|_, _| 1);
-        return match Problem::new(name.clone(), statements, sorts, &mut st) {
-            Ok(problem) => {
-                proof::print_translation(&st, &problem);
-                ExitCode::SUCCESS
-            }
-            Err(e) => reject(&name, e),
+        let problem = match Problem::new(name.clone(), statements, sorts, &mut st) {
+            Ok(problem) => problem,
+            Err(e) => return reject(&name, e),
         };
+        if args.print_translation {
+            proof::print_translation(&st, &problem);
+        }
+        if args.print_clauses {
+            return print_clauses(&mut st, &problem);
+        }
+        return ExitCode::SUCCESS;
     }
     let features = features::Features::new(&statements, sorts.is_some());
     let class = features.class();
@@ -151,6 +155,34 @@ fn prove(mut args: Args) -> ExitCode {
     let check = Config { deadline: hard, certify: args.certify, minimize, trace: args.trace, cax: args.cax };
     let config = Config { deadline: soft.into_iter().chain(hard).min(), ..check.clone() };
     run::Run { args: &args, problem: &problem, config: &config, check: &check, start }.run(st).into()
+}
+
+/// Prints the clauses that eres starts from (`--print-clauses`), unless
+/// they leave out more than the equality axioms, which TPTP's equality
+/// makes true, or need the critical formulas of the input's own epsilon
+/// terms: they would then not be as satisfiable as the problem.
+fn print_clauses(st: &mut Store, problem: &Problem) -> ExitCode {
+    let refuse = |why: &str| {
+        println!("% --print-clauses: not for this problem ({why})");
+        ExitCode::from(1)
+    };
+    if st.per_occurrence {
+        return refuse("it has epsilon terms of its own");
+    }
+    if problem.sorts.is_some() {
+        return refuse("it is higher-order");
+    }
+    let Some(lifted) = problem.lift(st) else { return refuse("its formulas have no clausal form") };
+    let using = problem.using(st, false, false, false, sine::Selection::default());
+    let set = eres::input_clause_set(st, &lifted, &using, 0, None);
+    if set.dropped > 0 {
+        return refuse("a clause is too large");
+    }
+    if set.refuted {
+        return refuse("a formula is false by itself");
+    }
+    proof::print_clauses(st, problem, &set.clauses);
+    ExitCode::SUCCESS
 }
 
 /// Reports a problem that cannot be read.

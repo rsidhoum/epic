@@ -40,6 +40,8 @@ or THF without type variables.
                         print the epsilon translation of the problem, as
                         a proof would (the formulas, the choice axioms,
                         the translation of each), and stop
+      --print-clauses   print the clauses that eres starts from, with
+                        epsilon terms as Skolem terms, and stop
       --print-strategies
                         print the strategies that a run would use on the
                         problem, one per line, their settings in a fixed
@@ -217,6 +219,7 @@ pub struct Args {
     pub trace: bool,
     pub print_tptp: bool,
     pub print_translation: bool,
+    pub print_clauses: bool,
     pub print_strategies: bool,
     /// Read questions as conjectures.
     pub answers: bool,
@@ -290,6 +293,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         trace: false,
         print_tptp: false,
         print_translation: false,
+        print_clauses: false,
         print_strategies: false,
         answers: false,
         cax: false,
@@ -340,6 +344,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--trace" => a.trace = true,
             "--print-tptp" => a.print_tptp = true,
             "--print-translation" => a.print_translation = true,
+            "--print-clauses" => a.print_clauses = true,
             "--print-strategies" => a.print_strategies = true,
             "--answers" => a.answers = true,
             "--cax" => a.cax = true,

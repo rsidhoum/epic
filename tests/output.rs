@@ -1,6 +1,7 @@
 //! What εpic prints beside the status: the answers to questions and
 //! existential conjectures, the proof as a graph, the figures of the
-//! proof; and what it prints instead of searching: the translation.
+//! proof; and what it prints instead of searching: the translation, the
+//! clauses.
 
 use std::path::Path;
 use std::process::Command;
@@ -106,4 +107,33 @@ fn translation() {
         assert_eq!(steps, translated, "{out}");
         assert!(!out.contains("$false") && !out.contains("SZS status"), "{out}");
     }
+}
+
+/// --print-clauses prints the clauses that eres starts from, and stops;
+/// read back, they are refuted. Predicates that name subformulas are
+/// renamed (TPTP reserves `$`). A problem with epsilon terms of its own has
+/// no such clauses: it needs their critical formulas.
+#[test]
+fn clauses() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for (file, count) in [("epr.p", 6), ("named-clauses.p", 35)] {
+        let out = run(&["--print-clauses"], file);
+        let name = file.trim_end_matches(".p");
+        assert!(out.starts_with(&format!("% SZS output start ListOfCNF for {name}\n")), "{out}");
+        assert!(out.ends_with(&format!("% SZS output end ListOfCNF for {name}\n")), "{out}");
+        assert_eq!(out.lines().filter(|l| l.starts_with("cnf(")).count(), count, "{out}");
+        assert!(!out.contains('$') && !out.contains("SZS status"), "{out}");
+        let cnf = tmp.join(format!("clauses-{file}"));
+        std::fs::write(&cnf, &out).unwrap();
+        let again = Command::new(env!("CARGO_BIN_EXE_epic"))
+            .args(["-t", "20", "--no-proof", "-s", "eres"])
+            .arg(&cnf)
+            .output()
+            .expect("cannot run epic");
+        let again = String::from_utf8_lossy(&again.stdout);
+        assert!(again.starts_with("% SZS status Unsatisfiable"), "{file}: {again}");
+    }
+    assert!(run(&["--print-clauses"], "named-clauses.p").contains(" | ~ def4(X0)),inference("));
+    let out = run(&["--print-clauses"], "eps-critical.p");
+    assert_eq!(out, "% --print-clauses: not for this problem (it has epsilon terms of its own)\n");
 }
