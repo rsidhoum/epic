@@ -14,6 +14,8 @@
 //!
 //! Also subsumption resolution (`fsr`), with the same matcher, and
 //! condensation (`cond`), a clause subsumed by an instance of itself.
+//! Backward subsumption (`bs`) deletes the active clauses that a clause
+//! subsumes when it becomes active; the waiting ones stay, unindexed.
 
 use super::*;
 use crate::rewrite::{Premise, tidy};
@@ -443,6 +445,53 @@ impl Eres {
             }
         }
         false
+    }
+
+    /// Backward subsumption (`bs`): clause `g`, which becomes active,
+    /// kills the active clauses it subsumes (definitions stay), then joins
+    /// `back`. The candidates are the clauses of `back` under the
+    /// predicate and sign of one literal of `g`, the one with the fewest:
+    /// each literal of `g` must go to a literal of the same predicate and
+    /// sign. Deletion only: no justification.
+    pub(super) fn backward_subsume(&mut self, st: &Store, g: u32) {
+        let t0 = Instant::now();
+        let mut keys: Vec<(SymId, bool)> =
+            self.clauses[g as usize].lits.iter().map(|&l| lit_key(st, l)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let key = *keys.iter().min_by_key(|k| self.back.get(k).map_or(0, Vec::len)).unwrap();
+        if let Some(mut list) = self.back.remove(&key) {
+            let d = &self.clauses[g as usize];
+            let mut victims = Vec::new();
+            for &c in &list {
+                let x = &self.clauses[c as usize];
+                if x.dead || x.definition || !may_subsume(d, x.lits.len(), x.weight, x.mask, &x.fv) {
+                    continue;
+                }
+                self.stats.sub_tests += 1;
+                if subsumes_ordered(
+                    st,
+                    d,
+                    &x.lits,
+                    &mut self.mbind,
+                    &mut self.mtrail,
+                    &mut self.mcands,
+                    &mut self.sub_steps,
+                ) {
+                    victims.push(c);
+                }
+            }
+            for c in victims {
+                self.clauses[c as usize].dead = true;
+                self.stats.back_subsumed += 1;
+            }
+            list.retain(|&c| !self.clauses[c as usize].dead);
+            self.back.insert(key, list);
+        }
+        for k in keys {
+            self.back.entry(k).or_default().push(g);
+        }
+        self.stats.us_subsume += t0.elapsed().as_micros() as u64;
     }
 
     /// Clause `d` subsumed a new clause: it goes first among the recent

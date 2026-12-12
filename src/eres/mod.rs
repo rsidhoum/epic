@@ -50,8 +50,9 @@
 //! in the new clause with that literal complemented, and `D` counts as a
 //! premise. With `cond`, condensation: a new clause `C` becomes `C s` when
 //! that is a part of `C` (so it subsumes `C`); its premises are those of
-//! `C` at their values under `s`. On problems with equality, superposition
-//! and rewriting (`equality`).
+//! `C` at their values under `s`. With `bs`, backward subsumption: a clause
+//! that becomes active deletes the active clauses it subsumes. On problems
+//! with equality, superposition and rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -160,6 +161,8 @@ struct Stats {
     pub resolved_lits: usize,
     /// Condensation steps (`cond`).
     pub condensed: usize,
+    /// Active clauses subsumed by a new active clause (`bs`).
+    pub back_subsumed: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -287,6 +290,9 @@ eres:fsr    subsumption resolution: a literal of a
             resolves it away
 eres:cond   condensation: a new clause becomes an
             instance of it with fewer literals
+eres:bs     backward subsumption: a clause that
+            becomes active deletes the active
+            clauses it subsumes
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,6 +348,9 @@ pub struct Options {
     /// Condensation: a new clause becomes an instance of itself with fewer
     /// literals, which subsumes it.
     pub cond: bool,
+    /// Backward subsumption: a clause that becomes active deletes the
+    /// active clauses it subsumes.
+    pub bs: bool,
 }
 
 /// The set of support of `eres`.
@@ -375,6 +384,7 @@ impl Default for Options {
             sos: Sos::Off,
             fsr: false,
             cond: false,
+            bs: false,
         }
     }
 }
@@ -411,6 +421,7 @@ impl Options {
             ("sost", None) => self.sos = Sos::Total,
             ("fsr", None) => self.fsr = true,
             ("cond", None) => self.cond = true,
+            ("bs", None) => self.bs = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -474,6 +485,10 @@ pub struct Eres {
     queries: FxHashMap<(SymId, bool), u64>,
     /// Active unit clauses, for unit deletion.
     units: FxHashMap<(SymId, bool), DTree>,
+    /// With `bs`, the active clauses by the predicate and sign of each of
+    /// their literals, for backward subsumption; dead ones are dropped
+    /// when met.
+    back: FxHashMap<(SymId, bool), Vec<u32>>,
     inputs_left: VecDeque<u32>,
     /// The kept clauses that wait to be given (`given.rs`), and their
     /// weight `w` for the queues.
@@ -609,6 +624,7 @@ impl Eres {
             pbuf: Vec::new(),
             queries: FxHashMap::default(),
             units: FxHashMap::default(),
+            back: FxHashMap::default(),
             inputs_left: VecDeque::new(),
             queues: Queues::new(opts.plan()),
             weigher: Weigher::new(opts.weights, None),
@@ -799,6 +815,10 @@ impl Eres {
             let (a, s) = lits[0];
             let pred = st.atoms[a as usize].pred;
             self.units.entry((pred, s)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
+        }
+        // backward subsumption: the active clauses it subsumes are dead
+        if self.opts.bs {
+            self.backward_subsume(st, g);
         }
         let c = &self.clauses[g as usize];
         if self.opts.selection % 1000 == 11
