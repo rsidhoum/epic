@@ -5,16 +5,48 @@
 //! iProver's), an instance is not made either from an instance that made
 //! a more general one before: that one covers it, and its own conflicts
 //! ask for it if need be.
+//!
+//! The pending conflicts are taken alternately the cheapest and the
+//! oldest; with a plan (`q=`), from its queues (`crate::queues`), as the
+//! given clauses of `eres`. A pending conflict is not resolved before it is
+//! taken, so the queues see only what the pair of literals and the
+//! instance it specializes say: the cost and the size of the literals,
+//! and the depth and the block of the instance.
 
 use super::InstGen;
 use super::lambda::GUESS;
 use super::schema::Key;
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
-use crate::store::{AtomId, Store, TermId};
+use crate::queues::{Class, Crit, Features, Plan};
+use crate::store::{AtomId, Store, SymId, SymKind, TermId, TermNode};
 use crate::unify::Unifier;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
+
+/// Can a plan order the pending conflicts? Their queues know neither the
+/// positive literals nor the variables of the instances they ask for.
+pub(super) fn fits(plan: &Plan) -> bool {
+    let unknown = [Class::Neg, Class::Pos, Class::Ground, Class::Horn];
+    !plan.uses(Crit::PLits) && !unknown.iter().any(|&c| plan.uses_class(c))
+}
+
+/// The occurrences of symbols of `a` that `conj` does not have, its
+/// predicate included; epsilon symbols are left out, not their arguments.
+fn foreign(st: &Store, a: AtomId, conj: &FxHashSet<SymId>) -> u32 {
+    fn term(st: &Store, t: TermId, conj: &FxHashSet<SymId>) -> u32 {
+        match &st.terms[t as usize].node {
+            TermNode::Var(_) => 0,
+            TermNode::App(f, xs) => {
+                let eps = matches!(st.syms[*f as usize].kind, SymKind::Eps(_));
+                let own = (!eps && !conj.contains(f)) as u32;
+                own + xs.iter().map(|&x| term(st, x, conj)).sum::<u32>()
+            }
+        }
+    }
+    let a = &st.atoms[a as usize];
+    !conj.contains(&a.pred) as u32 + a.args.iter().map(|&t| term(st, t, conj)).sum::<u32>()
+}
 
 /// A literal that has been selected at some point.
 pub(super) struct Lit {
@@ -129,9 +161,53 @@ impl InstGen<'_> {
 
     pub(super) fn push_pending(&mut self, p: Pending, cost: u32) {
         let id = self.pool.len();
+        if let Some(mut queues) = self.queues.take() {
+            let f = self.features(p, id as u32, cost, &|c| queues.uses(c));
+            let taken = queues.push(&f);
+            self.queues = Some(queues);
+            if !taken {
+                self.stats.unqueued += 1;
+                return;
+            }
+        } else {
+            self.pool_by_cost.push(Reverse((cost, id)));
+        }
         self.pool.push(Some(p));
         self.pool_live += 1;
-        self.pool_by_cost.push(Reverse((cost, id)));
+    }
+
+    /// What the queues of a plan know of pending conflict number `id`;
+    /// `far` only if a queue orders by it (`uses`).
+    fn features(&self, p: Pending, id: u32, cost: u32, uses: &dyn Fn(Crit) -> bool) -> Features {
+        let st = &self.r.st;
+        let a = &self.lits[p.lit as usize];
+        // a lambda guess has no partner literal
+        let b = (p.partner < GUESS).then(|| &self.lits[p.partner as usize]);
+        let atoms = || std::iter::once(a.atom).chain(b.map(|b| b.atom));
+        let size = |x: AtomId| {
+            1 + st.atoms[x as usize].args.iter().map(|&t| st.terms[t as usize].weight).sum::<u32>()
+        };
+        let inst = &self.insts[p.inst as usize];
+        let schema = &self.schemas[inst.schema as usize];
+        let far = if uses(Crit::Far) && !self.conj.is_empty() {
+            atoms().map(|x| foreign(st, x, &self.conj)).sum()
+        } else {
+            0
+        };
+        Features {
+            id,
+            w: cost,
+            sym: atoms().map(size).sum(),
+            depth: inst.depth + 1,
+            lits: schema.pat.len() as u32,
+            plits: 0,
+            vars: a.nvars + b.map_or(0, |b| b.nvars),
+            maxlit: atoms().map(|x| self.atom_cost(x)).max().unwrap_or(0),
+            far,
+            goal: self.goal_types.contains(&schema.ty),
+            hint: false,
+            level: 0,
+        }
     }
 
     /// The instance that a pending conflict asks for, if it is new.
@@ -216,8 +292,15 @@ impl InstGen<'_> {
         None
     }
 
-    /// The next pending conflict: alternately the cheapest and the oldest.
+    /// The next pending conflict: alternately the cheapest and the oldest,
+    /// or as the plan says.
     pub(super) fn pop_pending(&mut self) -> Option<Pending> {
+        if let Some(queues) = &mut self.queues {
+            let pool = &self.pool;
+            let id = queues.pick(|id| pool[id as usize].is_some())?;
+            self.pool_live -= 1;
+            return self.pool[id as usize].take();
+        }
         self.pool_picks += 1;
         if self.pool_picks.is_multiple_of(self.opts.age_ratio + 1) {
             while self.pool_oldest < self.pool.len() {
@@ -335,6 +418,24 @@ impl InstGen<'_> {
                 l.fresh = true;
             }
             l.owners.push(o);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Settings;
+    use crate::queues::Plan;
+
+    #[test]
+    fn plans_of_conflicts_are_read() {
+        let mut s = Settings::default();
+        assert!(s.set("q=2goal.w/1age"));
+        assert_eq!(s.plan, Plan::parse("2goal.w/1age"));
+        assert!(s.set("q=4depth.far/1vars.maxlit.sym/1lits.unit@-unit"));
+        // what a pending conflict does not know
+        for bad in ["q=1w@neg", "q=1plits", "q=1w@-horn", "q=1-ground.w", "q=1pos.w", "q=1x"] {
+            assert!(!Settings::default().set(bad), "{bad}");
         }
     }
 }

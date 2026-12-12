@@ -32,8 +32,9 @@
 //! literals that are newly selected (or selected by a new instance), and
 //! each (instance, literal, partner) triple is recorded once, as a pending
 //! conflict in a pool. The pool is consumed in batches, alternately the
-//! cheapest and the oldest pending conflict, and a pending conflict is only
-//! turned into an instance when it is taken.
+//! cheapest and the oldest pending conflict, or from the queues of a plan
+//! (`q=`, see `conflict`), and a pending conflict is only turned into an
+//! instance when it is taken.
 //!
 //! With native equality, unit superposition between the selected literals
 //! asks for instances too (see `equality`).
@@ -53,6 +54,7 @@ mod shape;
 use crate::index::fingerprint::Index;
 use crate::index::pdtree::PDTree;
 use crate::problem::{Problem, Using};
+use crate::queues::{Class, Crit, Plan, Queues};
 use crate::refutation::{Pair, Refutation};
 use crate::store::{AtomId, FId, FNode, SymId, TermId};
 use crate::strategy::{Outcome, Search, Step};
@@ -87,6 +89,9 @@ pub struct Options {
     /// If not empty: where the model leaves a choice, the justification
     /// is chosen by these criteria on its literals (see `shape`).
     pub selection: Criteria,
+    /// If set: the pending conflicts are taken from these queues, in place
+    /// of the cheapest and the oldest in turn (see `conflict`).
+    pub plan: Option<Plan>,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
@@ -110,6 +115,17 @@ fifo:sel=L, cost:sel=L
             ground, prop, num_var, num_symb, depth
             and conj_symb (a conjecture symbol),
             as iProver's --inst_lit_sel
+fifo:q=PLAN, cost:q=PLAN
+            the conflicts wait in the queues of
+            PLAN, written as for eres:q=, in place
+            of the cheapest and the oldest in turn
+            (1w/1age). Criteria of the two literals
+            in conflict: w (the cost), sym, vars,
+            maxlit, far; of the instance asked for:
+            depth (conflicts from the most general
+            one), lits (atoms of its block); the
+            classes unit and goal (a block of a
+            conjecture)
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
@@ -125,16 +141,23 @@ pub struct Settings {
     pub activity: u32,
     /// See `Options::selection`.
     pub selection: Criteria,
+    /// See `Options::plan`.
+    pub plan: Option<Plan>,
 }
 
 impl Settings {
     /// Reads a setting of the strategy string (`axioms`, `dism`, `act500`,
-    /// `sel=+sign-num_var`); false if it is not one of `fifo` and `cost`.
+    /// `sel=+sign-num_var`, `q=4w/1age`); false if it is not one of `fifo`
+    /// and `cost`.
     pub fn set(&mut self, s: &str) -> bool {
         if let Some(list) = s.strip_prefix("sel=") {
             let Some(c) = Criteria::parse(list) else { return false };
             self.selection = c;
             return true;
+        }
+        if let Some(plan) = s.strip_prefix("q=") {
+            self.plan = Plan::parse(plan).filter(conflict::fits);
+            return self.plan.is_some();
         }
         match crate::strategy::setting(s) {
             ("axioms", None) => self.axioms = true,
@@ -157,6 +180,8 @@ struct Stats {
     moved: usize,
     /// Justifications that the selection by criteria changed.
     reselected: usize,
+    /// Pending conflicts that no queue of the plan takes.
+    unqueued: usize,
 }
 
 pub struct InstGen<'a> {
@@ -194,8 +219,11 @@ pub struct InstGen<'a> {
     /// terms are tracked as they come from then on.
     all_tracked: bool,
 
-    /// The symbols of the conjectures, if the selection asks for them.
+    /// The symbols of the conjectures, if the selection or the plan asks
+    /// for them.
     conj: FxHashSet<SymId>,
+    /// The epsilon types of the conjectures, if the plan asks for them.
+    goal_types: FxHashSet<u32>,
 
     // The current model.
     /// Active terms without a schema.
@@ -223,6 +251,9 @@ pub struct InstGen<'a> {
     /// Where the oldest one is to be looked for.
     pool_oldest: usize,
     pool_picks: usize,
+    /// With a plan: the queues of the pending conflicts, by their numbers
+    /// in `pool`, in place of `pool_by_cost` and the oldest.
+    queues: Option<Queues>,
 }
 
 /// The rank of the worst literal of a justification (see `Criteria`).
@@ -313,6 +344,7 @@ impl<'a> InstGen<'a> {
             initial: true,
             all_tracked: false,
             conj: FxHashSet::default(),
+            goal_types: FxHashSet::default(),
             uncovered: Vec::new(),
             generic: Vec::new(),
             form_memo: FormMemo::default(),
@@ -328,12 +360,20 @@ impl<'a> InstGen<'a> {
             pool_live: 0,
             pool_oldest: 0,
             pool_picks: 0,
+            queues: opts.plan.map(Queues::new),
         };
         me.left_out = using.left_out;
-        if opts.selection.uses_conjecture() {
+        if opts.selection.uses_conjecture() || opts.plan.is_some_and(|p| p.uses(Crit::Far)) {
             for (input, goal) in me.r.inputs.iter().zip(problem.goals(None)) {
                 if goal {
                     shape::symbols(me.r.st, input.form, &mut me.conj);
+                }
+            }
+        }
+        if opts.plan.is_some_and(|p| p.uses_class(Class::Goal)) {
+            for (input, &goal) in me.r.inputs.iter().zip(&using.goal) {
+                if goal {
+                    schema::types_of(me.r.st, input.form, &mut me.goal_types);
                 }
             }
         }
@@ -429,7 +469,7 @@ impl<'a> InstGen<'a> {
             let Some(p) = next else { break };
             let Some(key) = self.resolve_pending(p) else { continue };
             let size = (self.r.instances(), self.insts.len());
-            self.add_inst(key);
+            self.add_inst(key, self.insts[p.inst as usize].depth + 1);
             if (self.r.instances(), self.insts.len()) != size {
                 added += 1;
                 self.lits[p.lit as usize].activity += 1;

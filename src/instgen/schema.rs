@@ -61,6 +61,8 @@ pub(super) struct Inst {
     pub(super) variants: Vec<Variant>,
     /// The variant used last.
     pub(super) last: usize,
+    /// The instances it was made from, back to the most general one.
+    pub(super) depth: u32,
 }
 
 /// An instance in which the variables of `mask` are put back to their
@@ -208,7 +210,7 @@ impl InstGen<'_> {
         self.schemas.push(Schema { ty: k, act, unit, pat, templates });
         // the most general instance
         let theta: Vec<TermId> = (0..n).map(|i| self.r.st.var(i)).collect();
-        self.add_inst((self.schemas.len() as u32 - 1, theta));
+        self.add_inst((self.schemas.len() as u32 - 1, theta), 0);
     }
 
     /// The variant of `theta` in which the variables of `mask` stand for
@@ -273,8 +275,9 @@ impl InstGen<'_> {
         (Variant { mask, nested, theta: te, pats, gnd, open }, chain)
     }
 
-    /// Add an instance of a schema, and its grounding to the SAT problem.
-    pub(super) fn add_inst(&mut self, key: Key) {
+    /// Add an instance of a schema, and its grounding to the SAT problem;
+    /// `depth`: see `Inst::depth`.
+    pub(super) fn add_inst(&mut self, key: Key, depth: u32) {
         if self.inst_keys.contains(&key) {
             return;
         }
@@ -284,7 +287,7 @@ impl InstGen<'_> {
         if chain.iter().any(|&(_, t)| self.r.st.terms[t as usize].weight > self.opts.max_weight) {
             return;
         }
-        self.insts.push(Inst { schema: si, theta, variants: vec![variant], last: 0 });
+        self.insts.push(Inst { schema: si, theta, variants: vec![variant], last: 0, depth });
         for pair in chain {
             self.add_critical(pair);
         }
@@ -346,6 +349,29 @@ impl InstGen<'_> {
         let u = Unifier::new(0, 0);
         let mut names = FxHashMap::default();
         out.iter().map(|&t| u.resolve(self.r.st, t, 0, &mut names)).collect()
+    }
+}
+
+/// The epsilon types of the epsilon terms of `f`, and of those in their
+/// bodies.
+pub(super) fn types_of(st: &Store, f: FId, out: &mut FxHashSet<u32>) {
+    fn term(st: &Store, t: TermId, out: &mut FxHashSet<u32>) {
+        if let Some(k) = st.eps_type(t)
+            && out.insert(k)
+        {
+            types_of(st, st.types[k as usize].body, out);
+        }
+        st.args(t).iter().for_each(|&x| term(st, x, out));
+    }
+    match &st.forms[f as usize] {
+        FNode::True | FNode::False => {}
+        FNode::Atom(a) => st.atoms[*a as usize].args.iter().for_each(|&t| term(st, t, out)),
+        FNode::Not(a) => types_of(st, *a, out),
+        FNode::And(xs) | FNode::Or(xs) => xs.iter().for_each(|&x| types_of(st, x, out)),
+        FNode::Imp(a, b) | FNode::Iff(a, b) => {
+            types_of(st, *a, out);
+            types_of(st, *b, out);
+        }
     }
 }
 

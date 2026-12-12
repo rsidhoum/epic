@@ -712,7 +712,7 @@ impl InstGen<'_> {
             }
             for (i, k) in self.lits[*l as usize].owners.clone() {
                 if let Some(key) = self.specialize_at(i as usize, k as usize, vals) {
-                    self.add_inst(key);
+                    self.add_inst(key, self.insts[i as usize].depth + 1);
                 }
             }
         }

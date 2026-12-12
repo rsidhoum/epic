@@ -178,6 +178,7 @@ impl Strategy {
                     dismatching: s.dismatching,
                     activity: s.activity,
                     selection: s.selection,
+                    plan: s.plan,
                     ..options
                 };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))

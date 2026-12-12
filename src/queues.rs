@@ -785,6 +785,8 @@ mod tests {
             [(Crit::Is(Class::Goal), false), (Crit::Far, false), (Crit::W, false)]
         );
         assert!(p.uses(Crit::Lits) && p.uses(Crit::Sym) && !p.uses(Crit::MaxLit));
+        assert!(p.uses_class(Class::Pos) && p.uses_class(Class::Goal) && p.uses_class(Class::Neg));
+        assert!(!Plan::parse("1w/1unit.age").unwrap().uses_class(Class::Horn));
         let f = |lits, plits, vars| Features { lits, plits, vars, ..Features::default() };
         let is =
             |x: Features| [Class::Neg, Class::Pos, Class::Unit, Class::Ground, Class::Horn].map(|c| x.is(c));
