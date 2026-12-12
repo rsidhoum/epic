@@ -22,6 +22,15 @@ pub enum Class {
     Neg,
 }
 
+impl Class {
+    fn named(name: &str) -> Option<Class> {
+        match name {
+            "neg" => Some(Class::Neg),
+            _ => None,
+        }
+    }
+}
+
 /// A criterion of the order of a queue: the smallest value comes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Crit {
@@ -32,6 +41,17 @@ pub enum Crit {
     /// Inference steps from the input on the longest path of the
     /// derivation.
     Depth,
+}
+
+impl Crit {
+    fn named(name: &str) -> Option<Crit> {
+        match name {
+            "age" => Some(Crit::Age),
+            "w" => Some(Crit::W),
+            "depth" => Some(Crit::Depth),
+            _ => None,
+        }
+    }
 }
 
 /// One queue of a plan.
@@ -80,6 +100,40 @@ impl Plan {
 
     pub fn queues(&self) -> &[QueueSpec] {
         &self.queues[..self.len as usize]
+    }
+
+    /// Reads a plan written as `1age/4w@neg/4w@-neg`: queues separated by
+    /// `/`, each its number of picks, its criteria separated by `.` (`-`
+    /// before one: largest first), then maybe `@` and a class (`@-`: the
+    /// clauses not in it). `None` if it is not one, or if no queue is used.
+    pub fn parse(s: &str) -> Option<Plan> {
+        let mut queues = Vec::new();
+        for q in s.split('/') {
+            let (body, only) = match q.split_once('@') {
+                Some((body, class)) => match class.strip_prefix('-') {
+                    Some(class) => (body, Some((Class::named(class)?, true))),
+                    None => (body, Some((Class::named(class)?, false))),
+                },
+                None => (q, None),
+            };
+            let digits = body.find(|c: char| !c.is_ascii_digit()).unwrap_or(body.len());
+            let picks = body[..digits].parse().ok()?;
+            let mut order = Vec::new();
+            for c in body[digits..].split('.') {
+                order.push(match c.strip_prefix('-') {
+                    Some(c) => (Crit::named(c)?, true),
+                    None => (Crit::named(c)?, false),
+                });
+            }
+            if order.len() > MAX_CRITS {
+                return None;
+            }
+            queues.push(QueueSpec::new(picks, &order, only));
+        }
+        if queues.len() > MAX_QUEUES || queues.iter().all(|q| q.picks == 0) {
+            return None;
+        }
+        Some(Plan::new(&queues))
     }
 
     /// The order of `eres:aN`: of every nine picks, `age` by age (with
@@ -247,6 +301,37 @@ mod tests {
 
     fn picks(q: &mut Queues, n: usize) -> Vec<u32> {
         (0..n).map_while(|_| q.pick(|_| true)).collect()
+    }
+
+    #[test]
+    fn plans_are_read() {
+        for age in 0..=9 {
+            let neg = (9 - age as u32).div_ceil(2);
+            let text = format!("{age}age/{neg}w@neg/{}w@-neg", 9 - age as u32 - neg);
+            assert_eq!(Plan::parse(&text), Some(Plan::eres(age, false)));
+            let text = format!("{age}depth.w/{neg}w@neg/{}w@-neg", 9 - age as u32 - neg);
+            assert_eq!(Plan::parse(&text), Some(Plan::eres(age, true)));
+        }
+        let p = Plan::parse("2-depth.w.age@-neg").unwrap();
+        assert_eq!(p.queues()[0].order(), [(Crit::Depth, true), (Crit::W, false), (Crit::Age, false)]);
+        assert_eq!(p.queues()[0].only, Some((Class::Neg, true)));
+        for bad in [
+            "",
+            "w",
+            "1",
+            "1age.",
+            "1age/",
+            "1size",
+            "1w@pos",
+            "1w@",
+            "0w/0age",
+            "1age.w.depth.age",
+            "1w/1w/1w/1w/1w/1w/1w",
+            "99999999999w",
+        ] {
+            assert_eq!(Plan::parse(bad), None, "{bad}");
+        }
+        assert!(Plan::parse("1w/1w/1w/1w/1w/1w").is_some());
     }
 
     #[test]

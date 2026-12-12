@@ -13,7 +13,9 @@ impl Eres {
             depth: c.depth,
             neg: c.lits.iter().all(|l| !l.1),
         };
-        self.queues.push(&f);
+        if !self.queues.push(&f) {
+            self.stats.unqueued += 1;
+        }
     }
 
     /// The next given clause: the input clauses first, then the queues in
@@ -26,5 +28,27 @@ impl Eres {
         }
         let clauses = &self.clauses;
         self.queues.pick(|c| !clauses[c as usize].active)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Options;
+    use crate::queues::Plan;
+
+    fn options(settings: &str) -> Option<Options> {
+        let mut o = Options::default();
+        settings.split(':').all(|s| o.set(s)).then_some(o)
+    }
+
+    #[test]
+    fn a_plan_replaces_age_and_depth() {
+        assert_eq!(options("head").unwrap().plan(), Plan::eres(1, false));
+        assert_eq!(options("depth:a7").unwrap().plan(), Plan::eres(7, true));
+        let q = options("nosel:q=2depth.w/3w").unwrap();
+        assert_eq!(Some(q.plan()), Plan::parse("2depth.w/3w"));
+        for mixed in ["a3:q=1w", "q=1w:a3", "depth:q=1w", "q=1w:depth", "q=1x"] {
+            assert!(options(mixed).is_none(), "{mixed}");
+        }
     }
 }

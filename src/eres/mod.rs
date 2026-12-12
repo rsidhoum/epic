@@ -129,6 +129,8 @@ struct Stats {
     pub subsumed: usize,
     /// Given clauses subsumed by an active clause.
     pub subsumed_given: usize,
+    /// Kept clauses that no queue takes: never given.
+    pub unqueued: usize,
     /// Literals deleted by unit clauses.
     pub deleted_lits: usize,
     pub kept: usize,
@@ -170,6 +172,13 @@ eres:head   a positive literal greater than the
             others is the only one resolved on
 eres:depth  the age picks take the shallowest
             clause, the lightest of them
+eres:q=PLAN queues of given clauses, in place of aN
+            and depth (default 1age/4w@neg/4w@-neg):
+            queues joined by /, each with its picks
+            per round, its order (age w depth joined
+            by .; -: largest first), maybe @neg or
+            @-neg: only clauses without a positive
+            literal, or only the others
 eres:axioms equality by its axioms
 ";
 
@@ -188,13 +197,16 @@ pub struct Options {
     pub axioms: bool,
     /// Make lambda terms in the search (`abstraction`).
     pub pattern: bool,
-    /// Of every nine clauses given, this many are the oldest; the others
-    /// are the lightest, half of them with a negative literal.
-    pub age: u64,
+    /// Of every nine clauses given, this many (1 if not set) are the
+    /// oldest; the others are the lightest, half of them with a negative
+    /// literal.
+    pub age: Option<u64>,
     /// The age picks take the shallowest clause (fewest inference steps
     /// from the input), the lightest of them, instead of the oldest, as
     /// Vampire's age does.
     pub depth: bool,
+    /// The queues of given clauses, if set: in place of `age` and `depth`.
+    pub plan: Option<Plan>,
 }
 
 impl Default for Options {
@@ -205,27 +217,38 @@ impl Default for Options {
             head: false,
             axioms: false,
             pattern: false,
-            age: 1,
+            age: None,
             depth: false,
+            plan: None,
         }
     }
 }
 
 impl Options {
     /// Reads a setting of the strategy string (`nosel`, `w48`); false if
-    /// it is not one of `eres`.
+    /// it is not one of `eres`, or if it mixes `q=` with `aN` or `depth`.
     pub fn set(&mut self, s: &str) -> bool {
+        // a plan has digits, which `setting` would split at
+        if let Some(plan) = s.strip_prefix("q=") {
+            self.plan = Plan::parse(plan).filter(|_| self.age.is_none() && !self.depth);
+            return self.plan.is_some();
+        }
         match crate::strategy::setting(s) {
             ("nosel", None) => self.select = false,
             ("head", None) => self.head = true,
-            ("depth", None) => self.depth = true,
+            ("depth", None) if self.plan.is_none() => self.depth = true,
             ("pattern", None) => self.pattern = true,
             ("axioms", None) => self.axioms = true,
             ("w", Some(n)) => self.max_weight = n,
-            ("a", Some(n)) => self.age = (n as u64).min(9),
+            ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
         }
         true
+    }
+
+    /// The queues of given clauses.
+    pub fn plan(&self) -> Plan {
+        self.plan.unwrap_or(Plan::eres(self.age.unwrap_or(1), self.depth))
     }
 }
 
@@ -384,7 +407,7 @@ impl Eres {
             queries: FxHashMap::default(),
             units: FxHashMap::default(),
             inputs_left: VecDeque::new(),
-            queues: Queues::new(Plan::eres(opts.age, opts.depth)),
+            queues: Queues::new(opts.plan()),
             opts,
             bot,
             u: Unifier::default(),

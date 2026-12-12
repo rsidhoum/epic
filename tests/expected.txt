@@ -108,3 +108,9 @@ ho-induction.p               Theorem              --strategies eres:pattern
 ho-induction.p               Theorem              --strategies fifo:lam
 ho-pattern.p                 Theorem              --strategies eres:pattern
 ho-pattern.p                 Theorem              --strategies cost:lam
+# queues of given clauses; a plan that leaves clauses out may give up
+queues.p                     Unsatisfiable        --strategies eres:q=1age/4w@neg/4w@-neg
+queues.p                     Unsatisfiable        --strategies eres:nosel:q=3w
+queues.p                     Unsatisfiable        --strategies eres:q=2depth.w/3-age@-neg/1w@neg
+queues.p                     GaveUp               --strategies eres:q=1w@neg
+cd.p                         Unsatisfiable        --strategies eres:nosel:q=1w@-neg
