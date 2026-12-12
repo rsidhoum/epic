@@ -236,7 +236,7 @@ impl<'r> Run<'r> {
             "% search: {statistics}\n\
              % stats: rounds {} instances {} core {} types {} atoms {} clauses {} terms {} checked {}\n\
              % time(ms): total {} sat {} certify {}\n\
-             % inputs: kept {} of {}, levels {}, goals {}{}{}",
+             % inputs: kept {} of {}, levels {}, goals {}{}{}{}",
             r.stats.rounds,
             r.instances(),
             proof.as_ref().map_or(0, |p| p.core.len()),
@@ -255,6 +255,10 @@ impl<'r> Run<'r> {
             match self.problem.hints.len() {
                 0 => String::new(),
                 n => format!(", hints {n}"),
+            },
+            match r.stats.formulas {
+                Some(c) => format!(", changed {} (fell back {}), links {}", c.changed, c.fallback, c.links),
+                None => String::new(),
             },
             r.stats.order.as_ref().map_or(String::new(), |o| format!("\n% order: {o}")),
         );

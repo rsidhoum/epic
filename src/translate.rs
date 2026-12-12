@@ -46,7 +46,14 @@ pub struct Translator<'a> {
     next_var: u32,
     /// Types translated with existential force so far (see `Input::choice`).
     choice: Vec<u32>,
+    /// If kept, the quantifiers translated so far (see `Record`).
+    record: Option<Vec<Record>>,
 }
+
+/// A quantifier of a translated formula: the name of its variable, the id
+/// of that variable, and its epsilon term, in which the variables of the
+/// quantifiers around it are free (`crate::formulas` takes it at values).
+pub type Record = (String, u32, TermId);
 
 /// `Lifted::orig`, `lifted` and `gvars`.
 type LiftedForm = (FId, FId, Vec<(u32, TermId)>);
@@ -57,7 +64,7 @@ type Pol = i8;
 impl<'a> Translator<'a> {
     pub fn new(st: &'a mut Store, sorts: Option<&'a Sorts>) -> Self {
         // binder variables live far away from the canonical X0..Xn
-        Translator { st, sorts, scope: Vec::new(), next_var: 1 << 20, choice: Vec::new() }
+        Translator { st, sorts, scope: Vec::new(), next_var: 1 << 20, choice: Vec::new(), record: None }
     }
 
     /// The sort of a variable (see `EpsType`).
@@ -159,6 +166,9 @@ impl<'a> Translator<'a> {
                     let e = self.st.epsilon_sorted(v, eb, gamma, sort);
                     if delta {
                         self.choice.extend(self.st.eps_type(e));
+                    }
+                    if let Some(r) = &mut self.record {
+                        r.push((name.clone(), v, e));
                     }
                     b = self.st.subst1(b, v, e);
                 }
@@ -332,11 +342,33 @@ pub fn translate(
     statements: &[Statement],
     sorts: Option<&Sorts>,
 ) -> Result<Vec<Input>, String> {
+    Ok(translate_with(st, statements, sorts, false)?.0)
+}
+
+/// The same, with the record of every quantifier of the statements, in the
+/// order of translation (inner quantifiers first).
+pub fn translate_recorded(
+    st: &mut Store,
+    statements: &[Statement],
+) -> Result<(Vec<Input>, Vec<Record>), String> {
+    translate_with(st, statements, None, true)
+}
+
+/// `translate`, and with `record` the records of `translate_recorded`.
+fn translate_with(
+    st: &mut Store,
+    statements: &[Statement],
+    sorts: Option<&Sorts>,
+    record: bool,
+) -> Result<(Vec<Input>, Vec<Record>), String> {
     let mut inputs = Vec::new();
     // epsilon terms in the input are identified as in the epsilon calculus,
     // which needs one parameter per occurrence (see `store`)
     st.per_occurrence = statements.iter().any(|s| has_eps(&s.form));
     let mut tr = Translator::new(st, sorts);
+    if record {
+        tr.record = Some(Vec::new());
+    }
     let mut conjectures: Vec<(usize, FId)> = Vec::new();
     let mut conj_choice = Vec::new();
     for (i, s) in statements.iter().enumerate() {
@@ -362,5 +394,5 @@ pub fn translate(
         let sources = conjectures.iter().map(|c| c.0).collect();
         inputs.push(Input { role: Role::Conjecture, form, sources, choice: sorted(conj_choice) });
     }
-    Ok(inputs)
+    Ok((inputs, tr.record.unwrap_or_default()))
 }

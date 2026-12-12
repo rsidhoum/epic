@@ -3,6 +3,7 @@
 
 use crate::clausify::Lit;
 use crate::eres::{self, Eres};
+use crate::formulas::{self, Rewritten};
 use crate::hol::Lambda;
 use crate::instgen::{self, InstGen};
 use crate::order;
@@ -10,6 +11,7 @@ use crate::problem::{Problem, Using};
 use crate::refutation::{Config, Pair, Refutation, Stats};
 use crate::sine;
 use crate::store::Store;
+use crate::translate::Lifted;
 use crate::unit::{self, Units};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -96,6 +98,8 @@ pub struct Strategy {
     /// The order on terms (`lpo`), the weights of the symbols and their
     /// precedence (`kw=rare`, `kwc2`, `prec=rare+goal`, ...).
     order: order::Settings,
+    /// The rewritings of the input formulas before the search.
+    formulas: formulas::Settings,
     /// Leave out the axioms that the selection does not take (`sine`,
     /// `sine15`, `sd2`, `sg5`); without a conjecture, guess the goal
     /// (`gtg`, `gtgp2`, `gtgs3`); leave out the unused definitions
@@ -147,6 +151,7 @@ impl Strategy {
         };
         let (mut lambdas, mut noext, mut flat_weights) = (false, false, false);
         let mut order = order::Settings::default();
+        let mut formulas = formulas::Settings::default();
         let mut selection = sine::Selection::default();
         // each search reads its own settings
         for s in settings.into_iter().flat_map(|s| s.split(':')) {
@@ -164,6 +169,7 @@ impl Strategy {
                     true
                 }
                 _ if order.set(s) => true,
+                _ if formulas.set(s) => true,
                 _ if selection.set(s) => true,
                 _ => match &mut kind {
                     Kind::InstGen(o) => o.set(s),
@@ -175,7 +181,17 @@ impl Strategy {
                 return None;
             }
         }
-        Some(Strategy { name: name.to_string(), kind, lambdas, noext, flat_weights, order, selection, time })
+        Some(Strategy {
+            name: name.to_string(),
+            kind,
+            lambdas,
+            noext,
+            flat_weights,
+            order,
+            formulas,
+            selection,
+            time,
+        })
     }
 
     /// The time after which it stops, if it has one.
@@ -206,7 +222,7 @@ impl Strategy {
         };
         let common = [(self.lambdas, "lam"), (self.noext, "noext"), (self.flat_weights, "nodw")];
         let common = common.iter().filter(|c| c.0).map(|c| c.1.to_string()).chain(self.order.settings());
-        let all = common.chain(self.selection.settings()).chain(settings);
+        let all = common.chain(self.formulas.settings()).chain(self.selection.settings()).chain(settings);
         let text = std::iter::once(name.to_string()).chain(all).collect::<Vec<_>>().join(":");
         match self.time {
             Some(t) => format!("{text}@{}", t.as_secs_f64()),
@@ -232,9 +248,11 @@ impl Strategy {
         if self.flat_weights {
             st.flat_weights();
         }
+        let mut rewritten = formulas::rewrite(st, problem, self.formulas, config);
         match self.kind {
             Kind::InstGen(s) => {
                 let mut r = Refutation::new(st, problem, config);
+                search(&mut r, rewritten);
                 let using = problem.using(r.st, s.axioms, self.lambdas, self.noext, self.selection);
                 r.stats.order = self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
@@ -256,8 +274,9 @@ impl Strategy {
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
             Kind::Unit(o) => {
-                let lifted = problem.lift(st)?;
+                let lifted = lift(st, problem, &mut rewritten)?;
                 let mut r = Refutation::new(st, problem, config);
+                search(&mut r, rewritten);
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
                 r.stats.order = self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
@@ -268,8 +287,9 @@ impl Strategy {
                 Some(Box::new(Saturation::new(r, units, again)))
             }
             Kind::Eres(o) => {
-                let lifted = problem.lift(st)?;
+                let lifted = lift(st, problem, &mut rewritten)?;
                 let mut r = Refutation::new(st, problem, config);
+                search(&mut r, rewritten);
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
                 r.stats.order = self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
@@ -281,6 +301,25 @@ impl Strategy {
                 Some(Box::new(Saturation::new(r, eres, again)))
             }
         }
+    }
+}
+
+/// The input formulas lifted as the search reads them: rewritten, if they
+/// are (if the rewritten ones do not lift, the search reads the input
+/// formulas).
+fn lift(st: &mut Store, problem: &Problem, rewritten: &mut Option<Rewritten>) -> Option<Vec<Lifted>> {
+    if let Some(lifted) = rewritten.as_ref().and_then(|p| p.lift(st)) {
+        return Some(lifted);
+    }
+    *rewritten = None;
+    problem.lift(st)
+}
+
+/// The search reads the rewritten input formulas, if any.
+fn search(r: &mut Refutation, rewritten: Option<Rewritten>) {
+    if let Some(p) = rewritten {
+        r.set_search(p.search, p.links);
+        r.stats.formulas = Some(p.counts);
     }
 }
 

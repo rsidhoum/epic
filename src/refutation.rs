@@ -5,6 +5,7 @@
 use crate::clausify::{Lit, clause_form};
 use crate::cnf::Encoder;
 use crate::euf;
+use crate::formulas;
 use crate::hol::{Lambda, Sorting, Sorts};
 use crate::problem::Problem;
 use crate::store::{AtomId, FId, Store, SymKind, TermId, TermNode};
@@ -108,6 +109,9 @@ pub struct Stats {
     pub goals: usize,
     /// The order chosen for the problem, with `ord=auto`.
     pub order: Option<String>,
+    /// With a setting that rewrites the input formulas (`crate::formulas`),
+    /// what it did.
+    pub formulas: Option<formulas::Counts>,
     pub rounds: usize,
     pub sat_ms: u128,
     pub certify_ms: u128,
@@ -116,6 +120,14 @@ pub struct Stats {
 pub struct Refutation<'a> {
     pub st: &'a mut Store,
     pub inputs: Vec<Input>,
+    /// Per input formula, the formula that the search reads in its place:
+    /// the input formula itself, or its rewriting (`crate::formulas`). The
+    /// proof starts from the input formulas.
+    search: Vec<FId>,
+    /// (epsilon term, witness, critical formula): the critical formulas that
+    /// give each formula of `search` from its input formula. They are part
+    /// of every proof, never of the SAT problem of the search.
+    links: Vec<(TermId, TermId, FId)>,
     /// The number of formulas of the problem, and the definitions of lambda
     /// terms made in the search: the last of `inputs`.
     statements: usize,
@@ -150,6 +162,8 @@ impl<'a> Refutation<'a> {
         Refutation {
             st,
             inputs: problem.inputs.clone(),
+            search: problem.inputs.iter().map(|i| i.form).collect(),
+            links: Vec::new(),
             statements: problem.statements.len(),
             defined: Vec::new(),
             sorts: problem.sorts.as_ref().map(Cow::Borrowed),
@@ -166,6 +180,19 @@ impl<'a> Refutation<'a> {
         }
     }
 
+    /// The search reads `search` in place of the input formulas, which
+    /// the critical formulas `links` give (see `crate::formulas`). Before
+    /// any input is added.
+    pub fn set_search(&mut self, search: Vec<FId>, links: Vec<(TermId, TermId, FId)>) {
+        debug_assert!(search.len() == self.inputs.len() && self.enc.nvars == 0);
+        (self.search, self.links) = (search, links);
+    }
+
+    /// The formula that the search reads for input formula `i`.
+    pub fn search_form(&self, i: usize) -> FId {
+        self.search[i]
+    }
+
     /// Add the input formulas; the atoms new to the SAT problem.
     pub fn add_inputs(&mut self) -> Vec<AtomId> {
         self.add_inputs_except(&[])
@@ -173,11 +200,11 @@ impl<'a> Refutation<'a> {
 
     /// The same, without those that `left_out` marks.
     pub fn add_inputs_except(&mut self, left_out: &[bool]) -> Vec<AtomId> {
-        for (i, input) in self.inputs.iter().enumerate() {
+        for (i, &form) in self.search.iter().enumerate() {
             if left_out.get(i) == Some(&true) {
                 continue;
             }
-            self.enc.assert(self.st, input.form, true, None);
+            self.enc.assert(self.st, form, true, None);
         }
         self.flush()
     }
@@ -193,6 +220,7 @@ impl<'a> Refutation<'a> {
         input.sources = vec![self.statements + self.defined.len()];
         self.enc.assert(self.st, input.form, true, None);
         self.defined.push((l.definition.clone(), input.clone()));
+        self.search.push(input.form);
         self.inputs.push(input);
         self.flush();
     }
@@ -337,9 +365,9 @@ impl<'a> Refutation<'a> {
         let mut proof = if self.config.minimize { self.core() } else { None }.unwrap_or_else(|| Proof {
             inputs: (0..self.inputs.len()).collect(),
             defined: self.defined.clone(),
-            core: self.instances.clone(),
+            core: self.instances.iter().chain(self.own_links()).copied().collect(),
             lemmas: self.lemmas.clone(),
-            generated: self.instances.len(),
+            generated: self.instances.len() + self.own_links().count(),
             clauses: 0,
             checked: None,
         });
@@ -375,7 +403,7 @@ impl<'a> Refutation<'a> {
         let same = instances == self.instances && out == self.lemmas;
         if !same {
             let mut enc = Encoder::new();
-            let forms = self.inputs.iter().map(|i| i.form);
+            let forms = self.search.iter().copied();
             for f in forms.chain(instances.iter().map(|i| i.2)).chain(out.iter().map(|l| l.1)) {
                 enc.assert(self.st, f, true, None);
             }
@@ -392,7 +420,9 @@ impl<'a> Refutation<'a> {
     }
 
     /// The inputs and instances that a refutation uses, found by a fresh
-    /// solver under assumptions, then reduced while time allows.
+    /// solver under assumptions, then reduced while time allows. The links
+    /// count as instances: the inputs give the search's formulas through
+    /// them.
     fn core(&self) -> Option<Proof> {
         let mut enc = Encoder::new();
         let mut guarded = |f: FId| {
@@ -402,13 +432,20 @@ impl<'a> Refutation<'a> {
         };
         let input_guards: Vec<i32> = self.inputs.iter().map(|i| guarded(i.form)).collect();
         let instance_guards: Vec<i32> = self.instances.iter().map(|i| guarded(i.2)).collect();
+        let links: Vec<_> = self.own_links().copied().collect();
+        let link_guards: Vec<i32> = links.iter().map(|l| guarded(l.2)).collect();
         let lemma_guards: Vec<i32> = self.lemmas.iter().map(|l| guarded(l.1)).collect();
         let mut sat = new_solver(self.config.deadline);
         for c in enc.out.drain(..) {
             sat.add_clause(c);
         }
-        let all: Vec<i32> =
-            input_guards.iter().chain(&instance_guards).chain(&lemma_guards).copied().collect();
+        let all: Vec<i32> = input_guards
+            .iter()
+            .chain(&instance_guards)
+            .chain(&link_guards)
+            .chain(&lemma_guards)
+            .copied()
+            .collect();
         let on = failed(&mut sat, &all)?;
         let on: FxHashSet<i32> = shrink(&mut sat, on, self.config.until(SHRINK_TIME)).into_iter().collect();
         Some(Proof {
@@ -417,15 +454,21 @@ impl<'a> Refutation<'a> {
             core: (0..self.instances.len())
                 .filter(|&i| on.contains(&instance_guards[i]))
                 .map(|i| self.instances[i])
+                .chain((0..links.len()).filter(|&i| on.contains(&link_guards[i])).map(|i| links[i]))
                 .collect(),
             lemmas: (0..self.lemmas.len())
                 .filter(|&i| on.contains(&lemma_guards[i]))
                 .map(|i| self.lemmas[i].clone())
                 .collect(),
-            generated: self.instances.len(),
+            generated: self.instances.len() + links.len(),
             clauses: 0,
             checked: None,
         })
+    }
+
+    /// The links that the search did not add as instances too.
+    fn own_links(&self) -> impl Iterator<Item = &(TermId, TermId, FId)> {
+        self.links.iter().filter(|l| !self.added.contains(&(l.0, l.1)))
     }
 
     /// Rebuild the proof's critical formulas, check its equality lemmas by

@@ -8,6 +8,8 @@ mod thf;
 
 pub use equality::{EQUALITY_AXIOMS, definition_weights, equality_axioms, uses_equality};
 pub use parser::Loader;
+#[cfg(test)]
+pub use parser::formula;
 pub use printer::{leaf, show_formula, show_statement};
 pub use thf::{Raw, RawTy, ThfBody, ThfStatement};
 

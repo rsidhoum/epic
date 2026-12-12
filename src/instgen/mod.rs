@@ -508,24 +508,24 @@ impl<'a> InstGen<'a> {
             subsumers: opts.subsumption.then(Subsumers::default),
         };
         me.left_out = using.left_out;
-        let forms: Vec<(FId, bool)> = (me.r.inputs.iter().zip(&me.left_out).zip(&using.goal))
-            .filter(|&((_, &out), _)| !out)
-            .map(|((input, _), &goal)| (input.form, goal))
+        let forms: Vec<(FId, bool)> = (me.left_out.iter().zip(&using.goal).enumerate())
+            .filter(|&(_, (&out, _))| !out)
+            .map(|(i, (_, &goal))| (me.r.search_form(i), goal))
             .collect();
         if let Some(t) = grounding::term(me.r.st, opts.grounding, &forms) {
             me.r.bot = t;
         }
         if opts.selection.uses_conjecture() || opts.plan.is_some_and(|p| p.uses(Crit::Far)) {
-            for (input, goal) in me.r.inputs.iter().zip(problem.goals(None)) {
+            for (i, goal) in problem.goals(None).into_iter().enumerate() {
                 if goal {
-                    shape::symbols(me.r.st, input.form, &mut me.conj);
+                    shape::symbols(me.r.st, me.r.search_form(i), &mut me.conj);
                 }
             }
         }
         if opts.plan.is_some_and(|p| p.uses_class(Class::Goal)) {
-            for (input, &goal) in me.r.inputs.iter().zip(&using.goal) {
+            for (i, &goal) in using.goal.iter().enumerate() {
                 if goal {
-                    schema::types_of(me.r.st, input.form, &mut me.goal_types);
+                    schema::types_of(me.r.st, me.r.search_form(i), &mut me.goal_types);
                 }
             }
         }
@@ -533,8 +533,8 @@ impl<'a> InstGen<'a> {
             me.lambdas = Some(Lambdas::new(me.r.st, problem, sorts, heads));
         }
         if using.native {
-            let kept = me.r.inputs.iter().zip(&me.left_out).filter(|x| !x.1).map(|x| x.0.form);
-            me.eq = Some(Equality::new(me.r.st, kept, opts.max_weight));
+            let kept = me.kept_forms();
+            me.eq = Some(Equality::new(me.r.st, kept.into_iter(), opts.max_weight));
         }
         me.find_root_types();
         let atoms = me.r.add_inputs_except(&me.left_out);
@@ -574,8 +574,8 @@ impl<'a> InstGen<'a> {
         if let Some(old) = &self.eq {
             // its facts depend on the selected literals
             let (clashes, lemmas) = (old.nclashes, old.nlemmas);
-            let kept = self.r.inputs.iter().zip(&self.left_out).filter(|x| !x.1).map(|x| x.0.form);
-            let mut eq = Equality::new(self.r.st, kept, self.opts.max_weight);
+            let kept = self.kept_forms();
+            let mut eq = Equality::new(self.r.st, kept.into_iter(), self.opts.max_weight);
             (eq.nclashes, eq.nlemmas) = (clashes, lemmas);
             self.eq = Some(eq);
         }
@@ -804,16 +804,22 @@ impl<'a> InstGen<'a> {
         Some(variants)
     }
 
+    /// The formulas that the search reads for the inputs it keeps.
+    fn kept_forms(&self) -> Vec<FId> {
+        let kept = self.left_out.iter().enumerate().filter(|x| !x.1);
+        kept.map(|(i, _)| self.r.search_form(i)).collect()
+    }
+
     fn select_in_inputs(&mut self, selected: &mut Vec<u32>) {
         let mut memo = std::mem::take(&mut self.form_memo);
         memo.begin(self.r.st.forms.len());
         let mut lits = Vec::new();
-        for (i, input) in self.r.inputs.iter().enumerate() {
+        for i in 0..self.r.inputs.len() {
             let defines = self.lambdas.as_ref().is_some_and(|l| l.inputs.contains(&i));
             if self.left_out.get(i) == Some(&true) || defines {
                 continue;
             }
-            self.justify_form(input.form, &mut memo, &mut lits);
+            self.justify_form(self.r.search_form(i), &mut memo, &mut lits);
         }
         self.form_memo = memo;
         for (a, v) in lits {

@@ -1,0 +1,764 @@
+//! Rewriting of the input formulas before the search, by settings common to
+//! every search.
+//!
+//! A strategy with such a setting rewrites each statement F into a formula
+//! M, in its own store. The search reads the translation of M in place of
+//! that of F (`Refutation::set_search`); the proof still starts from the
+//! translation of F, the input formula. The rewriting gives critical
+//! formulas, the links, from which the translation of M follows from that
+//! of F propositionally; they are part of the proof as any other critical
+//! formula. Nothing is taken on trust: the links of each input formula are
+//! checked by the RUP checker as soon as they are made, and an input whose
+//! check fails keeps its formula (the rewriting of its statements is
+//! dropped). A wrong walk costs speed, never a wrong proof.
+//!
+//! The links come from a walk down F (`Walk`), which meets each quantifier
+//! of F with values for the variables of the quantifiers around it, on
+//! both sides. Take a quantifier of F, its epsilon term `phi` at those
+//! values, and an occurrence of it in M (moved, copied, or turned into the
+//! dual quantifier by a negation or an antecedent) with its term `mu` at
+//! the values of M's quantifiers around it. Where the quantifier has
+//! universal force, the input holds its body at `phi`: the critical formula
+//! of `phi` at `mu` gives it at `mu`, and the walk goes on with the
+//! variable at `mu` on both sides. Where it has existential force, the walk
+//! goes on with the variable at `phi` on both sides, and the critical
+//! formula of `mu` at `phi` gives M's body at `mu` from M's body at `phi`.
+//! Only the force matters, so dual quantifiers need nothing more; the
+//! connectives are left to the propositional check.
+
+use crate::check;
+use crate::cnf::Encoder;
+use crate::hol::{DEFINITIONS, EXTENSIONALITY, TEMPLATES};
+use crate::problem::Problem;
+use crate::refutation::{Config, Pair};
+use crate::store::{FId, Store, TermId};
+use crate::tptp::{EQUALITY_AXIOMS, PForm, PTerm, Role, Statement, free_vars};
+use crate::translate::{self, Lifted, Record};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// The most conflicts spent on checking the links of one input formula.
+const CHECK_CONFLICTS: usize = 10_000;
+
+/// The settings that rewrite the input formulas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {}
+
+impl Settings {
+    /// Read a setting of a strategy string; false if it is none of these.
+    pub fn set(&mut self, _s: &str) -> bool {
+        false
+    }
+
+    /// The settings that `set` reads to make these.
+    pub fn settings(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Per statement, its formula rewritten, or `None` if no rewrite
+    /// changes it. The statements are closed, with one variable per
+    /// quantifier, each with a name of its own (`Apart`).
+    fn apply(&self, statements: &[Statement]) -> Vec<Option<PForm>> {
+        vec![None; statements.len()]
+    }
+}
+
+/// What the rewriting did, for `--verbose`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// The statements that a rewrite changed.
+    pub changed: usize,
+    /// Of those, the statements that keep their formula: the check of their
+    /// input formula failed.
+    pub fallback: usize,
+    /// The links that give the formulas of the search.
+    pub links: usize,
+}
+
+/// The input formulas as the search of a strategy reads them.
+pub struct Rewritten {
+    /// The statements, those rewritten with their new formula.
+    pub statements: Vec<Statement>,
+    /// Per input formula of the problem, the formula that the search reads.
+    pub search: Vec<FId>,
+    /// (epsilon term, witness, critical formula): the links, with which the
+    /// input formulas give those of `search`.
+    pub links: Vec<(TermId, TermId, FId)>,
+    pub counts: Counts,
+}
+
+impl Rewritten {
+    /// As `Problem::lift`, for the formulas of the search.
+    pub fn lift(&self, st: &mut Store) -> Option<Vec<Lifted>> {
+        let lifted = translate::lift(st, &self.statements, None).ok()?;
+        let matches =
+            lifted.len() == self.search.len() && lifted.iter().zip(&self.search).all(|(l, &f)| l.orig == f);
+        matches.then_some(lifted)
+    }
+}
+
+/// The input formulas of `problem` rewritten by the settings `s`, in `st`;
+/// `None` without such a setting, and in problems whose formulas are not
+/// rewritten: higher-order ones, and those with epsilon terms.
+pub fn rewrite(st: &mut Store, problem: &Problem, s: Settings, config: &Config) -> Option<Rewritten> {
+    if s == Settings::default() {
+        return None;
+    }
+    rewrite_with(st, problem, config, |statements| s.apply(statements))
+}
+
+/// The same, where `rewrite` gives the new formulas (see `Settings::apply`).
+fn rewrite_with(
+    st: &mut Store,
+    problem: &Problem,
+    config: &Config,
+    rewrite: impl FnOnce(&[Statement]) -> Vec<Option<PForm>>,
+) -> Option<Rewritten> {
+    // the variables of a higher-order problem have types, and an epsilon
+    // term of the input has one parameter per occurrence
+    if problem.sorts.is_some() || st.per_occurrence {
+        return None;
+    }
+    let mut next = 0;
+    let before: Vec<Statement> = {
+        let mut apart = Apart::new(&mut next);
+        let renamed = |s: &Statement| Statement { form: apart.form(&closed(&s.form)), ..s.clone() };
+        problem.statements.iter().map(renamed).collect()
+    };
+    let mut after = rewrite(&before);
+    after.resize(before.len(), None);
+    // copies of a quantifier get names of their own
+    let mut origin = FxHashMap::default();
+    for (s, m) in problem.statements.iter().zip(after.iter_mut()) {
+        if own(s) {
+            *m = None;
+        } else if let Some(f) = m {
+            let mut apart = Apart::new(&mut next);
+            *f = apart.form(f);
+            origin.extend(apart.origin);
+        }
+    }
+    Some(certify(st, problem, &before, after, &origin, config))
+}
+
+/// Is the statement one of εpic's own axioms (equality, the encoding of a
+/// higher-order problem)? They are never rewritten.
+fn own(s: &Statement) -> bool {
+    [EQUALITY_AXIOMS, DEFINITIONS, EXTENSIONALITY, TEMPLATES].contains(&&*s.file)
+}
+
+/// The formula with its free variables universally quantified, as the
+/// translation reads it.
+fn closed(f: &PForm) -> PForm {
+    let mut fv = Vec::new();
+    free_vars(f, &mut Vec::new(), &mut fv);
+    if fv.is_empty() { f.clone() } else { PForm::Forall(fv, Box::new(f.clone())) }
+}
+
+/// Renames quantified variables apart: each quantifier gets one variable,
+/// and a variable whose name was already bound gets a new name `$qN`.
+/// Neither changes the translation of a formula.
+struct Apart<'a> {
+    /// The number of the next new name.
+    next: &'a mut usize,
+    /// The names bound so far.
+    seen: FxHashSet<String>,
+    /// Each new name, with the name it replaces.
+    origin: FxHashMap<String, String>,
+    /// The variables in scope: their names, and their new names.
+    scope: Vec<(String, String)>,
+}
+
+impl<'a> Apart<'a> {
+    fn new(next: &'a mut usize) -> Self {
+        Apart { next, seen: FxHashSet::default(), origin: FxHashMap::default(), scope: Vec::new() }
+    }
+
+    fn bind(&mut self, x: &str) -> String {
+        let y = if self.seen.insert(x.to_string()) {
+            x.to_string()
+        } else {
+            let y = format!("$q{}", *self.next);
+            *self.next += 1;
+            self.seen.insert(y.clone());
+            self.origin.insert(y.clone(), x.to_string());
+            y
+        };
+        self.scope.push((x.to_string(), y.clone()));
+        y
+    }
+
+    fn term(&mut self, t: &PTerm) -> PTerm {
+        match t {
+            PTerm::Var(x) => match self.scope.iter().rev().find(|b| b.0 == *x) {
+                Some(b) => PTerm::Var(b.1.clone()),
+                None => t.clone(),
+            },
+            PTerm::App(f, args) => PTerm::App(f.clone(), args.iter().map(|a| self.term(a)).collect()),
+            PTerm::Eps(x, body) => {
+                let y = self.bind(x);
+                let body = self.form(body);
+                self.scope.pop();
+                PTerm::Eps(y, Box::new(body))
+            }
+        }
+    }
+
+    fn form(&mut self, f: &PForm) -> PForm {
+        match f {
+            PForm::True | PForm::False => f.clone(),
+            PForm::Atom(p, args) => PForm::Atom(p.clone(), args.iter().map(|a| self.term(a)).collect()),
+            PForm::Eq(a, b) => PForm::Eq(self.term(a), self.term(b)),
+            PForm::Not(a) => PForm::Not(Box::new(self.form(a))),
+            PForm::And(xs) => PForm::And(xs.iter().map(|x| self.form(x)).collect()),
+            PForm::Or(xs) => PForm::Or(xs.iter().map(|x| self.form(x)).collect()),
+            PForm::Imp(a, b) => PForm::Imp(Box::new(self.form(a)), Box::new(self.form(b))),
+            PForm::Iff(a, b) => PForm::Iff(Box::new(self.form(a)), Box::new(self.form(b))),
+            PForm::Forall(vs, body) | PForm::Exists(vs, body) => {
+                let ys: Vec<String> = vs.iter().map(|v| self.bind(v)).collect();
+                let mut out = self.form(body);
+                self.scope.truncate(self.scope.len() - vs.len());
+                for y in ys.into_iter().rev() {
+                    out = match f {
+                        PForm::Forall(..) => PForm::Forall(vec![y], Box::new(out)),
+                        _ => PForm::Exists(vec![y], Box::new(out)),
+                    };
+                }
+                out
+            }
+        }
+    }
+}
+
+/// The input formulas with the statements of `before` (renamed apart) that
+/// `after` rewrites, where the links of each input formula pass the check;
+/// those of the other inputs keep their formula. `origin` gives the name
+/// in `before` of each quantifier that `Apart` renamed in `after`.
+fn certify(
+    st: &mut Store,
+    problem: &Problem,
+    before: &[Statement],
+    mut after: Vec<Option<PForm>>,
+    origin: &FxHashMap<String, String>,
+    config: &Config,
+) -> Rewritten {
+    let mut counts = Counts { changed: after.iter().filter(|m| m.is_some()).count(), ..Default::default() };
+    let mut search: Vec<FId> = problem.inputs.iter().map(|i| i.form).collect();
+    let mut links = Links::default();
+    let mut accepted = vec![false; problem.inputs.len()];
+    // the statements of the input formulas that a rewrite changed
+    let mut input_of = vec![0; before.len()];
+    for (i, input) in problem.inputs.iter().enumerate() {
+        for &k in &input.sources {
+            input_of[k] = i;
+        }
+    }
+    let mut touched = vec![false; problem.inputs.len()];
+    for (k, m) in after.iter().enumerate() {
+        touched[input_of[k]] |= m.is_some();
+    }
+    let sub: Vec<usize> = (0..before.len()).filter(|&k| touched[input_of[k]]).collect();
+    if !sub.is_empty() {
+        let f_side: Vec<Statement> = sub.iter().map(|&k| before[k].clone()).collect();
+        let m_side: Vec<Statement> = sub
+            .iter()
+            .map(|&k| match &after[k] {
+                Some(m) => Statement { form: m.clone(), ..before[k].clone() },
+                None => before[k].clone(),
+            })
+            .collect();
+        let translated = translate::translate_recorded(st, &f_side)
+            .and_then(|f| Ok((f, translate::translate_recorded(st, &m_side)?)));
+        let ((f_inputs, f_records), (m_inputs, m_records)) = match translated {
+            Ok(t) if t.0.0.len() == t.1.0.len() => t,
+            _ => Default::default(),
+        };
+        let (f_records, m_records) = (by_name(f_records), by_name(m_records));
+        for (f, m) in f_inputs.iter().zip(&m_inputs) {
+            let i = input_of[sub[f.sources[0]]];
+            let mut mine = Links::default();
+            // the renamed statements must give the input formula itself
+            let walked = f.form == problem.inputs[i].form
+                && f.sources.iter().all(|&j| {
+                    let k = sub[j];
+                    let pol = if before[k].role == Role::Conjecture { -1 } else { 1 };
+                    let Some(m) = &after[k] else { return true };
+                    let walk =
+                        Walk::new(st, &before[k].form, m, pol, origin, &f_records, &m_records, &mut mine);
+                    walk.is_some_and(|mut w| w.run(&before[k].form, pol).is_some())
+                });
+            if walked && certified(st, f.form, &mine.all, m.form, config) {
+                search[i] = m.form;
+                links.extend(mine);
+                accepted[i] = true;
+            }
+        }
+    }
+    // the statements of the other inputs keep their formula
+    for (k, m) in after.iter_mut().enumerate() {
+        if m.is_some() && !accepted[input_of[k]] {
+            *m = None;
+            counts.fallback += 1;
+        }
+    }
+    counts.links = links.all.len();
+    let statements = problem
+        .statements
+        .iter()
+        .zip(after)
+        .map(|(s, m)| match m {
+            Some(form) => Statement { form, ..s.clone() },
+            None => s.clone(),
+        })
+        .collect();
+    Rewritten { statements, search, links: links.all, counts }
+}
+
+/// The records of a translation by the names of their variables.
+fn by_name(records: Vec<Record>) -> FxHashMap<String, (u32, TermId)> {
+    records.into_iter().map(|(name, v, e)| (name, (v, e))).collect()
+}
+
+/// Do `before` and `links` give `after`? Yes if the RUP checker refutes
+/// them with the negation of `after`.
+fn certified(st: &Store, before: FId, links: &[(TermId, TermId, FId)], after: FId, config: &Config) -> bool {
+    let mut enc = Encoder::new();
+    enc.assert(st, before, true, None);
+    for l in links {
+        enc.assert(st, l.2, true, None);
+    }
+    enc.assert(st, after, false, None);
+    check::refute(&enc.out, CHECK_CONFLICTS, &|| config.expired()).is_some()
+}
+
+/// Links without repetition, in the order they are made.
+#[derive(Default)]
+struct Links {
+    all: Vec<(TermId, TermId, FId)>,
+    seen: FxHashSet<Pair>,
+}
+
+impl Links {
+    /// The critical formula of `e` at `t`, unless the terms are the same.
+    fn add(&mut self, st: &mut Store, e: TermId, t: TermId) {
+        if e != t && self.seen.insert((e, t)) {
+            let f = st.critical(e, t);
+            self.all.push((e, t, f));
+        }
+    }
+
+    fn extend(&mut self, other: Links) {
+        for l in other.all {
+            if self.seen.insert((l.0, l.1)) {
+                self.all.push(l);
+            }
+        }
+    }
+}
+
+/// A quantifier of a formula, with one variable.
+struct Quantifier {
+    name: String,
+    exists: bool,
+    /// Its polarity: 1 asserted, -1 denied, 0 under an equivalence.
+    pol: i8,
+    /// The end of the quantifiers inside it, which follow it in preorder.
+    end: usize,
+}
+
+/// The quantifiers of `f` in preorder, where `f` has polarity `pol`.
+fn quantifiers(f: &PForm, pol: i8, out: &mut Vec<Quantifier>) {
+    match f {
+        PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => {}
+        PForm::Not(a) => quantifiers(a, -pol, out),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| quantifiers(x, pol, out)),
+        PForm::Imp(a, b) => {
+            quantifiers(a, -pol, out);
+            quantifiers(b, pol, out);
+        }
+        PForm::Iff(a, b) => {
+            quantifiers(a, 0, out);
+            quantifiers(b, 0, out);
+        }
+        PForm::Forall(vs, body) | PForm::Exists(vs, body) => {
+            let start = out.len();
+            let exists = matches!(f, PForm::Exists(..));
+            out.extend(vs.iter().map(|v| Quantifier { name: v.clone(), exists, pol, end: 0 }));
+            quantifiers(body, pol, out);
+            let end = out.len();
+            out[start..start + vs.len()].iter_mut().for_each(|q| q.end = end);
+        }
+    }
+}
+
+/// Does a quantifier of this kind at this polarity have universal force?
+fn universal(exists: bool, pol: i8) -> bool {
+    exists == (pol < 0)
+}
+
+/// The walk down a statement F that gives the links to its rewriting M.
+struct Walk<'a> {
+    st: &'a mut Store,
+    /// The records of the translations of F and of M, by name.
+    f_records: &'a FxHashMap<String, (u32, TermId)>,
+    m_records: &'a FxHashMap<String, (u32, TermId)>,
+    /// Per quantifier of F, by name: its place in the preorder of F's
+    /// quantifiers, and the end of those inside it.
+    f_place: FxHashMap<String, (usize, usize)>,
+    /// The quantifiers of M, in preorder.
+    m_quantifiers: Vec<Quantifier>,
+    /// Per quantifier of M, the place of the quantifier of F it comes from.
+    from: Vec<usize>,
+    /// Per quantifier of F, by name: its occurrences in M, in order.
+    occurrences: FxHashMap<String, Vec<usize>>,
+    /// The values of the variables of F, and of those of M: the two
+    /// translations number their variables alike, so they need two maps.
+    f_values: FxHashMap<u32, TermId>,
+    m_values: FxHashMap<u32, TermId>,
+    /// Per quantifier of M: has the walk met it?
+    met: Vec<bool>,
+    links: &'a mut Links,
+}
+
+impl<'a> Walk<'a> {
+    /// The walk from `f`, of polarity `pol`, to `m`, where `origin` gives
+    /// the quantifier of F of each renamed quantifier of M. `None` if some
+    /// quantifier of M comes from none of F.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        st: &'a mut Store,
+        f: &PForm,
+        m: &PForm,
+        pol: i8,
+        origin: &FxHashMap<String, String>,
+        f_records: &'a FxHashMap<String, (u32, TermId)>,
+        m_records: &'a FxHashMap<String, (u32, TermId)>,
+        links: &'a mut Links,
+    ) -> Option<Self> {
+        let mut fq = Vec::new();
+        quantifiers(f, pol, &mut fq);
+        let f_place: FxHashMap<String, (usize, usize)> =
+            fq.into_iter().enumerate().map(|(i, q)| (q.name, (i, q.end))).collect();
+        let mut m_quantifiers = Vec::new();
+        quantifiers(m, pol, &mut m_quantifiers);
+        let mut from = Vec::with_capacity(m_quantifiers.len());
+        let mut occurrences: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        for (j, q) in m_quantifiers.iter().enumerate() {
+            let name = origin.get(&q.name).unwrap_or(&q.name);
+            from.push(f_place.get(name)?.0);
+            occurrences.entry(name.clone()).or_default().push(j);
+        }
+        let met = vec![false; m_quantifiers.len()];
+        Some(Walk {
+            st,
+            f_records,
+            m_records,
+            f_place,
+            m_quantifiers,
+            from,
+            occurrences,
+            f_values: FxHashMap::default(),
+            m_values: FxHashMap::default(),
+            met,
+            links,
+        })
+    }
+
+    /// Walk down `f`, of polarity `pol`; `None` if the walk fails, or if
+    /// it leaves a quantifier of M unmet.
+    fn run(&mut self, f: &PForm, pol: i8) -> Option<()> {
+        let all = vec![true; self.m_quantifiers.len()];
+        self.form(f, pol, &all)?;
+        self.met.iter().all(|&m| m).then_some(())
+    }
+
+    /// The value of the epsilon term `open` at the values of F's variables
+    /// (`f_side`) or of M's; `None` if it is not closed.
+    fn value(&mut self, open: TermId, f_side: bool) -> Option<TermId> {
+        let values = if f_side { &self.f_values } else { &self.m_values };
+        let t = self.st.subst_term(open, &|v| values.get(&v).copied(), &mut FxHashMap::default());
+        self.st.is_ground(t).then_some(t)
+    }
+
+    /// Walk down `f`, of polarity `pol`, where `may` marks the quantifiers
+    /// of M that the quantifiers of `f` may meet.
+    fn form(&mut self, f: &PForm, pol: i8, may: &[bool]) -> Option<()> {
+        match f {
+            PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => Some(()),
+            PForm::Not(a) => self.form(a, -pol, may),
+            PForm::And(xs) | PForm::Or(xs) => xs.iter().try_for_each(|x| self.form(x, pol, may)),
+            PForm::Imp(a, b) => {
+                self.form(a, -pol, may)?;
+                self.form(b, pol, may)
+            }
+            PForm::Iff(a, b) => {
+                self.form(a, 0, may)?;
+                self.form(b, 0, may)
+            }
+            PForm::Forall(vs, body) | PForm::Exists(vs, body) => {
+                let [x] = &vs[..] else { return None };
+                self.quantifier(x, matches!(f, PForm::Exists(..)), body, pol, may)
+            }
+        }
+    }
+
+    /// The quantifier of F on `x`, as `form`.
+    fn quantifier(&mut self, x: &str, exists: bool, body: &PForm, pol: i8, may: &[bool]) -> Option<()> {
+        let &(v, open) = self.f_records.get(x)?;
+        let phi = self.value(open, true)?;
+        let occ: Vec<usize> =
+            self.occurrences.get(x).map_or(Vec::new(), |o| o.iter().copied().filter(|&m| may[m]).collect());
+        if occ.is_empty() {
+            // the rewriting dropped it (a quantifier without its variable)
+            self.f_values.insert(v, phi);
+            return self.form(body, pol, may);
+        }
+        let mut mus = Vec::with_capacity(occ.len());
+        for &m in &occ {
+            let &(w, open) = self.m_records.get(&self.m_quantifiers[m].name)?;
+            mus.push((w, self.value(open, false)?));
+            self.met[m] = true;
+        }
+        let mut rest = may.to_vec();
+        for &m in &occ {
+            rest[m] = false;
+        }
+        let place = *self.f_place.get(x)?;
+        let pols: Vec<i8> = occ.iter().map(|&m| self.m_quantifiers[m].pol).collect();
+        if pol == 0 && pols.iter().all(|&p| p == 0) {
+            // under an equivalence in F and in M: of both forces, so the
+            // terms must be the same
+            if mus.iter().any(|&(_, mu)| mu != phi) {
+                return None;
+            }
+            self.f_values.insert(v, phi);
+            for &(w, _) in &mus {
+                self.m_values.insert(w, phi);
+            }
+            return self.below(body, 0, &rest, place, &occ, phi == mus[0].1);
+        }
+        if pols.contains(&0) {
+            return None;
+        }
+        let force = match pol {
+            0 => universal(self.m_quantifiers[occ[0]].exists, pols[0]),
+            _ => universal(exists, pol),
+        };
+        if occ.iter().any(|&m| universal(self.m_quantifiers[m].exists, self.m_quantifiers[m].pol) != force) {
+            return None;
+        }
+        if force {
+            // each copy at its own term, with the quantifiers that float out
+            // of every copy, and none of those inside the other copies
+            for (k, &m) in occ.iter().enumerate() {
+                let (w, mu) = mus[k];
+                self.links.add(self.st, phi, mu);
+                self.f_values.insert(v, mu);
+                self.m_values.insert(w, mu);
+                let mut mine = rest.clone();
+                for &o in occ.iter().filter(|&&o| o != m) {
+                    mine[o + 1..self.m_quantifiers[o].end].fill(false);
+                }
+                self.below(body, pol, &mine, place, &[m], mu == phi)?;
+            }
+            Some(())
+        } else {
+            self.f_values.insert(v, phi);
+            for &(w, mu) in &mus {
+                self.links.add(self.st, mu, phi);
+                self.m_values.insert(w, phi);
+            }
+            self.below(body, pol, &rest, place, &occ, mus[0].1 == phi)
+        }
+    }
+
+    /// Walk down `body`, the body of the quantifier of F at `place` (see
+    /// `f_place`) whose occurrences in M are `occ`; but with one occurrence
+    /// whose term is that of F (`same`), and no quantifier of M from inside
+    /// F's quantifier outside it, the bodies are the same formula: no links
+    /// are needed below, and the quantifiers inside the occurrence are met.
+    fn below(
+        &mut self,
+        body: &PForm,
+        pol: i8,
+        may: &[bool],
+        place: (usize, usize),
+        occ: &[usize],
+        same: bool,
+    ) -> Option<()> {
+        if let ([m], true) = (occ, same) {
+            let inside = m + 1..self.m_quantifiers[*m].end;
+            let from_inside = |o: usize| (place.0 + 1..place.1).contains(&self.from[o]);
+            let alone = (0..self.m_quantifiers.len())
+                .all(|o| if inside.contains(&o) { from_inside(o) } else { !(may[o] && from_inside(o)) });
+            if alone {
+                self.met[inside].fill(true);
+                return Some(());
+            }
+        }
+        self.form(body, pol, may)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tptp::formula;
+    use std::sync::Arc;
+
+    fn statement(name: &str, role: Role, src: &str) -> Statement {
+        let role_name = if role == Role::Conjecture { "conjecture" } else { "axiom" };
+        Statement {
+            name: name.into(),
+            role,
+            form: formula(src),
+            role_name: role_name.into(),
+            cnf: false,
+            file: Arc::from("test"),
+            thf: None,
+            written: None,
+        }
+    }
+
+    fn config() -> Config {
+        Config { deadline: None, certify: true, minimize: false, trace: false }
+    }
+
+    /// The problem of the axioms and the conjecture, in a new store.
+    fn problem(axioms: &[&str], conjecture: Option<&str>) -> (Store, Problem) {
+        let mut statements: Vec<Statement> =
+            axioms.iter().enumerate().map(|(k, a)| statement(&format!("a{k}"), Role::Axiom, a)).collect();
+        statements.extend(conjecture.map(|c| statement("goal", Role::Conjecture, c)));
+        let mut st = Store::new();
+        let problem = Problem::new("test".into(), statements, None, &mut st).ok().expect("a problem");
+        (st, problem)
+    }
+
+    /// The rewriting where `after` gives the new formula of some
+    /// statements, written with the names of `before` (which must already
+    /// be apart).
+    fn rewritten(st: &mut Store, problem: &Problem, after: &[(usize, &str)]) -> Rewritten {
+        let after = after.to_vec();
+        rewrite_with(st, problem, &config(), |before| {
+            let mut out = vec![None; before.len()];
+            for (k, m) in after {
+                out[k] = Some(formula(m));
+            }
+            out
+        })
+        .expect("first-order")
+    }
+
+    /// The rewriting passes its check, with `links` links, and the search
+    /// reads the translation of the new formulas.
+    fn passes(axioms: &[&str], conjecture: Option<&str>, after: &[(usize, &str)], links: usize) {
+        let (mut st, problem) = problem(axioms, conjecture);
+        let r = rewritten(&mut st, &problem, after);
+        assert_eq!(r.counts, Counts { changed: after.len(), fallback: 0, links }, "{after:?}");
+        let again = translate::translate(&mut st, &r.statements, None).unwrap();
+        assert_eq!(r.search, again.iter().map(|i| i.form).collect::<Vec<_>>());
+        assert!(r.lift(&mut st).is_some());
+        for (i, input) in problem.inputs.iter().enumerate() {
+            let changed = input.sources.iter().any(|k| after.iter().any(|a| a.0 == *k));
+            assert_eq!(r.search[i] != input.form, changed);
+        }
+    }
+
+    #[test]
+    fn the_record_of_a_quantifier_is_its_open_epsilon_term() {
+        let mut st = Store::new();
+        let s = statement("a", Role::Axiom, "? [X] : p(X)");
+        let (inputs, records) = translate::translate_recorded(&mut st, &[s]).unwrap();
+        assert_eq!(records.len(), 1);
+        let (name, v, e) = records[0].clone();
+        assert_eq!(name, "X");
+        let x = st.var(v);
+        let p = st.sym("p", 1, true);
+        let atom = st.atom(p, vec![x]);
+        let body = st.f_atom(atom);
+        assert_eq!(e, st.epsilon(v, body, false));
+        let pe = st.atom(p, vec![e]);
+        assert_eq!(inputs[0].form, st.f_atom(pe));
+        // inner terms have the outer variables free
+        let s = statement("b", Role::Axiom, "! [Y] : ? [Z] : q(Y, Z)");
+        let (_, records) = translate::translate_recorded(&mut st, &[s]).unwrap();
+        let names: Vec<&str> = records.iter().map(|r| &*r.0).collect();
+        assert_eq!(names, ["Z", "Y"]);
+        assert!(!st.is_ground(records[0].2) && st.is_ground(records[1].2));
+    }
+
+    /// The miniscoped axiom of `examples/miniscope.p`: links (e1, d) and
+    /// (c, e0(d)).
+    #[test]
+    fn a_quantifier_moves_inward() {
+        let ax = ["! [Y] : ? [X] : (p(X) | q(Y))", "~ q(a)"];
+        passes(&ax, Some("? [X] : p(X)"), &[(0, "(? [X] : p(X)) | (! [Y] : q(Y))")], 2);
+    }
+
+    /// In an existential copy, the variable of M takes F's witness.
+    #[test]
+    fn a_copy_takes_the_witness() {
+        let ax = ["? [X] : ! [Z] : (r(X,Z) | q)", "~ q"];
+        passes(&ax, Some("? [U] : ! [V] : r(U,V)"), &[(0, "(? [X] : ! [Z] : r(X,Z)) | q")], 2);
+    }
+
+    /// The drinker, a conjecture: the links alone refute it.
+    #[test]
+    fn the_drinker_is_walked_denied() {
+        passes(&[], Some("? [X] : ! [Y] : (p(X) => p(Y))"), &[(0, "(! [X] : p(X)) => (! [Y] : p(Y))")], 2);
+    }
+
+    /// A quantifier that floats out of both copies of a universal one is
+    /// walked with each.
+    #[test]
+    fn a_floating_quantifier_goes_with_every_copy() {
+        let f = "! [X] : (a(X) & ! [Y] : (b(X) | c(Y)))";
+        passes(&[f], None, &[(0, "(! [X] : a(X)) & ((! [X] : b(X)) | (! [Y] : c(Y)))")], 4);
+    }
+
+    /// Without the link of the floating quantifier in the last copy, the
+    /// check fails.
+    #[test]
+    fn the_check_needs_every_copy_of_a_floating_quantifier() {
+        let (mut st, problem) = problem(&["! [X] : (a(X) & ! [Y] : (b(X) | c(Y)))"], None);
+        let r = rewritten(&mut st, &problem, &[(0, "(! [X] : a(X)) & ((! [X] : b(X)) | (! [Y] : c(Y)))")]);
+        let (before, after) = (problem.inputs[0].form, r.search[0]);
+        assert!(certified(&st, before, &r.links, after, &config()));
+        assert!(!certified(&st, before, &r.links[..3], after, &config()));
+    }
+
+    /// F and M number their variables from the same base: two maps.
+    #[test]
+    fn the_two_sides_have_their_own_values() {
+        let f = "! [A] : (p(A) & q(A) & ? [Y] : ! [Z] : ? [W] : (r(Y,Z,W) | s))";
+        let m = "(! [A] : p(A)) & (! [A] : q(A)) & ((? [Y] : ! [Z] : ? [W] : r(Y,Z,W)) | s)";
+        passes(&[f], None, &[(0, m)], 5);
+    }
+
+    /// A rewriting that does not follow falls back to the input formula.
+    #[test]
+    fn a_wrong_rewriting_falls_back() {
+        let (mut st, problem) = problem(&["? [X] : p(X)", "q"], None);
+        let r = rewritten(&mut st, &problem, &[(0, "! [X] : p(X)"), (1, "q & q")]);
+        assert_eq!(r.counts, Counts { changed: 2, fallback: 1, links: 0 });
+        assert_eq!(r.search[0], problem.inputs[0].form);
+        assert_ne!(r.search[1], problem.inputs[1].form);
+        assert!(r.lift(&mut st).is_some());
+        // a quantifier of M that comes from none of F
+        let r = rewritten(&mut st, &problem, &[(1, "! [Y] : q")]);
+        assert_eq!(r.counts, Counts { changed: 1, fallback: 1, links: 0 });
+    }
+
+    /// Without a change, the search reads the input formulas.
+    #[test]
+    fn no_change_is_the_same_search() {
+        let (mut st, problem) = problem(&["! [X] : ? [Y] : r(X,Y)", "p(a) | q"], Some("? [Z] : r(a,Z)"));
+        let n = st.terms.len();
+        let r = rewritten(&mut st, &problem, &[]);
+        assert_eq!(r.counts, Counts::default());
+        assert_eq!(r.search, problem.inputs.iter().map(|i| i.form).collect::<Vec<_>>());
+        assert!(r.links.is_empty() && st.terms.len() == n);
+        let lifted = r.lift(&mut st).unwrap();
+        let same = problem.lift(&mut st).unwrap();
+        assert!(lifted.iter().zip(&same).all(|(a, b)| a.lifted == b.lifted && a.gvars == b.gvars));
+    }
+}

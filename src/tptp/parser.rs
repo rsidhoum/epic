@@ -353,6 +353,12 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// A formula written in TPTP syntax, for tests.
+#[cfg(test)]
+pub fn formula(src: &str) -> PForm {
+    Parser::new(src, "test").and_then(|mut p| p.formula()).expect("a formula")
+}
+
 pub struct Loader {
     pub root: Option<PathBuf>,
     seen: HashSet<PathBuf>,
