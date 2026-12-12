@@ -29,7 +29,8 @@
 //! then compose, and the goal resolves with the rules. Without selection
 //! (`nosel`), every clause resolves and factors on its maximal literals: on
 //! Horn rules whose head is the largest literal, that chains backward from
-//! the goal. All this is complete (ordered resolution with selection), up
+//! the goal. Other selection functions (`sN`, numbered as Vampire's) are in
+//! `select`. All this is complete (ordered resolution with selection), up
 //! to the weight bound. The given-clause loop takes the input clauses first,
 //! then in every nine picks the oldest clause once (`aN`: N times), the
 //! lightest negative clause four times, the lightest other clause four
@@ -178,6 +179,15 @@ pub const SETTINGS: &str = "\
 eres:wN     heaviest clause kept (1000)
 eres:aN     oldest clauses given, of every nine (1)
 eres:nosel  no literal selection
+eres:sN     literal selection N, numbered as in
+            Vampire; a clause infers on its selected
+            literals, else on its maximal ones:
+            22 the heaviest negative literal (default)
+            21 the same if several literals are maximal
+            20 none (as nosel)
+            1  a negative literal maximal among the
+               negative ones
+            0  every literal
 eres:head   a positive literal greater than the
             others is the only one resolved on
 eres:depth  the age picks take the shallowest
@@ -223,8 +233,9 @@ eres:axioms equality by its axioms
 pub struct Options {
     /// The heaviest clause kept.
     pub max_weight: u32,
-    /// Select a negative literal in each clause that has one.
-    pub select: bool,
+    /// The selection function, numbered as Vampire's (`select`): 22, the
+    /// heaviest negative literal, by default; 20, nothing, with `nosel`.
+    pub selection: u32,
     /// Unless a positive literal is greater and heavier than every other
     /// one: then nothing is selected and the clause resolves on that literal
     /// alone, as Vampire's complete selections do (greater by precedence
@@ -270,7 +281,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             max_weight: 1000,
-            select: true,
+            selection: 22,
             head: false,
             axioms: false,
             pattern: false,
@@ -285,8 +296,9 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Reads a setting of the strategy string (`nosel`, `w48`); false if
-    /// it is not one of `eres`, or if it mixes `q=` with `aN` or `depth`.
+    /// Reads a setting of the strategy string (`nosel`, `w48`, `s10`);
+    /// false if it is not one of `eres`, or if it mixes `q=` with `aN` or
+    /// `depth`.
     pub fn set(&mut self, s: &str) -> bool {
         // a plan has digits, which `setting` would split at
         if let Some(plan) = s.strip_prefix("q=") {
@@ -300,7 +312,8 @@ impl Options {
             return true;
         }
         match (name, n) {
-            ("nosel", None) => self.select = false,
+            ("nosel", None) => self.selection = 20,
+            ("s", Some(n)) if select::SELECTIONS.contains(&n) => self.selection = n,
             ("head", None) => self.head = true,
             ("depth", None) if self.plan.is_none() => self.depth = true,
             ("pattern", None) => self.pattern = true,

@@ -78,6 +78,12 @@ unitdel.p                    Unsatisfiable        --strategies eres
 factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel
+# literal selection functions
+selection.p                  Unsatisfiable        --strategies eres:s0
+selection.p                  Unsatisfiable        --strategies eres:s1
+selection.p                  Unsatisfiable        --strategies eres:s20
+selection.p                  Unsatisfiable        --strategies eres:s21
+selection.p                  Unsatisfiable        --strategies eres:s22
 cd.p                         Unsatisfiable        --strategies unit:neg:w48:r8
 counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres
