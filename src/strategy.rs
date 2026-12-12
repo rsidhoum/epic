@@ -184,6 +184,7 @@ impl Strategy {
                     batch: if s.batch > 0 { s.batch as usize } else { options.batch },
                     grounding: s.grounding,
                     soft: s.soft,
+                    subsumption: s.subsumption,
                     ..options
                 };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))

@@ -155,6 +155,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             learn_factor: 2,
             grounding: instgen::Grounding::First,
             soft: false,
+            subsumption: false,
         },
     };
     let mut file = None;

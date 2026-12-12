@@ -396,3 +396,7 @@ ho-choice.p                  Theorem              --strategies fifo:lam:gt=new
 soft.p                       Unsatisfiable        --strategies fifo:soft,cost:soft
 group.p                      Unsatisfiable        --strategies fifo:soft
 ho-induction.p               Theorem              --strategies fifo:lam:soft
+instance-subsumption.p       Unsatisfiable        --strategies fifo:subs,cost:subs
+cd.p                         Unsatisfiable        --strategies fifo:subs,cost:subs:learn100
+ho-choice.p                  Theorem              --strategies fifo:lam:subs
+group.p                      Unsatisfiable        --strategies fifo:subs

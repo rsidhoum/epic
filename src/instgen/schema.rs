@@ -287,6 +287,22 @@ impl InstGen<'_> {
         if chain.iter().any(|&(_, t)| self.r.st.terms[t as usize].weight > self.opts.max_weight) {
             return;
         }
+        if let Some(mut subs) = self.subsumers.take() {
+            // the most general instances are always added
+            let clause = self.clause_of(si, &variant.pats);
+            let left_out = match &clause {
+                Some(c) if depth > 0 && self.tautology(c) => Some(&mut self.stats.tautologies),
+                Some(c) if depth > 0 && subs.subsumed(self.r.st, c) => Some(&mut self.stats.subsumed),
+                _ => None,
+            };
+            if let Some(count) = left_out {
+                *count += 1;
+                self.subsumers = Some(subs);
+                return;
+            }
+            subs.add(self.r.st, clause);
+            self.subsumers = Some(subs);
+        }
         self.insts.push(Inst { schema: si, theta, variants: vec![variant], last: 0, depth });
         for pair in chain {
             self.add_critical(pair);

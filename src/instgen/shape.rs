@@ -66,6 +66,26 @@ impl Shape {
         out
     }
 
+    /// The literals (atom occurrences with their signs) of a disjunction
+    /// that is the shape (`pos`) or its negation, as a clause is; false if
+    /// it is none (a conjunction of two formulas or more, an equivalence,
+    /// a constant true).
+    pub fn clause(&self, pos: bool, out: &mut Vec<(u32, bool)>) -> bool {
+        match self {
+            Shape::Const(b) => *b != pos,
+            Shape::Atom(i) => {
+                out.push((*i, pos));
+                true
+            }
+            Shape::Not(a) => a.clause(!pos, out),
+            Shape::Or(xs) | Shape::And(xs) if matches!(self, Shape::Or(_)) == pos || xs.len() == 1 => {
+                xs.iter().all(|x| x.clause(pos, out))
+            }
+            Shape::Imp(a, b) if pos => a.clause(false, out) && b.clause(true, out),
+            _ => false,
+        }
+    }
+
     fn justify_into(&self, vals: &[bool], cost: &Cost, out: &mut Vec<(u32, bool)>) {
         match self {
             Shape::Const(_) => {}

@@ -58,6 +58,7 @@ mod grounding;
 mod lambda;
 mod schema;
 mod shape;
+mod subsume;
 
 use crate::index::fingerprint::Index;
 use crate::index::pdtree::PDTree;
@@ -76,6 +77,7 @@ use schema::{Act, Inst, Key, Schema, TypeInfo};
 pub use shape::Criteria;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use subsume::Subsumers;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -113,6 +115,9 @@ pub struct Options {
     /// Soft assumptions: the SAT solver is asked for a model that keeps
     /// the literals selected in the last one, where it can.
     pub soft: bool,
+    /// An instance that is a tautology, or that an instance with fewer
+    /// literals subsumes, is not added (see `subsume`).
+    pub subsumption: bool,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
@@ -164,6 +169,11 @@ fifo:soft, cost:soft
             soft assumptions: the SAT solver keeps
             the selected literals true where it
             can, as iProver's --soft_assumptions
+fifo:subs, cost:subs
+            an instance that is a tautology, or
+            that an instance with fewer literals
+            subsumes, is not added, as iProver's
+            --inst_subs_new
 fifo:gt=G, cost:gt=G
             ground the instances with G: first (the
             first constant), new (a new constant),
@@ -197,6 +207,8 @@ pub struct Settings {
     pub grounding: Grounding,
     /// See `Options::soft`.
     pub soft: bool,
+    /// See `Options::subsumption`.
+    pub subsumption: bool,
 }
 
 impl Settings {
@@ -222,6 +234,7 @@ impl Settings {
             ("axioms", None) => self.axioms = true,
             ("dism", None) => self.dismatching = true,
             ("soft", None) => self.soft = true,
+            ("subs", None) => self.subsumption = true,
             ("act", Some(n)) if n > 0 => self.activity = n,
             ("learn", Some(n)) if n > 0 => self.learn = n,
             ("lf", Some(n)) if n > 0 => self.learn_factor = n,
@@ -250,6 +263,9 @@ struct Stats {
     /// Soft assumptions made, and given up.
     assumed: usize,
     unassumed: usize,
+    /// New instances left out as tautologies, or as subsumed.
+    tautologies: usize,
+    subsumed: usize,
 }
 
 pub struct InstGen<'a> {
@@ -331,6 +347,9 @@ pub struct InstGen<'a> {
     /// With soft assumptions: the grounded literals selected in the last
     /// model.
     hints: Vec<(AtomId, bool)>,
+    /// With the simplification of new instances: the instances by their
+    /// clauses.
+    subsumers: Option<Subsumers>,
 }
 
 /// The rank of the worst literal of a justification (see `Criteria`).
@@ -442,6 +461,7 @@ impl<'a> InstGen<'a> {
             learn_base: 0,
             learn_sat: (0, 0),
             hints: Vec::new(),
+            subsumers: opts.subsumption.then(Subsumers::default),
         };
         me.left_out = using.left_out;
         let forms: Vec<(FId, bool)> = (me.r.inputs.iter().zip(&me.left_out).zip(&using.goal))
@@ -504,6 +524,9 @@ impl<'a> InstGen<'a> {
         self.pool_oldest = 0;
         self.pool_picks = 0;
         self.queues = self.opts.plan.map(Queues::new);
+        if let Some(s) = &mut self.subsumers {
+            s.clear();
+        }
         if let Some(old) = &self.eq {
             // its facts depend on the selected literals
             let (clashes, lemmas) = (old.nclashes, old.nlemmas);

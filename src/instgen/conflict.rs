@@ -450,7 +450,8 @@ mod tests {
         assert!(s.set("batch1") && s.batch == 1);
         assert!(s.set("gt=cmin") && s.grounding == super::super::Grounding::ConjMin);
         assert!(s.set("soft") && s.soft);
-        for bad in ["learn", "learn0", "lf0", "lf", "batch0", "batch", "gt=", "gt=last", "soft1"] {
+        assert!(s.set("subs") && s.subsumption);
+        for bad in ["learn", "learn0", "lf0", "lf", "batch0", "batch", "gt=", "gt=last", "soft1", "subs2"] {
             assert!(!Settings::default().set(bad), "{bad}");
         }
     }
