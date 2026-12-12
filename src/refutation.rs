@@ -53,8 +53,15 @@ impl Config {
     }
 }
 
+/// Stops a solver at the deadline.
 pub struct Terminate {
     deadline: Option<Instant>,
+}
+
+impl Terminate {
+    pub fn new(deadline: Option<Instant>) -> Self {
+        Terminate { deadline }
+    }
 }
 
 impl cadical::Callbacks for Terminate {
@@ -63,11 +70,12 @@ impl cadical::Callbacks for Terminate {
     }
 }
 
-type Solver = cadical::Solver<Terminate>;
+pub(crate) type Solver = cadical::Solver<Terminate>;
 
-fn new_solver(deadline: Option<Instant>) -> Solver {
+/// A solver that stops at `deadline`.
+pub(crate) fn new_solver(deadline: Option<Instant>) -> Solver {
     let mut sat: Solver = cadical::Solver::new();
-    sat.set_callbacks(Some(Terminate { deadline }));
+    sat.set_callbacks(Some(Terminate::new(deadline)));
     sat
 }
 

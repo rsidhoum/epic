@@ -84,6 +84,7 @@ satcheck.p                   Unsatisfiable        --strategies eres:satcheck1
 global.p                     Unsatisfiable        --strategies eres:gs
 global.p                     Unsatisfiable        --strategies eres:gsi
 probe.p                      Unsatisfiable        --strategies eres:probe
+avatar.p                     Unsatisfiable        --strategies eres:avatar
 factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel

@@ -79,10 +79,14 @@
 //! propagation over the made clauses, variables read as constants, shows
 //! unnecessary (`global`); with `gsi` the input clauses do, before the
 //! search; with `probe`, the unit clauses that propagation shows the input
-//! clauses imply join them. On problems with equality, superposition and
-//! rewriting (`equality`).
+//! clauses imply join them. With `avatar`, a given clause that falls into
+//! parts without common variables is split, as in Vampire's AVATAR: a
+//! second SAT solver, over names of the parts, chooses the parts that
+//! hold, and clauses carry the names they depend on (`avatar`). On
+//! problems with equality, superposition and rewriting (`equality`).
 
 mod abstraction;
+mod avatar;
 mod beta;
 mod elim;
 mod equality;
@@ -114,6 +118,7 @@ use crate::under::{MAX_SIZE, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
 use crate::weights::{Weigher, Weights, goal_symbols};
 use abstraction::Abstraction;
+use avatar::Avatar;
 use beta::Beta;
 use equality::{Equality, Simplified};
 use global::Ground;
@@ -150,6 +155,9 @@ enum Origin {
     /// The premises at the values of their variables, over the clause's
     /// variables (`0..nvars`) and further ones, which stand for `bot`.
     Derived { prem: Box<[(u32, Box<[TermId]>)]> },
+    /// With `avatar`, a part of a split clause, assumed: it stands at its
+    /// own terms, which its name stands for.
+    Component,
 }
 
 struct Clause {
@@ -192,6 +200,9 @@ struct Clause {
     active: bool,
     /// Replaced by a simplified clause: no more inferences.
     dead: bool,
+    /// With `avatar`, the names of the parts it depends on, sorted: it
+    /// follows from the input with those parts. Empty without `avatar`.
+    deps: Box<[u32]>,
 }
 
 #[derive(Default, Debug)]
@@ -305,6 +316,14 @@ struct Stats {
     pub gsi_cut: usize,
     /// Unit clauses that the input clauses imply by propagation (`probe`).
     pub probe_units: usize,
+    /// With `avatar`: clauses split, their parts, empty clauses that
+    /// depend on parts, calls of the solver of the names, and clauses
+    /// deleted because a part they depend on no longer holds.
+    pub splits: usize,
+    pub split_parts: usize,
+    pub conflicts: usize,
+    pub models: usize,
+    pub retracted: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -495,6 +514,12 @@ eres:probe  the unit clauses that the input clauses
             imply by unit propagation, their
             variables read as constants, literal by
             literal, join them before the search
+eres:avatar a given clause that falls into parts
+            without common variables is split: a
+            second SAT solver chooses the parts that
+            hold, and clauses carry the parts they
+            depend on (first order without native
+            equality)
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -622,6 +647,9 @@ pub struct Options {
     /// The unit clauses that the input clauses imply by unit propagation,
     /// variables read as constants, join them before the search.
     pub probe: bool,
+    /// Split given clauses into parts without common variables, which a
+    /// second SAT solver chooses, as Vampire's AVATAR.
+    pub avatar: bool,
 }
 
 /// The set of support of `eres`.
@@ -678,6 +706,7 @@ impl Default for Options {
             gs: false,
             gsi: false,
             probe: false,
+            avatar: false,
         }
     }
 }
@@ -743,6 +772,7 @@ impl Options {
             ("gs", None) => self.gs = true,
             ("gsi", None) => self.gsi = true,
             ("probe", None) => self.probe = true,
+            ("avatar", None) => self.avatar = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -802,6 +832,7 @@ impl Options {
             (self.gs, "gs"),
             (self.gsi, "gsi"),
             (self.probe, "probe"),
+            (self.avatar, "avatar"),
         ];
         out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
         let numbers =
@@ -945,6 +976,8 @@ pub struct Eres {
     sat_pending: Vec<Pair>,
     /// With `gs`, the made clauses for global subsumption.
     ground: Option<Ground>,
+    /// With `avatar`, the names of parts and their solver.
+    avatar: Option<Avatar>,
     stats: Stats,
 }
 
@@ -998,6 +1031,15 @@ fn renumber(st: &mut Store, lits: &mut [Lit], pv: &mut [(u32, Box<[TermId]>)]) -
     n
 }
 
+/// With `avatar` (`under` is then the parts that a clause depends on):
+/// may clause `x` simplify that clause? Only if it is live and depends on
+/// no part that clause does not: else the clause simplified would be lost
+/// when those parts are no longer chosen. Always without `avatar` (`under`
+/// is `None`).
+fn usable(x: &Clause, under: Option<&[u32]>) -> bool {
+    under.is_none_or(|deps| !x.dead && x.deps.iter().all(|d| deps.binary_search(d).is_ok()))
+}
+
 impl Saturate for Eres {
     fn saturate(&mut self, st: &mut Store, until: Instant) -> Status {
         let mut ticks = 0u32;
@@ -1027,6 +1069,14 @@ impl Saturate for Eres {
                     }
                     Task::Reflect(c, i) => self.reflect(st, c, i as usize),
                     Task::EqFactor(c, i, j) => self.eq_factor(st, c, i as usize, j as usize),
+                }
+                continue;
+            }
+            // with `avatar`, the parts that hold, once the given clause's
+            // inferences are done
+            if self.avatar.as_ref().is_some_and(|a| a.dirty) {
+                if let Some(status) = self.choose_parts(st) {
+                    return status;
                 }
                 continue;
             }
@@ -1066,6 +1116,9 @@ impl Saturate for Eres {
     fn deadline(&mut self, end: Option<Instant>) {
         if let Some(lrs) = &mut self.lrs {
             lrs.end = end;
+        }
+        if let Some(a) = &mut self.avatar {
+            a.deadline(end);
         }
     }
 
@@ -1126,6 +1179,7 @@ impl Eres {
             flr_index: FxHashMap::default(),
             sat_pending: Vec::new(),
             ground: None,
+            avatar: (opts.avatar && !using.native && using.higher.is_none()).then(Avatar::new),
             stats: Stats::default(),
         };
         let levels = using.input_levels();
@@ -1256,7 +1310,7 @@ impl Eres {
         self.stats.us_global += t0.elapsed().as_micros() as u64;
         if let Some(cone) = cone {
             let pv = cone.iter().map(|&p| (p, self.identity(st, p))).collect();
-            self.refute(st, pv);
+            self.empty(st, pv, &[]);
         }
     }
 
@@ -1454,6 +1508,7 @@ impl Eres {
             just,
             active: false,
             dead: false,
+            deps: Box::new([]),
         });
         id
     }
@@ -1477,13 +1532,18 @@ impl Eres {
         // clauses were only tested against those active at the time
         let c = &self.clauses[g as usize];
         let (lits, weight, mask, fv) = (c.lits.clone(), c.weight, c.mask, c.fv);
+        let deps = c.deps.clone();
+        let under = self.avatar.is_some().then_some(&deps[..]);
         let t0 = Instant::now();
-        let subsumed = self.forward_subsumed(st, &lits, weight, mask, &fv);
+        let subsumed = self.forward_subsumed(st, &lits, weight, mask, &fv, under);
         self.stats.us_subsume += t0.elapsed().as_micros() as u64;
         if subsumed {
             self.stats.subsumed_given += 1;
             self.clauses[g as usize].dead = true;
             self.clauses[g as usize].active = true; // not to be picked again
+            return;
+        }
+        if self.avatar.is_some() && self.split(st, g) {
             return;
         }
         self.index_subsumer(st, g);
@@ -1495,7 +1555,10 @@ impl Eres {
         if self.opts.satcheck > 0 {
             self.check_later(st, g);
         }
-        self.ground_add(st, g);
+        // global subsumption holds only what follows from the input
+        if deps.is_empty() {
+            self.ground_add(st, g);
+        }
         if !self.hints.is_empty() {
             let c = &self.clauses[g as usize];
             self.stats.hints_met += self.hints.meet(st, &c.lits, c.nvars, c.weight, c.mask, &c.fv);
@@ -1513,7 +1576,8 @@ impl Eres {
             self.stats.back_subsumed += subsumed;
             self.stats.back_cut += cut;
         }
-        if self.opts.flr && self.beta.is_none() && lits.len() == 2 {
+        // a rule simplifies, so it must follow from the input
+        if self.opts.flr && self.beta.is_none() && lits.len() == 2 && deps.is_empty() {
             self.literal_rules(st, g);
         }
         if self.opts.urr && self.beta.is_none() {
@@ -1742,6 +1806,11 @@ impl Eres {
     /// over its variables `0..n0`, all in `lits`, and further ones. With
     /// native equality any of them may be missing from `lits`.
     fn derive(&mut self, st: &mut Store, mut lits: Vec<Lit>, mut pv: Vec<(u32, Box<[TermId]>)>, n0: u32) {
+        // with `avatar`, the parts it depends on: those of its premises; a
+        // clause simplifies it only if it depends on no other parts (it
+        // would be lost with them)
+        let deps = self.deps_of(&pv);
+        let under = self.avatar.is_some().then_some(&deps[..]);
         if let Simplified::Tautology = self.simplify(st, &mut lits, &mut pv) {
             self.stats.tautologies += 1;
             return;
@@ -1767,7 +1836,7 @@ impl Eres {
         let mut k = 0;
         while k < lits.len() {
             let (a, s) = lits[k];
-            match self.unit_match(st, a, !s) {
+            match self.unit_match(st, a, !s, under) {
                 Some(m) => {
                     lits.remove(k);
                     pv.push(m);
@@ -1787,7 +1856,7 @@ impl Eres {
         }
         let mut n = if deleted { renumber(st, &mut lits, &mut pv) } else { n0 };
         if lits.is_empty() {
-            self.refute(st, pv);
+            self.empty(st, pv, &deps);
             return;
         }
         let weight = clause_weight(st, &lits);
@@ -1807,7 +1876,7 @@ impl Eres {
             *self.queries.entry((st.atoms[a as usize].pred, s)).or_insert(0) += 1;
         }
         let (mask, fv) = (clause_mask(st, &lits), features(st, &lits));
-        let subsumed = self.forward_subsumed(st, &lits, weight, mask, &fv);
+        let subsumed = self.forward_subsumed(st, &lits, weight, mask, &fv, under);
         self.stats.us_subsume += t0.elapsed().as_micros() as u64;
         if subsumed {
             self.stats.subsumed += 1;
@@ -1819,7 +1888,7 @@ impl Eres {
         if self.opts.fsr {
             let t0 = Instant::now();
             let mut cut = false;
-            while let Some((k, m)) = self.resolved_literal(st, &lits) {
+            while let Some((k, m)) = self.resolved_literal(st, &lits, under) {
                 lits.remove(k);
                 pv.push(m);
                 cut = true;
@@ -1851,7 +1920,7 @@ impl Eres {
                 // subsume: no second test
                 n = renumber(st, &mut lits, &mut pv);
                 if lits.is_empty() {
-                    self.refute(st, pv);
+                    self.empty(st, pv, &deps);
                     return;
                 }
             }
@@ -1861,6 +1930,7 @@ impl Eres {
         let depth = pv.iter().map(|p| self.clauses[p.0 as usize].depth).max().unwrap_or(0) + 1;
         let goal = pv.iter().any(|p| self.clauses[p.0 as usize].goal);
         let level = pv.iter().map(|p| self.clauses[p.0 as usize].level).min().unwrap_or(0);
+        debug_assert!(self.deps_of(&pv) == deps, "simplifiers depend on no other parts");
         let id = self.push(
             st,
             lits,
@@ -1874,6 +1944,7 @@ impl Eres {
         self.clauses[id as usize].depth = depth;
         self.clauses[id as usize].goal = goal;
         self.clauses[id as usize].level = level;
+        self.depend(id, deps);
         if self.preprocessing {
             self.inputs_left.push_back(id);
         } else {
@@ -1883,12 +1954,19 @@ impl Eres {
     }
 
     /// An active unit clause of sign `s` whose atom generalizes `a`, and
-    /// the values of its variables.
-    fn unit_match(&mut self, st: &Store, a: AtomId, s: bool) -> Option<(u32, Box<[TermId]>)> {
+    /// the values of its variables; with `avatar`, one that may simplify a
+    /// clause that depends on the parts `under` (`usable`).
+    fn unit_match(
+        &mut self,
+        st: &Store,
+        a: AtomId,
+        s: bool,
+        under: Option<&[u32]>,
+    ) -> Option<(u32, Box<[TermId]>)> {
         let pred = st.atoms[a as usize].pred;
-        let found = self.unit_match_args(st, pred, &st.atoms[a as usize].args, s);
+        let found = self.unit_match_args(st, pred, &st.atoms[a as usize].args, s, under);
         match self.sides(st, a) {
-            Some([x, y]) if found.is_none() => self.unit_match_args(st, pred, &[y, x], s),
+            Some([x, y]) if found.is_none() => self.unit_match_args(st, pred, &[y, x], s, under),
             _ => found,
         }
     }
@@ -1899,12 +1977,16 @@ impl Eres {
         pred: SymId,
         args: &[TermId],
         s: bool,
+        under: Option<&[u32]>,
     ) -> Option<(u32, Box<[TermId]>)> {
         let dt = self.units.get_mut(&(pred, s))?;
         self.cand.clear();
         dt.generalizations(st, args, &mut self.cand);
         for &uc in &self.cand {
             let x = &self.clauses[uc as usize];
+            if !usable(x, under) {
+                continue;
+            }
             self.mbind.clear();
             self.mbind.resize(x.nvars as usize, None);
             self.mtrail.clear();
@@ -1923,9 +2005,23 @@ impl Eres {
     fn refute(&mut self, st: &mut Store, pv: Vec<(u32, Box<[TermId]>)>) {
         let bot = self.bot;
         let env = |_: u32| Some(bot);
+        let mut pairs = self.bot_pairs(st, &pv);
+        let roots: Vec<u32> = pv.iter().map(|&(p, _)| p).collect();
+        let mut lemmas = self.step_lemmas(st, &[], &pv, &env);
+        pairs.extend(self.dag_pairs(st, &roots, &mut lemmas));
+        self.stats.proof_pairs = pairs.len();
+        self.stats.lemmas = lemmas.len();
+        self.refuted = Some((pairs, lemmas));
+    }
+
+    /// The pairs that give the premises `pv` at their values, the
+    /// variables left in them at `bot`, from their own terms.
+    fn bot_pairs(&self, st: &mut Store, pv: &[Premise]) -> Vec<Pair> {
+        let bot = self.bot;
+        let env = |_: u32| Some(bot);
         let mut memo = FxHashMap::default();
         let mut pairs = Vec::new();
-        for (p, vals) in &pv {
+        for (p, vals) in pv {
             let x = &self.clauses[*p as usize];
             let mut m: FxHashMap<u32, TermId> = FxHashMap::default();
             for (j, &t) in vals.iter().enumerate() {
@@ -1933,12 +2029,7 @@ impl Eres {
             }
             pairs.extend(chain(st, &x.own, &m));
         }
-        let roots: Vec<u32> = pv.iter().map(|&(p, _)| p).collect();
-        let mut lemmas = self.step_lemmas(st, &[], &pv, &env);
-        pairs.extend(self.dag_pairs(st, &roots, &mut lemmas));
-        self.stats.proof_pairs = pairs.len();
-        self.stats.lemmas = lemmas.len();
-        self.refuted = Some((pairs, lemmas));
+        pairs
     }
 
     /// The pairs of the clauses that `roots` depend on, `roots` included;

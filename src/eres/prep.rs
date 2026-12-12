@@ -56,7 +56,7 @@ impl Eres {
             let stay = stays(c as usize);
             let x = &self.clauses[c as usize];
             let (lits, weight, mask, fv) = (x.lits.clone(), x.weight, x.mask, x.fv);
-            if !stay && self.forward_subsumed(st, &lits, weight, mask, &fv) {
+            if !stay && self.forward_subsumed(st, &lits, weight, mask, &fv, None) {
                 self.clauses[c as usize].dead = true;
                 self.stats.prep_subsumed += 1;
                 continue;
@@ -134,7 +134,7 @@ impl Eres {
             let mut k = 0;
             while k < lits.len() {
                 let (a, s) = lits[k];
-                match self.unit_match(st, a, !s) {
+                match self.unit_match(st, a, !s, None) {
                     Some(m) => {
                         lits.remove(k);
                         pv.push(m);
@@ -142,7 +142,7 @@ impl Eres {
                     None => k += 1,
                 }
             }
-            while let Some((k, m)) = self.resolved_literal(st, &lits) {
+            while let Some((k, m)) = self.resolved_literal(st, &lits, None) {
                 lits.remove(k);
                 pv.push(m);
             }

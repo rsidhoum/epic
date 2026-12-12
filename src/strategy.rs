@@ -495,6 +495,7 @@ mod tests {
             "eres:gs:prep",
             "eres:gsi:pe",
             "eres:probe:gsi:gs",
+            "eres:avatar:fsr:bs",
             "fifo:sg4:lam",
             "eres:nodw",
             "unit:neg:nodw",

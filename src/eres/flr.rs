@@ -101,7 +101,7 @@ impl Eres {
         // over the same variables as the clause
         let pv: Vec<Premise> = match &self.clauses[g as usize].origin {
             Origin::Derived { prem } => prem.to_vec(),
-            Origin::Input => vec![(g, (0..n).map(|j| st.var(j)).collect())],
+            Origin::Input | Origin::Component => vec![(g, (0..n).map(|j| st.var(j)).collect())],
         };
         self.kill(g);
         self.derive(st, lits, pv, n);

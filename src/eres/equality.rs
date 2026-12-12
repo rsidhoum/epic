@@ -156,12 +156,12 @@ impl Eres {
         // over the same variables as the clause
         let mut pv: Vec<Premise> = match &c.origin {
             Origin::Derived { prem } => prem.to_vec(),
-            Origin::Input => vec![(g, (0..n).map(|j| st.var(j)).collect())],
+            Origin::Input | Origin::Component => vec![(g, (0..n).map(|j| st.var(j)).collect())],
         };
         match self.simplify(st, &mut lits, &mut pv) {
             Simplified::Same => {
                 let unfolds = self.unfold(st, &lits, &pv).is_some();
-                if !unfolds && !lits.iter().any(|&(a, s)| self.unit_match(st, a, !s).is_some()) {
+                if !unfolds && !lits.iter().any(|&(a, s)| self.unit_match(st, a, !s, None).is_some()) {
                     return false;
                 }
             }

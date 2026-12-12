@@ -77,7 +77,8 @@ impl Eres {
     }
 
     /// Is `lits` (weight `weight`, mask `mask`, features `fv`) subsumed by
-    /// an indexed clause?
+    /// an indexed clause? With `avatar`, by one that may simplify a clause
+    /// that depends on the parts `under` (`usable`).
     pub(super) fn forward_subsumed(
         &mut self,
         st: &Store,
@@ -85,25 +86,27 @@ impl Eres {
         weight: u32,
         mask: u64,
         fv: &[u8; 32],
+        under: Option<&[u32]>,
     ) -> bool {
-        self.subsumed_recent(st, lits, weight, mask, fv)
+        self.subsumed_recent(st, lits, weight, mask, fv, under)
             || if lits.len() <= PAIR_MAX {
-                self.subsumed_short(st, lits)
-                    || lits.len() >= 3 && self.subsumed_by_pairs(st, lits, weight, mask, fv)
+                self.subsumed_short(st, lits, under)
+                    || lits.len() >= 3 && self.subsumed_by_pairs(st, lits, weight, mask, fv, under)
             } else {
-                self.subsumed_by_lit(st, lits, weight, mask, fv)
+                self.subsumed_by_lit(st, lits, weight, mask, fv, under)
             }
     }
 
     /// Is `lits` subsumed by an active unit clause or two-literal clause?
-    fn subsumed_short(&mut self, st: &Store, lits: &[Lit]) -> bool {
+    fn subsumed_short(&mut self, st: &Store, lits: &[Lit], under: Option<&[u32]>) -> bool {
+        let clauses = &self.clauses;
         for &(a, s) in lits {
             let info = &st.atoms[a as usize];
             if let Some(t) = self.sub1.get_mut(&(info.pred, s)) {
                 let mut hit = NONE;
                 if t.any_generalization(st, &info.args, &mut |d| {
                     hit = d;
-                    true
+                    usable(&clauses[d as usize], under)
                 }) {
                     self.stats.sub_short += 1;
                     self.note_subsumer(hit);
@@ -126,7 +129,7 @@ impl Eres {
                 let mut hit = NONE;
                 if t.any_generalization(st, &self.pbuf, &mut |d| {
                     hit = d;
-                    true
+                    usable(&clauses[d as usize], under)
                 }) {
                     self.stats.sub_short += 1;
                     self.note_subsumer(hit);
@@ -141,7 +144,15 @@ impl Eres {
     /// features `fv`) subsumed by an active clause of three literals or more,
     /// one of `subs` found under two of its literals? Each is tested once
     /// (after `subsumed_recent`).
-    fn subsumed_by_pairs(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+    fn subsumed_by_pairs(
+        &mut self,
+        st: &Store,
+        lits: &[Lit],
+        weight: u32,
+        mask: u64,
+        fv: &[u8; 32],
+        under: Option<&[u32]>,
+    ) -> bool {
         for &x in lits {
             let kx = lit_key(st, x);
             for &y in lits {
@@ -166,7 +177,7 @@ impl Eres {
                     }
                     stamp[d as usize] = round;
                     let dc = &clauses[d as usize];
-                    if !may_subsume(dc, lits.len(), weight, mask, fv) {
+                    if !may_subsume(dc, lits.len(), weight, mask, fv) || !usable(dc, under) {
                         return false;
                     }
                     stats.sub_tests += 1;
@@ -188,7 +199,15 @@ impl Eres {
     /// Is `lits` (weight `weight`, mask `mask`, features `fv`) subsumed by an
     /// active clause, a candidate of `by_lit` under one of its literals? Each
     /// is tested once (after `subsumed_recent`).
-    fn subsumed_by_lit(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+    fn subsumed_by_lit(
+        &mut self,
+        st: &Store,
+        lits: &[Lit],
+        weight: u32,
+        mask: u64,
+        fv: &[u8; 32],
+        under: Option<&[u32]>,
+    ) -> bool {
         let mut hit = NONE;
         'lits: for &(a, s) in lits {
             let pred = st.atoms[a as usize].pred;
@@ -201,7 +220,7 @@ impl Eres {
                 }
                 self.stamp[d as usize] = self.round;
                 let dc = &self.clauses[d as usize];
-                if !may_subsume(dc, lits.len(), weight, mask, fv) {
+                if !may_subsume(dc, lits.len(), weight, mask, fv) || !usable(dc, under) {
                     continue;
                 }
                 self.stats.sub_tests += 1;
@@ -228,14 +247,22 @@ impl Eres {
 
     /// Is `lits` subsumed by one of the recent subsumers? Starts a round of
     /// stamps: each candidate is tested once per new clause.
-    fn subsumed_recent(&mut self, st: &Store, lits: &[Lit], weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+    fn subsumed_recent(
+        &mut self,
+        st: &Store,
+        lits: &[Lit],
+        weight: u32,
+        mask: u64,
+        fv: &[u8; 32],
+        under: Option<&[u32]>,
+    ) -> bool {
         self.round = self.round.wrapping_add(1);
         self.stamp.resize(self.clauses.len(), 0);
         for r in 0..self.recent.len() {
             let d = self.recent[r];
             self.stamp[d as usize] = self.round;
             let dc = &self.clauses[d as usize];
-            if !may_subsume(dc, lits.len(), weight, mask, fv) {
+            if !may_subsume(dc, lits.len(), weight, mask, fv) || !usable(dc, under) {
                 continue;
             }
             self.stats.sub_tests += 1;
@@ -264,8 +291,15 @@ impl Eres {
     /// deletion. The candidates are the clauses of `by_lit` under a literal
     /// more general than a literal of `lits` or than its complement: every
     /// clause is there under one of its literals, which `s` maps into
-    /// `lits` with one literal complemented. The test is `cut`.
-    pub(super) fn resolved_literal(&mut self, st: &Store, lits: &[Lit]) -> Option<(usize, Premise)> {
+    /// `lits` with one literal complemented. The test is `cut`. With
+    /// `avatar`, only clauses that may simplify a clause that depends on
+    /// the parts `under` (`usable`).
+    pub(super) fn resolved_literal(
+        &mut self,
+        st: &Store,
+        lits: &[Lit],
+        under: Option<&[u32]>,
+    ) -> Option<(usize, Premise)> {
         let n = lits.len();
         if !(2..=64).contains(&n) {
             return None;
@@ -296,7 +330,7 @@ impl Eres {
         let mut both = Vec::new();
         for &d in &found {
             let dc = &self.clauses[d as usize];
-            if !may_cut(dc, n, weight, mask, &fv) {
+            if !may_cut(dc, n, weight, mask, &fv) || !usable(dc, under) {
                 continue;
             }
             let (bind, trail, cands, steps) =
@@ -478,10 +512,15 @@ impl Eres {
     fn backward_subsume(&mut self, st: &Store, g: u32) -> usize {
         let cands = self.back_candidates(st, g, false);
         let d = &self.clauses[g as usize];
+        let avatar = self.avatar.is_some();
         let mut victims = Vec::new();
         for c in cands {
             let x = &self.clauses[c as usize];
-            if x.dead || x.definition || !may_subsume(d, x.lits.len(), x.weight, x.mask, &x.fv) {
+            if x.dead
+                || x.definition
+                || !may_subsume(d, x.lits.len(), x.weight, x.mask, &x.fv)
+                || avatar && !usable(d, Some(&x.deps))
+            {
                 continue;
             }
             self.stats.sub_tests += 1;
@@ -517,7 +556,7 @@ impl Eres {
         }
         let cands = self.back_candidates(st, g, true);
         let d = &self.clauses[g as usize];
-        let bot = self.bot;
+        let (bot, avatar) = (self.bot, self.avatar.is_some());
         let mut both = Vec::new();
         let mut out = Vec::new();
         for c in cands {
@@ -526,6 +565,7 @@ impl Eres {
                 || x.definition
                 || x.lits.len() > 64
                 || !may_cut(d, x.lits.len(), x.weight, either_sign(x.mask), &x.fv)
+                || avatar && !usable(d, Some(&x.deps))
             {
                 continue;
             }
