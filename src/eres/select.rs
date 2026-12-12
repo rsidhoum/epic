@@ -22,6 +22,12 @@
 //! - 1002, 1003, 1004, 1010: the best literal alone, as 2, 3, 4 and 10
 //!   rank them, positive or not, maximal or not. Not complete: a proof
 //!   may need an inference on a literal that is never selected.
+//!
+//! A negative number (`s-N`) swaps the signs of literals for selection
+//! (`negative`), except those of equations, as in Vampire: positive
+//! literals are selected where N selects negative ones. Without equality
+//! that is the same calculus on the problem with every predicate replaced
+//! by its negation, so it stays complete if N is.
 
 use super::{Eres, lit_weight};
 use crate::clausify::Lit;
@@ -86,7 +92,7 @@ impl Eres {
         if head {
             return Box::new([]);
         }
-        let negative: Vec<usize> = (0..lits.len()).filter(|&i| !lits[i].1).collect();
+        let negative: Vec<usize> = (0..lits.len()).filter(|&i| self.negative(st, lits[i])).collect();
         let heaviest = || {
             negative
                 .iter()
@@ -128,7 +134,7 @@ impl Eres {
                 let occurrences: u32 = atom.args.iter().map(|&t| var_occurrences(st, t)).sum();
                 [!(eq && l.1) as u32, top, fewest(occurrences as usize), weight]
             }
-            _ => [(eq && !l.1) as u32, weight, !l.1 as u32, 0],
+            _ => [(eq && !l.1) as u32, weight, self.negative(st, l) as u32, 0],
         }
     }
 
@@ -148,7 +154,14 @@ impl Eres {
         // the first negative literal not after the worst maximal one
         let eq = self.eq_pred();
         let last = order.iter().rposition(|&i| maximal(st, eq, lits, i))?;
-        order[..=last].iter().copied().find(|&i| !lits[i].1)
+        order[..=last].iter().copied().find(|&i| self.negative(st, lits[i]))
+    }
+
+    /// Is `l` negative for the selection? With a negative selection number,
+    /// positive instead, unless it is an equation.
+    fn negative(&self, st: &Store, l: Lit) -> bool {
+        let eq = Some(st.atoms[l.0 as usize].pred) == self.eq_pred();
+        !l.1 ^ (self.opts.reversed && !eq)
     }
 
     /// The literals clause `g` infers on: the selected ones, else the
@@ -163,11 +176,11 @@ impl Eres {
         }
     }
 
-    /// Is a single negative literal selected in clause `c`? Then, as in
-    /// ordered resolution with selection, it infers on that literal alone
-    /// and factors nothing.
-    pub(super) fn single_negative(&self, c: u32) -> bool {
+    /// Is a single literal selected in clause `c`, negative for the
+    /// selection? Then, as in ordered resolution with selection, it infers
+    /// on that literal alone and factors nothing.
+    pub(super) fn single_negative(&self, st: &Store, c: u32) -> bool {
         let x = &self.clauses[c as usize];
-        matches!(*x.sel, [i] if !x.lits[i as usize].1)
+        matches!(*x.sel, [i] if self.negative(st, x.lits[i as usize]))
     }
 }

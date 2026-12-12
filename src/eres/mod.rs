@@ -203,6 +203,9 @@ eres:sN     literal selection N, numbered as in
             1002, 1003, 1004, 1010: the best literal
                alone, as 2, 3, 4, 10 rank them; not
                complete
+            -N as N, positive literals in place of
+               negative ones (not equations);
+               complete without equality if N is
 eres:head   a positive literal greater than the
             others is the only one resolved on
 eres:depth  the age picks take the shallowest
@@ -251,6 +254,9 @@ pub struct Options {
     /// The selection function, numbered as Vampire's (`select`): 22, the
     /// heaviest negative literal, by default; 20, nothing, with `nosel`.
     pub selection: u32,
+    /// A negative selection number (`s-N`): the selection takes positive
+    /// literals for negative ones and the converse, except equations.
+    pub reversed: bool,
     /// Unless a positive literal is greater and heavier than every other
     /// one: then nothing is selected and the clause resolves on that literal
     /// alone, as Vampire's complete selections do (greater by precedence
@@ -297,6 +303,7 @@ impl Default for Options {
         Options {
             max_weight: 1000,
             selection: 22,
+            reversed: false,
             head: false,
             axioms: false,
             pattern: false,
@@ -328,7 +335,8 @@ impl Options {
         }
         match (name, n) {
             ("nosel", None) => self.selection = 20,
-            ("s", Some(n)) if select::SELECTIONS.contains(&n) => self.selection = n,
+            ("s", Some(n)) if select::SELECTIONS.contains(&n) => (self.selection, self.reversed) = (n, false),
+            ("s-", Some(n)) if select::SELECTIONS.contains(&n) => (self.selection, self.reversed) = (n, true),
             ("head", None) => self.head = true,
             ("depth", None) if self.plan.is_none() => self.depth = true,
             ("pattern", None) => self.pattern = true,
@@ -701,7 +709,7 @@ impl Eres {
             self.given_definition(st, g);
             return;
         }
-        if !self.single_negative(g) {
+        if !self.single_negative(st, g) {
             for &i in &elig {
                 let (pi, si) = (st.atoms[lits[i].0 as usize].pred, lits[i].1);
                 for j in 0..lits.len() {
