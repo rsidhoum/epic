@@ -449,47 +449,55 @@ impl Eres {
 
     /// Backward subsumption (`bs`): clause `g`, which becomes active,
     /// kills the active clauses it subsumes (definitions stay), then joins
-    /// `back`. The candidates are the clauses of `back` under the
-    /// predicate and sign of one literal of `g`, the one with the fewest:
-    /// each literal of `g` must go to a literal of the same predicate and
-    /// sign. Deletion only: no justification.
+    /// `back`. Each literal of `g` goes to an instance in such a clause:
+    /// the candidates are those of `back` with a literal that may be an
+    /// instance of one literal of `g`. That literal is one of the
+    /// predicate and sign with the fewest entries, the heaviest of them.
+    /// Deletion only: no justification.
     pub(super) fn backward_subsume(&mut self, st: &Store, g: u32) {
         let t0 = Instant::now();
-        let mut keys: Vec<(SymId, bool)> =
-            self.clauses[g as usize].lits.iter().map(|&l| lit_key(st, l)).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let key = *keys.iter().min_by_key(|k| self.back.get(k).map_or(0, Vec::len)).unwrap();
-        if let Some(mut list) = self.back.remove(&key) {
-            let d = &self.clauses[g as usize];
-            let mut victims = Vec::new();
-            for &c in &list {
-                let x = &self.clauses[c as usize];
-                if x.dead || x.definition || !may_subsume(d, x.lits.len(), x.weight, x.mask, &x.fv) {
-                    continue;
-                }
-                self.stats.sub_tests += 1;
-                if subsumes_ordered(
-                    st,
-                    d,
-                    &x.lits,
-                    &mut self.mbind,
-                    &mut self.mtrail,
-                    &mut self.mcands,
-                    &mut self.sub_steps,
-                ) {
-                    victims.push(c);
-                }
-            }
-            for c in victims {
-                self.clauses[c as usize].dead = true;
-                self.stats.back_subsumed += 1;
-            }
-            list.retain(|&c| !self.clauses[c as usize].dead);
-            self.back.insert(key, list);
+        let lits = self.clauses[g as usize].lits.clone();
+        let entries = |l: Lit| self.back.get(&lit_key(st, l)).map_or(0, |b| b.0);
+        let &(qa, qs) = lits.iter().min_by_key(|&&l| (entries(l), Reverse(lit_weight(st, l.0)))).unwrap();
+        let mut cands = Vec::new();
+        if let Some((_, idx)) = self.back.get_mut(&lit_key(st, (qa, qs))) {
+            idx.instances(st, &st.atoms[qa as usize].args, &mut cands);
         }
-        for k in keys {
-            self.back.entry(k).or_default().push(g);
+        self.round = self.round.wrapping_add(1);
+        self.stamp.resize(self.clauses.len(), 0);
+        let d = &self.clauses[g as usize];
+        let mut victims = Vec::new();
+        for c in cands {
+            // a clause may be there under several literals
+            if self.stamp[c as usize] == self.round {
+                continue;
+            }
+            self.stamp[c as usize] = self.round;
+            let x = &self.clauses[c as usize];
+            if x.dead || x.definition || !may_subsume(d, x.lits.len(), x.weight, x.mask, &x.fv) {
+                continue;
+            }
+            self.stats.sub_tests += 1;
+            if subsumes_ordered(
+                st,
+                d,
+                &x.lits,
+                &mut self.mbind,
+                &mut self.mtrail,
+                &mut self.mcands,
+                &mut self.sub_steps,
+            ) {
+                victims.push(c);
+            }
+        }
+        for c in victims {
+            self.clauses[c as usize].dead = true;
+            self.stats.back_subsumed += 1;
+        }
+        for &(a, s) in lits.iter() {
+            let e = self.back.entry(lit_key(st, (a, s))).or_insert_with(|| (0, DTree::new()));
+            e.0 += 1;
+            e.1.insert(st, &st.atoms[a as usize].args, g);
         }
         self.stats.us_subsume += t0.elapsed().as_micros() as u64;
     }

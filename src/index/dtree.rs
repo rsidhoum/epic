@@ -1,7 +1,8 @@
 //! Discrimination tree for retrieving generalizations: the stored argument
-//! lists that may match onto a query. Terms are flattened in preorder and
-//! every variable is the same key `*`, so a candidate is exact except for
-//! repeated variables, which the caller checks by matching.
+//! lists that may match onto a query; and instances, those onto which the
+//! query may match. Terms are flattened in preorder and every variable is
+//! the same key `*`, so a candidate is exact except for repeated variables,
+//! which the caller checks by matching.
 //!
 //! Paths are compressed: the keys below a node down to its next branching
 //! point are kept in the node (`tail`), not as a chain of nodes with one
@@ -136,6 +137,62 @@ impl DTree {
         self.retrieve(out);
     }
 
+    /// The items stored under argument lists that may be instances of
+    /// `args` (each one at most once). Where the query has a variable, a
+    /// whole stored term is skipped: `left` counts the terms still to skip,
+    /// by the arities of the symbols met.
+    pub fn instances(&mut self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
+        self.flatten(st, args);
+        let arity = |key: u32| if key == STAR { 0 } else { st.syms[key as usize].arity };
+        // node, offset into its tail, query position, terms left to skip
+        let mut stack: Vec<(u32, u32, u32, u32)> = vec![(0, 0, 0, 0)];
+        let len = self.flat.len() as u32;
+        // the next position after stored key `key` at query position `i`
+        let step = |key: u32, i: u32, left: u32| -> Option<(u32, u32)> {
+            if left > 0 {
+                Some((i, left - 1 + arity(key)))
+            } else if i == len {
+                None
+            } else if self.flat[i as usize] == STAR {
+                Some((i + 1, arity(key)))
+            } else {
+                (self.flat[i as usize] == key).then_some((i + 1, 0))
+            }
+        };
+        while let Some((n, o, i, left)) = stack.pop() {
+            let node = &self.nodes[n as usize];
+            if (o as usize) < node.tail.len() {
+                if let Some((i, left)) = step(node.tail[o as usize], i, left) {
+                    stack.push((n, o + 1, i, left));
+                }
+                continue;
+            }
+            if i == len && left == 0 {
+                out.extend_from_slice(&node.items);
+                continue;
+            }
+            if node.star != NONE
+                && let Some((i, left)) = step(STAR, i, left)
+            {
+                stack.push((node.star, 0, i, left));
+            }
+            if left == 0 && self.flat[i as usize] != STAR {
+                // one symbol only
+                let key = self.flat[i as usize];
+                let c = node.child(key);
+                if c != NONE {
+                    stack.push((c, 0, i + 1, 0));
+                }
+            } else {
+                for &(key, c) in &node.kids {
+                    if let Some((i, left)) = step(key, i, left) {
+                        stack.push((c, 0, i, left));
+                    }
+                }
+            }
+        }
+    }
+
     fn retrieve(&mut self, out: &mut Vec<u32>) {
         self.stack.clear();
         self.stack.push((0, 0, 0));
@@ -207,12 +264,51 @@ mod tests {
         assert_eq!(out, vec![1, 3]);
     }
 
-    /// Random terms over f/2, g/1, a, b and three variables: the
-    /// candidates are the stored lists that match the query with every
-    /// variable occurrence taken apart, while inserts split the compressed
-    /// tails.
-    #[test]
-    fn agrees_with_linear_matching() {
+    /// A random term over f/2, g/1, a, b and three variables, of depth at
+    /// most `d`.
+    fn random_term(
+        st: &mut Store,
+        next: &mut dyn FnMut(u64) -> u64,
+        syms: (u32, u32, u32, u32),
+        d: u32,
+    ) -> TermId {
+        let (f, g, a0, b0) = syms;
+        match if d == 0 { 3 + next(3) } else { next(6) } {
+            0 | 1 => {
+                let (x, y) = (random_term(st, next, syms, d - 1), random_term(st, next, syms, d - 1));
+                st.app(f, vec![x, y])
+            }
+            2 => {
+                let x = random_term(st, next, syms, d - 1);
+                st.app(g, vec![x])
+            }
+            3 => st.app(a0, vec![]),
+            4 => st.app(b0, vec![]),
+            _ => {
+                let v = next(3) as u32;
+                st.var(v)
+            }
+        }
+    }
+
+    /// Does `p` match onto `t` with every variable occurrence taken apart?
+    fn linear(st: &Store, p: TermId, t: TermId) -> bool {
+        match (&st.terms[p as usize].node, &st.terms[t as usize].node) {
+            (TermNode::Var(_), _) => true,
+            (TermNode::App(pf, ps), TermNode::App(tf, ts)) => {
+                pf == tf && ps.iter().zip(ts.iter()).all(|(&x, &y)| linear(st, x, y))
+            }
+            _ => false,
+        }
+    }
+
+    /// 300 random lists of two terms stored, 300 random queries: the
+    /// candidates of each are the lists that `wanted` accepts (stored,
+    /// query), while inserts split the compressed tails.
+    fn agrees_with_linear(
+        query: fn(&mut DTree, &Store, &[TermId], &mut Vec<u32>),
+        wanted: fn(&Store, TermId, TermId) -> bool,
+    ) {
         let mut st = Store::new();
         let f = st.sym("f", 2, false);
         let g = st.sym("g", 1, false);
@@ -225,39 +321,6 @@ mod tests {
             seed ^= seed << 17;
             seed % m
         };
-        fn random_term(
-            st: &mut Store,
-            next: &mut dyn FnMut(u64) -> u64,
-            syms: (u32, u32, u32, u32),
-            d: u32,
-        ) -> TermId {
-            let (f, g, a0, b0) = syms;
-            match if d == 0 { 3 + next(3) } else { next(6) } {
-                0 | 1 => {
-                    let (x, y) = (random_term(st, next, syms, d - 1), random_term(st, next, syms, d - 1));
-                    st.app(f, vec![x, y])
-                }
-                2 => {
-                    let x = random_term(st, next, syms, d - 1);
-                    st.app(g, vec![x])
-                }
-                3 => st.app(a0, vec![]),
-                4 => st.app(b0, vec![]),
-                _ => {
-                    let v = next(3) as u32;
-                    st.var(v)
-                }
-            }
-        }
-        fn linear(st: &Store, p: TermId, t: TermId) -> bool {
-            match (&st.terms[p as usize].node, &st.terms[t as usize].node) {
-                (TermNode::Var(_), _) => true,
-                (TermNode::App(pf, ps), TermNode::App(tf, ts)) => {
-                    pf == tf && ps.iter().zip(ts.iter()).all(|(&x, &y)| linear(st, x, y))
-                }
-                _ => false,
-            }
-        }
         let syms = (f, g, a0, b0);
         let stored: Vec<Vec<TermId>> =
             (0..300).map(|_| (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect()).collect();
@@ -269,15 +332,29 @@ mod tests {
         for _ in 0..300 {
             let q: Vec<TermId> = (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect();
             let mut want: Vec<u32> = (0..stored.len() as u32)
-                .filter(|&i| stored[i as usize].iter().zip(q.iter()).all(|(&p, &x)| linear(&st, p, x)))
+                .filter(|&i| stored[i as usize].iter().zip(q.iter()).all(|(&p, &x)| wanted(&st, p, x)))
                 .collect();
             let mut got = Vec::new();
-            t.generalizations(&st, &q, &mut got);
+            query(&mut t, &st, &q, &mut got);
             got.sort();
             want.sort();
             assert_eq!(got, want);
             found += got.len();
         }
         assert!(found >= 50, "too few matches to test: {found}");
+    }
+
+    /// The generalizations are the stored lists that match the query with
+    /// every variable occurrence taken apart.
+    #[test]
+    fn agrees_with_linear_matching() {
+        agrees_with_linear(DTree::generalizations, linear);
+    }
+
+    /// The instances are the stored lists that the query matches with
+    /// every variable occurrence taken apart.
+    #[test]
+    fn instances_agree_with_linear_matching() {
+        agrees_with_linear(DTree::instances, |st, p, x| linear(st, x, p));
     }
 }

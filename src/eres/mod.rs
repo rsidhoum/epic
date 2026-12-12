@@ -485,10 +485,10 @@ pub struct Eres {
     queries: FxHashMap<(SymId, bool), u64>,
     /// Active unit clauses, for unit deletion.
     units: FxHashMap<(SymId, bool), DTree>,
-    /// With `bs`, the active clauses by the predicate and sign of each of
-    /// their literals, for backward subsumption; dead ones are dropped
-    /// when met.
-    back: FxHashMap<(SymId, bool), Vec<u32>>,
+    /// With `bs`, the active clauses under each of their literals, by
+    /// predicate and sign, with the number of entries, for backward
+    /// subsumption. Dead ones stay, and are skipped.
+    back: FxHashMap<(SymId, bool), (usize, DTree)>,
     inputs_left: VecDeque<u32>,
     /// The kept clauses that wait to be given (`given.rs`), and their
     /// weight `w` for the queues.
