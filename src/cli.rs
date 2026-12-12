@@ -163,8 +163,10 @@ Strategies:
 Instance generation:
       --batch N         most instances added per round (2048), unless the
                         strategy sets it (fifo:batchN)
-      --max-weight N    heaviest witness (400)
-      --age-ratio N     cheapest conflicts taken per oldest one (1)
+      --max-weight N    heaviest witness (400), unless the strategy sets
+                        it (fifo:wN)
+      --age-ratio N     cheapest conflicts taken per oldest one (1),
+                        unless the strategy sets it (fifo:rN)
 ";
 
 pub struct Args {

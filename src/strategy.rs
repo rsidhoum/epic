@@ -247,10 +247,11 @@ impl Strategy {
                     learn: s.learn,
                     learn_factor: if s.learn_factor > 0 { s.learn_factor } else { options.learn_factor },
                     batch: if s.batch > 0 { s.batch as usize } else { options.batch },
+                    max_weight: if s.max_weight > 0 { s.max_weight } else { options.max_weight },
+                    age_ratio: s.age_ratio.map_or(options.age_ratio, |n| n as usize),
                     grounding: s.grounding,
                     soft: s.soft,
                     subsumption: s.subsumption,
-                    ..options
                 };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
@@ -445,6 +446,8 @@ mod tests {
             "fifo:q=4depth.w/1age",
             "cost:q=1age/2w@goal",
             "fifo:learn500:lf3:batch256",
+            "fifo:w100:r3",
+            "cost:r0:w2000:q=1age/2w@goal",
             "fifo:gt=new",
             "fifo:gt=min",
             "unit:seed7:rq",

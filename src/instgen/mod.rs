@@ -86,9 +86,11 @@ pub struct Options {
     pub batch: usize,
     /// The constant that grounds the instances (see `grounding`).
     pub grounding: Grounding,
-    /// The heaviest witness of a critical formula.
+    /// The heaviest witness of a critical formula (`--max-weight`, or `wN`
+    /// of the strategy).
     pub max_weight: u32,
-    /// Cheapest conflicts taken per oldest one.
+    /// Cheapest conflicts taken per oldest one (`--age-ratio`, or `rN` of
+    /// the strategy); with `cost`, cheapest literals expanded too.
     pub age_ratio: usize,
     /// Expand queued literals cheapest first (alternating with the oldest,
     /// as for conflicts), instead of in the order they were selected.
@@ -122,6 +124,12 @@ pub struct Options {
 
 /// The settings of `fifo` and `cost`, for the usage text.
 pub const SETTINGS: &str = "\
+fifo:wN, cost:wN
+            heaviest witness (400, or --max-weight)
+fifo:rN, cost:rN
+            cheapest conflicts taken per oldest one
+            (1, or --age-ratio); for cost, also
+            cheapest literals expanded per oldest
 fifo:axioms, cost:axioms
             equality by its axioms
 fifo:dism, cost:dism
@@ -203,6 +211,10 @@ pub struct Settings {
     pub learn_factor: u32,
     /// See `Options::batch`; 0 for that of the command line.
     pub batch: u32,
+    /// See `Options::max_weight`; 0 for that of the command line.
+    pub max_weight: u32,
+    /// See `Options::age_ratio`; none for that of the command line.
+    pub age_ratio: Option<u32>,
     /// See `Options::grounding`.
     pub grounding: Grounding,
     /// See `Options::soft`.
@@ -239,6 +251,8 @@ impl Settings {
             ("learn", Some(n)) if n > 0 => self.learn = n,
             ("lf", Some(n)) if n > 0 => self.learn_factor = n,
             ("batch", Some(n)) if n > 0 => self.batch = n,
+            ("w", Some(n)) if n > 0 => self.max_weight = n,
+            ("r", Some(n)) => self.age_ratio = Some(n),
             _ => return false,
         }
         true
@@ -255,9 +269,15 @@ impl Settings {
             (self.subsumption, "subs"),
         ];
         let mut out: Vec<String> = flags.iter().filter(|f| f.0).map(|f| f.1.to_string()).collect();
-        let numbers =
-            [(self.activity, "act"), (self.learn, "learn"), (self.learn_factor, "lf"), (self.batch, "batch")];
+        let numbers = [
+            (self.max_weight, "w"),
+            (self.activity, "act"),
+            (self.learn, "learn"),
+            (self.learn_factor, "lf"),
+            (self.batch, "batch"),
+        ];
         out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
+        out.extend(self.age_ratio.map(|n| format!("r{n}")));
         if !self.selection.is_empty() {
             out.push(format!("sel={}", self.selection));
         }

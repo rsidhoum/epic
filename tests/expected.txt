@@ -389,6 +389,13 @@ restarts.p                   Unsatisfiable        --strategies fifo:learn10,cost
 group.p                      Unsatisfiable        --strategies fifo:learn5
 ho-induction.p               Theorem              --strategies fifo:lam:learn5
 solver-calls.p               Unsatisfiable        --strategies fifo:batch1,cost:batch2
+# the heaviest witness (wN) and the age ratio (rN) of fifo and cost: the
+# proof of instgen-limits.p needs a witness of weight 4; the strategy's
+# limit stands before that of the command line
+instgen-limits.p             Unsatisfiable        --strategies fifo
+instgen-limits.p             GaveUp               --strategies fifo:w3
+instgen-limits.p             GaveUp               --strategies cost:r0:w3
+instgen-limits.p             Unsatisfiable        --max-weight 3 --strategies cost:w4:r3
 grounding.p                  Unsatisfiable        --strategies fifo:gt=cmax,cost:gt=cmin
 grounding.p                  Unsatisfiable        --strategies fifo:gt=new,fifo:gt=max,cost:gt=min,cost:gt=first
 group.p                      Unsatisfiable        --strategies fifo:gt=cmax,fifo:gt=new
