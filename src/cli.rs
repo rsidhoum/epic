@@ -37,6 +37,13 @@ Strategies:
                           NAME:sdN    the same, in at most N rounds
                           NAME:sgN    the same; a symbol in at most N
                                       axioms reaches all of them
+                          NAME:gtg    without a conjecture, take for the
+                                      goal the last formula and those
+                                      with a function symbol found in
+                                      no other formula
+                          NAME:gtgpN  the same, the last N formulas
+                          NAME:gtgsN  the same, those with a function
+                                      symbol in at most N formulas
                         in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality

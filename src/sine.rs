@@ -11,6 +11,11 @@
 //! the symbols of the axiom, or at most the threshold. Starting from the
 //! symbols of the conjecture, each round takes the axioms that the symbols
 //! reached so far trigger, and reaches their symbols.
+//!
+//! A problem without conjecture has no goal to start from, unless the
+//! setting `gtg` guesses one, as Vampire's `guess_the_goal` does: the last
+//! formulas of the input, and those with a rare function symbol. The guess
+//! changes no formula; it only says where the selection starts.
 
 use crate::hol::{DEFINITIONS, EXTENSIONALITY, TEMPLATES};
 use crate::strategy::setting;
@@ -19,6 +24,60 @@ use rustc_hash::FxHashMap;
 
 /// The level of a statement that the selection does not reach.
 pub const UNREACHED: u32 = u32::MAX;
+
+/// What the settings of a strategy say of its inputs: the selection, if
+/// any, and the guess of the goal, if any.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// Leave out the axioms that the selection does not reach.
+    pub sine: Option<Settings>,
+    /// Without a conjecture, take some formulas for the goal.
+    pub guess: Option<Guess>,
+}
+
+impl Selection {
+    /// Reads a setting of the strategy string; false if it is not one of
+    /// the selection.
+    pub fn set(&mut self, s: &str) -> bool {
+        let (mut sine, mut guess) = (self.sine.unwrap_or_default(), self.guess.unwrap_or_default());
+        if sine.set(s) {
+            self.sine = Some(sine);
+        } else if guess.set(s) {
+            self.guess = Some(guess);
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+/// How to guess the goal of a problem without conjecture: `gtg` (the last
+/// formula, and those with a function symbol found in no other formula),
+/// `gtgpN` (the last N formulas), `gtgsN` (the formulas with a function
+/// symbol in at most N formulas). They combine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Guess {
+    /// The last this many formulas of the input are goals.
+    pub last: u32,
+    /// A formula with a function symbol (constants included) in at most
+    /// this many formulas is a goal; 0: none.
+    pub rare: u32,
+}
+
+impl Guess {
+    /// Reads a setting of the strategy string; false if it is not a guess.
+    pub fn set(&mut self, s: &str) -> bool {
+        match setting(s) {
+            ("gtg", None) => (self.last, self.rare) = (self.last.max(1), self.rare.max(1)),
+            ("gtgp", None) => self.last = self.last.max(1),
+            ("gtgp", Some(n)) if n > 0 => self.last = n,
+            ("gtgs", None) => self.rare = self.rare.max(1),
+            ("gtgs", Some(n)) if n > 0 => self.rare = n,
+            _ => return false,
+        }
+        true
+    }
+}
 
 /// The settings of the selection on the command line: `sine`, `sine15`,
 /// `sd2`, `sg5`.
@@ -74,6 +133,8 @@ pub struct Symbols {
     symbols: Vec<Vec<u32>>,
     /// Per symbol, the number of axioms it occurs in.
     generality: Vec<u32>,
+    /// Per symbol, is it a function symbol (not a predicate)?
+    function: Vec<bool>,
 }
 
 impl Symbols {
@@ -101,23 +162,48 @@ impl Symbols {
             me.kinds.push(kind);
             me.symbols.push(symbols);
         }
+        me.function = vec![false; ids.len()];
+        for (&(predicate, _, _), &x) in &ids {
+            me.function[x as usize] = !predicate;
+        }
         me
     }
 
+    /// Per statement, is it a goal: a conjecture or a negated conjecture,
+    /// or if there is none, a formula that `guess` takes for one.
+    pub fn goals(&self, guess: Option<Guess>) -> Vec<bool> {
+        let given: Vec<bool> = self.kinds.iter().map(|&k| k == Kind::Goal).collect();
+        let Some(guess) = guess.filter(|_| !given.contains(&true)) else {
+            return given;
+        };
+        // the formulas of the input, in order, without εpic's own axioms
+        let axioms: Vec<usize> = (0..self.kinds.len()).filter(|&k| self.kinds[k] == Kind::Axiom).collect();
+        let mut goal = given;
+        for &k in axioms.iter().rev().take(guess.last as usize) {
+            goal[k] = true;
+        }
+        let rare = |&x: &u32| self.function[x as usize] && self.generality[x as usize] <= guess.rare;
+        for &k in &axioms {
+            goal[k] |= self.symbols[k].iter().any(rare);
+        }
+        goal
+    }
+
     /// The round at which the selection reaches each statement: 0 for the
-    /// conjecture, for the axioms without symbols and for those of εpic,
-    /// `UNREACHED` for the axioms it does not take. Without a conjecture
+    /// goals (see `goals`), for the axioms without symbols and for those of
+    /// εpic, `UNREACHED` for the axioms it does not take. Without a goal
     /// there is nothing to select from: everything has level 0.
-    pub fn levels(&self, settings: &Settings) -> Vec<u32> {
+    pub fn levels(&self, settings: &Settings, guess: Option<Guess>) -> Vec<u32> {
         let n = self.kinds.len();
-        if !self.kinds.contains(&Kind::Goal) {
+        let goal = self.goals(guess);
+        if !goal.contains(&true) {
             return vec![0; n];
         }
         let mut level = vec![UNREACHED; n];
         // the axioms that each symbol triggers
         let mut triggers: Vec<Vec<u32>> = vec![Vec::new(); self.generality.len()];
         for (k, symbols) in self.symbols.iter().enumerate() {
-            if self.kinds[k] != Kind::Axiom || symbols.is_empty() {
+            if self.kinds[k] != Kind::Axiom || goal[k] || symbols.is_empty() {
                 level[k] = 0;
                 continue;
             }
@@ -131,7 +217,7 @@ impl Symbols {
             }
         }
         let mut reached = vec![false; self.generality.len()];
-        let mut last: Vec<usize> = (0..n).filter(|&k| self.kinds[k] == Kind::Goal).collect();
+        let mut last: Vec<usize> = (0..n).filter(|&k| goal[k]).collect();
         let mut round = 0;
         while !last.is_empty() && (settings.depth == 0 || round < settings.depth) {
             round += 1;
@@ -222,7 +308,7 @@ mod tests {
 
     fn levels(forms: Vec<(Role, PForm)>, settings: Settings) -> Vec<u32> {
         let statements: Vec<_> = forms.into_iter().map(|(r, f)| statement(r, f, "p")).collect();
-        Symbols::new(&statements).levels(&settings)
+        Symbols::new(&statements).levels(&settings, None)
     }
 
     const U: u32 = UNREACHED;
@@ -276,6 +362,39 @@ mod tests {
             // counted, it would make `c` more common than `r`
             statement(Role::Axiom, atom("s", &["c"]), EQUALITY_AXIOMS),
         ];
-        assert_eq!(Symbols::new(&statements).levels(&Settings::default()), [0, 1, 0]);
+        assert_eq!(Symbols::new(&statements).levels(&Settings::default(), None), [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_guessed_goal_starts_the_selection() {
+        let statements: Vec<_> = [
+            rule("a1", "a2"),
+            rule("a2", "a3"),
+            atom("a1", &["k"]),
+            // `c` occurs nowhere else
+            atom("b", &["c"]),
+            atom("a3", &["k"]),
+        ]
+        .into_iter()
+        .map(|f| statement(Role::Axiom, f, "p"))
+        .collect();
+        let symbols = Symbols::new(&statements);
+        let guess = |s: &str| {
+            let mut g = Guess::default();
+            assert!(g.set(s));
+            Some(g)
+        };
+        let levels = |g| symbols.levels(&Settings::default(), g);
+        assert_eq!(levels(None), [0; 5]);
+        assert_eq!(levels(guess("gtgp")), [2, 1, 1, U, 0]);
+        assert_eq!(levels(guess("gtgs")), [U, U, U, 0, U]);
+        assert_eq!(levels(guess("gtg")), [2, 1, 1, 0, 0]);
+        assert_eq!(symbols.goals(guess("gtgp2")), [false, false, false, true, true]);
+        assert!(!Guess::default().set("gtgs0"));
+        // a conjecture is the goal, whatever the guess
+        let mut with_conjecture = statements.clone();
+        with_conjecture[0].role = Role::Conjecture;
+        let goals = Symbols::new(&with_conjecture).goals(guess("gtg"));
+        assert_eq!(goals, [true, false, false, false, false]);
     }
 }

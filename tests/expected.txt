@@ -216,3 +216,7 @@ sine-tolerance.p             Theorem              --strategies fifo:sine30
 sine-tolerance.p             Theorem              --strategies unit:sine:sg4
 equality.p                   Theorem              --strategies eres:axioms:sine
 ho-choice.p                  Theorem              --strategies fifo:lam:sine
+# goal guessing: without a conjecture the selection starts from a guess
+guess.p                      Unsatisfiable        --strategies eres:sine:gtg
+guess.p                      Unsatisfiable        --strategies fifo:sine:gtgp
+guess.p                      GaveUp               --strategies fifo:sine:gtgs,cost:sine:gtgs,unit:sine:gtgs,eres:sine:gtgs

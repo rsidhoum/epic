@@ -1,7 +1,7 @@
 //! A problem, loaded and translated.
 
 use crate::hol::{self, DEFINITIONS, EXTENSIONALITY, Head, Sorts, TEMPLATES};
-use crate::sine::{self, Symbols, UNREACHED};
+use crate::sine::{Guess, Selection, Symbols, UNREACHED};
 use crate::store::Store;
 use crate::tptp::{self, Loader, Role, Statement};
 use crate::translate::{self, Input, Lifted};
@@ -28,15 +28,15 @@ pub struct Using<'a> {
     /// axiom selection)?
     pub left_out: Vec<bool>,
     /// Per input formula, is it the goal: the negated conjecture, or a
-    /// negated conjecture clause?
+    /// negated conjecture clause, or with `gtg` a formula guessed as goal?
     pub goal: Vec<bool>,
     /// In a higher-order problem, the types of its symbols; per input
     /// formula, what it defines.
     pub higher: Option<(&'a Sorts, Vec<Option<Head>>)>,
     /// Per input formula, the round of the axiom selection that reaches
-    /// it: 0 for the conjecture, `UNREACHED` if none does (see `sine`).
-    /// With the strategy's selection settings, or the default ones, even
-    /// if nothing is left out.
+    /// it: 0 for the goal, `UNREACHED` if none does (see `sine`). With the
+    /// strategy's selection settings, or the default ones, even if nothing
+    /// is left out.
     pub level: Vec<u32>,
 }
 
@@ -47,7 +47,7 @@ impl Using<'_> {
     }
 
     /// The number of rounds of the selection that reach an input, the
-    /// conjecture's included.
+    /// goal's included.
     pub fn levels(&self) -> u32 {
         self.level.iter().filter(|&&l| l != UNREACHED).max().map_or(0, |&l| l + 1)
     }
@@ -101,23 +101,32 @@ impl Problem {
         self.statements.iter().any(|s| s.role == Role::Conjecture)
     }
 
+    /// Per input formula, is it a goal: the conjecture, or if the problem
+    /// has none, a formula that `guess` takes for one (see `sine`).
+    pub fn goals(&self, guess: Option<Guess>) -> Vec<bool> {
+        let goal = self.symbols.goals(guess);
+        let is_goal = |i: &Input| i.sources.iter().any(|&k| goal.get(k) == Some(&true));
+        self.inputs.iter().map(is_goal).collect()
+    }
+
     /// What a strategy uses of the problem: equality natively (unless
     /// `axioms`); of a higher-order problem the lambda templates if
     /// `lambdas`, and no extensionality if `noext`; only the axioms that
-    /// the selection `sine` takes, if any.
+    /// the selection takes, if any, from the goal it may guess.
     pub fn using(
         &self,
         st: &Store,
         axioms: bool,
         lambdas: bool,
         noext: bool,
-        sine: Option<sine::Settings>,
+        select: Selection,
     ) -> Using<'_> {
+        let sine = select.sine;
         let eq = |s: &Statement| &*s.file == tptp::EQUALITY_AXIOMS;
         // equality stays a predicate if the problem has none, or if it has
         // epsilon terms, which equality does not see through
         let native = !axioms && !st.per_occurrence && self.statements.iter().any(eq);
-        let levels = self.symbols.levels(&sine.unwrap_or_default());
+        let levels = self.symbols.levels(&sine.unwrap_or_default(), select.guess);
         let left_out = |k: usize| {
             let s = &self.statements[k];
             // (the inequality of distinct objects is no theorem)
@@ -136,8 +145,7 @@ impl Problem {
             };
             (sorts, self.inputs.iter().map(definition).collect())
         });
-        let goal = |i: &Input| matches!(i.role, Role::Conjecture | Role::NegatedConjecture);
-        let goal = self.inputs.iter().map(goal).collect();
+        let goal = self.goals(select.guess);
         let (left_out, level) =
             (self.inputs.iter().map(all).collect(), self.inputs.iter().map(reached).collect());
         Using { native, left_out, goal, higher, level }
