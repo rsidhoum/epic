@@ -127,7 +127,8 @@ impl Ground {
     /// The literals of clause `lits` that the clauses held need, and the
     /// clauses used, if fewer than all; none if propagation shows nothing
     /// within `budget` watch visits. With no literal left, `lits` is
-    /// refuted.
+    /// refuted. A clause held may be shortened too: it implies itself
+    /// whole, and the literals it can do without are found one by one.
     pub fn shorten(&mut self, lits: &[Lit], budget: usize) -> Option<Cut> {
         if self.conflict || lits.len() > 64 {
             return None;
@@ -152,18 +153,22 @@ impl Ground {
         self.backtrack();
         let found = match found {
             Some((f, true)) if f.keep.len() == lits.len() => {
-                // the clauses held imply all of it: try once without each
-                // literal, as Vampire minimizes
-                let mut smaller = None;
+                // the clauses held imply all of it: without each literal in
+                // turn, while they still imply the rest, as Vampire
+                // minimizes
+                let mut smaller: Option<Cut> = None;
+                let mut rest: Vec<usize> = (0..lits.len()).collect();
                 for k in 0..lits.len() {
-                    let rest: Vec<usize> = (0..lits.len()).filter(|&j| j != k).collect();
-                    let g = self.refute(&codes, &rest, false, &mut budget);
+                    if !rest.contains(&k) {
+                        continue;
+                    }
+                    let fewer: Vec<usize> = rest.iter().copied().filter(|&j| j != k).collect();
+                    let g = self.refute(&codes, &fewer, false, &mut budget);
                     self.backtrack();
                     if let Some((g, _)) = g {
+                        rest = g.keep.clone();
                         smaller = Some(g);
-                        break;
-                    }
-                    if budget == 0 {
+                    } else if budget == 0 {
                         break;
                     }
                 }
@@ -417,6 +422,18 @@ mod tests {
         assert_eq!((cut.keep, cut.cone), (vec![0], vec![0]));
         // in the other order ~1 propagates nothing, and 2 is assumed too
         assert!(g.shorten(&lits(&[1, 2]), 1000).is_none());
+    }
+
+    #[test]
+    fn a_clause_held_is_shortened() {
+        // 1 | 2 held, with ~1 | 2: 2 alone; and 5 | 6 | 7 with ~5, ~7
+        // added later: 6 alone, true at the root by the clause itself
+        let mut g = ground(&[&[1, 2], &[-1, 2], &[5, 6, 7]]);
+        let cut = g.shorten(&lits(&[1, 2]), 1000).unwrap();
+        assert_eq!((cut.keep, cut.cone), (vec![1], vec![0, 1]));
+        assert!(g.add(&lits(&[-5]), 3).is_none() && g.add(&lits(&[-7]), 4).is_none());
+        let cut = g.shorten(&lits(&[5, 6, 7]), 1000).unwrap();
+        assert_eq!((cut.keep, cut.cone), (vec![1], vec![2, 3, 4]));
     }
 
     #[test]

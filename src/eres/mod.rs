@@ -77,8 +77,9 @@
 //! are critical formulas, so an unsatisfiable answer is a refutation. With
 //! `gs`, global subsumption: a new clause loses the literals that unit
 //! propagation over the made clauses, variables read as constants, shows
-//! unnecessary (`global`). On problems with equality, superposition and
-//! rewriting (`equality`).
+//! unnecessary (`global`); with `gsi` the input clauses do, before the
+//! search. On problems with equality, superposition and rewriting
+//! (`equality`).
 
 mod abstraction;
 mod beta;
@@ -296,6 +297,8 @@ struct Stats {
     pub ground_clauses: usize,
     /// Time (µs) in global subsumption.
     pub us_global: u64,
+    /// Input clauses that global subsumption shortened (`gsi`).
+    pub gsi_cut: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -480,6 +483,8 @@ eres:gs     global subsumption: a new clause loses
             variables read as constants, shows
             unnecessary (not in higher-order
             problems)
+eres:gsi    the same on the input clauses, before
+            the search
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,6 +607,8 @@ pub struct Options {
     /// propagation over the input and given clauses, variables read as
     /// constants, shows unnecessary.
     pub gs: bool,
+    /// The same on the input clauses, before the search.
+    pub gsi: bool,
 }
 
 /// The set of support of `eres`.
@@ -656,6 +663,7 @@ impl Default for Options {
             literals: order::Literals::Standard,
             satcheck: 0,
             gs: false,
+            gsi: false,
         }
     }
 }
@@ -719,6 +727,7 @@ impl Options {
             ("satcheck", None) => self.satcheck = 500,
             ("satcheck", Some(n)) if n > 0 => self.satcheck = n,
             ("gs", None) => self.gs = true,
+            ("gsi", None) => self.gsi = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -776,6 +785,7 @@ impl Options {
             (self.flr, "flr"),
             (self.nores, "nores"),
             (self.gs, "gs"),
+            (self.gsi, "gsi"),
         ];
         out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
         let numbers =
@@ -1164,8 +1174,14 @@ impl Eres {
         if opts.prep {
             me.interreduce(st, &fixed);
         }
-        if opts.gs && me.beta.is_none() && me.refuted.is_none() {
+        if (opts.gs || opts.gsi) && me.beta.is_none() && me.refuted.is_none() {
             me.ground_inputs(st);
+            if opts.gsi {
+                me.shorten_inputs(st, &fixed);
+            }
+            if !opts.gs {
+                me.ground = None;
+            }
         }
         let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);
         me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));
@@ -1195,8 +1211,9 @@ impl Eres {
         self.sat_pending.extend(chain(st, &own, &m));
     }
 
-    /// With `gs`, before the search: global subsumption starts from the
-    /// input clauses, made (those that `pe` and `prep` derived, too).
+    /// With `gs` or `gsi`, before the search: global subsumption starts
+    /// from the input clauses, made (those that `pe` and `prep` derived,
+    /// too).
     fn ground_inputs(&mut self, st: &mut Store) {
         self.ground = Some(Ground::default());
         let live: Vec<u32> =
@@ -1207,7 +1224,7 @@ impl Eres {
         }
     }
 
-    /// With `gs`: clause `c`, made, joins the clauses of global
+    /// With `gs` or `gsi`: clause `c`, made, joins the clauses of global
     /// subsumption; if they are then unsatisfiable by unit propagation,
     /// those it used refute the input at `bot`.
     fn ground_add(&mut self, st: &mut Store, c: u32) {
@@ -1222,6 +1239,55 @@ impl Eres {
             let pv = cone.iter().map(|&p| (p, self.identity(st, p))).collect();
             self.refute(st, pv);
         }
+    }
+
+    /// With `gsi`, before the search: each input clause loses the literals
+    /// that the input clauses, itself among them, show unnecessary (as a
+    /// new clause does with `gs`). The shorter clause is derived from the
+    /// clause and those used, all at the values of their own variables, and
+    /// joins the input clauses in its place; it is made at once and joins
+    /// global subsumption. `fixed[c]`: input clause `c` stays (an axiom of
+    /// εpic's own), as with `prep`.
+    fn shorten_inputs(&mut self, st: &mut Store, fixed: &[bool]) {
+        let todo: Vec<u32> = self.inputs_left.iter().copied().collect();
+        self.preprocessing = true;
+        for c in todo {
+            let x = &self.clauses[c as usize];
+            // a clause too heavy for the search stays as it is: a shorter
+            // one might be dropped
+            if self.refuted.is_some()
+                || x.dead
+                || x.definition
+                || x.weight > self.opts.max_weight
+                || fixed.get(c as usize).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(g) = &mut self.ground else { break };
+            let t0 = Instant::now();
+            let cut = g.shorten(&x.lits, GS_BUDGET).filter(|c| c.cone.len() <= GS_CONE);
+            self.stats.us_global += t0.elapsed().as_micros() as u64;
+            let Some(cut) = cut else { continue };
+            let x = &mut self.clauses[c as usize];
+            (x.dead, x.active) = (true, true);
+            let mut lits: Vec<Lit> = cut.keep.iter().map(|&k| x.lits[k]).collect();
+            self.stats.gsi_cut += 1;
+            let mut pv = Vec::new();
+            for p in std::iter::once(c).chain(cut.cone) {
+                let vals = self.identity(st, p);
+                pv.push((p, vals));
+            }
+            let n = renumber(st, &mut lits, &mut pv);
+            let start = self.clauses.len() as u32;
+            self.derive(st, lits, pv, n);
+            for d in start..self.clauses.len() as u32 {
+                self.make(st, d);
+                self.ground_add(st, d);
+            }
+        }
+        self.preprocessing = false;
+        let clauses = &self.clauses;
+        self.inputs_left.retain(|&c| !clauses[c as usize].dead);
     }
 
     /// The variables of clause `p`, as the values of its own variables.
@@ -1700,15 +1766,11 @@ impl Eres {
                 }
                 self.stats.global_cut += lits.len() - cut.keep.len();
                 lits = cut.keep.iter().map(|&k| lits[k]).collect();
+                // no active clause subsumes a part of a clause it does not
+                // subsume: no second test
                 n = renumber(st, &mut lits, &mut pv);
                 if lits.is_empty() {
                     self.refute(st, pv);
-                    return;
-                }
-                let weight = clause_weight(st, &lits);
-                let (mask, fv) = (clause_mask(st, &lits), features(st, &lits));
-                if self.forward_subsumed(st, &lits, weight, mask, &fv) {
-                    self.stats.subsumed += 1;
                     return;
                 }
             }
