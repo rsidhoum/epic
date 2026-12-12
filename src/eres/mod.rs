@@ -160,6 +160,8 @@ struct Stats {
     /// Clauses whose selection was decided by counting the partners of
     /// their candidate literals (`eres:s11`, `eres:s1011`).
     pub lookahead: usize,
+    /// Clauses left without selection by `smaxN` or `sposN`.
+    pub unselected: usize,
     /// Resolutions and factorings skipped by `after`: the literal, maximal
     /// in its clause, is no longer maximal under the unifier.
     pub after_blocked: usize,
@@ -225,6 +227,10 @@ eres:sN     literal selection N, numbered as in
             -N as N, positive literals in place of
                negative ones (not equations);
                complete without equality if N is
+eres:smaxN  no selection in clauses of more than N
+            literals: they infer on maximal ones
+eres:sposN  selection only in clauses with at least
+            N positive literals
 eres:head   a positive literal greater than the
             others is the only one resolved on
 eres:after  no resolution or factoring on a maximal
@@ -276,6 +282,12 @@ pub struct Options {
     /// The selection function, numbered as Vampire's (`select`): 22, the
     /// heaviest negative literal, by default; 20, nothing, with `nosel`.
     pub selection: u32,
+    /// No selection in a clause of more than this many literals (`smaxN`):
+    /// it infers on its maximal literals, which is always allowed.
+    pub select_max: u32,
+    /// No selection in a clause with fewer than this many positive literals
+    /// (`sposN`), as E's `--selection-pos-min`.
+    pub select_pos: u32,
     /// A negative selection number (`s-N`): the selection takes positive
     /// literals for negative ones and the converse, except equations.
     pub reversed: bool,
@@ -328,6 +340,8 @@ impl Default for Options {
         Options {
             max_weight: 1000,
             selection: 22,
+            select_max: u32::MAX,
+            select_pos: 0,
             reversed: false,
             head: false,
             after: false,
@@ -363,6 +377,8 @@ impl Options {
             ("nosel", None) => self.selection = 20,
             ("s", Some(n)) if select::SELECTIONS.contains(&n) => (self.selection, self.reversed) = (n, false),
             ("s-", Some(n)) if select::SELECTIONS.contains(&n) => (self.selection, self.reversed) = (n, true),
+            ("smax", Some(n)) => self.select_max = n,
+            ("spos", Some(n)) => self.select_pos = n,
             ("head", None) => self.head = true,
             ("after", None) => self.after = true,
             ("depth", None) if self.plan.is_none() => self.depth = true,
@@ -667,7 +683,12 @@ impl Eres {
         just: Option<Box<[Pair]>>,
     ) -> u32 {
         let weight = clause_weight(st, &lits);
-        let sel = self.select(st, &lits);
+        let sel = if self.unselectable(st, &lits) {
+            self.stats.unselected += 1;
+            Box::new([])
+        } else {
+            self.select(st, &lits)
+        };
         let id = self.clauses.len() as u32;
         let mask = clause_mask(st, &lits);
         let fv = features(st, &lits);
@@ -730,7 +751,11 @@ impl Eres {
             self.units.entry((pred, s)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
         }
         let c = &self.clauses[g as usize];
-        if self.opts.selection % 1000 == 11 && !c.definition && c.sel.is_empty() {
+        if self.opts.selection % 1000 == 11
+            && !c.definition
+            && c.sel.is_empty()
+            && !self.unselectable(st, &c.lits)
+        {
             self.clauses[g as usize].sel = self.lookahead(st, g);
         }
         let eq = self.eq_pred();

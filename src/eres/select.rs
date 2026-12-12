@@ -31,6 +31,11 @@
 //!   Superpositions are not counted.
 //! - 1011: the same among all literals; not complete.
 //!
+//! With `smaxN` or `sposN`, a clause of more than N literals, or with
+//! fewer than N positive ones, selects nothing (`unselectable`), as E can
+//! limit its selection. A complete selection stays complete: selecting
+//! nothing in any clause is allowed.
+//!
 //! A negative number (`s-N`) swaps the signs of literals for selection
 //! (`negative`), except those of equations, as in Vampire: positive
 //! literals are selected where N selects negative ones. Without equality
@@ -114,6 +119,14 @@ impl Eres {
             _ => heaviest(),
         };
         one.map(|i| i as u32).into_iter().collect()
+    }
+
+    /// Is a clause of literals `lits` left without selection by `smaxN`
+    /// (more than N literals) or `sposN` (fewer than N positive ones, for
+    /// the selection)?
+    pub(super) fn unselectable(&self, st: &Store, lits: &[Lit]) -> bool {
+        let (max, pos) = (self.opts.select_max as usize, self.opts.select_pos as usize);
+        lits.len() > max || pos > 0 && lits.iter().filter(|&&l| !self.negative(st, l)).count() < pos
     }
 
     /// With `head`: is a positive literal greater and heavier than every

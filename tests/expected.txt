@@ -107,6 +107,9 @@ eps-equality.p               Theorem              --strategies eres:s11
 maximal-after.p              Unsatisfiable        --strategies eres:after
 maximal-after.p              Unsatisfiable        --strategies eres:nosel:after
 ho-induction.p               Theorem              --strategies eres:lam:after
+selection-limits.p           Unsatisfiable        --strategies eres:smax3
+selection-limits.p           Unsatisfiable        --strategies eres:spos1
+selection-limits.p           Unsatisfiable        --strategies eres:s11:smax3:spos1
 cd.p                         Unsatisfiable        --strategies unit:neg:w48:r8
 counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres
