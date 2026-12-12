@@ -42,6 +42,35 @@ fn examples_have_the_expected_status() {
     assert!(failures.is_empty(), "{} of {} examples failed:\n{}", failures.len(), count, failures.join("\n"));
 }
 
+/// The clauses that a proof derived, saved with `--save-hints`, are read
+/// back by `--hints`: in lrs.p, eres with the bound act14 gives up alone,
+/// and proves it with the hints of its own earlier proof.
+#[test]
+fn saved_hints_guide_a_later_run() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let hints = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lrs-hints.p");
+    let status = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_epic"))
+            .args(["-t", "20", "--no-proof"])
+            .args(args)
+            .arg(root.join("examples/lrs.p"))
+            .output()
+            .expect("cannot run epic");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("% SZS status ")?.split_whitespace().next().map(String::from))
+    };
+    let _ = std::fs::remove_file(&hints);
+    let file = hints.to_str().unwrap();
+    assert_eq!(status(&["-s", "eres", "--save-hints", file]).as_deref(), Some("Unsatisfiable"));
+    let saved = std::fs::read_to_string(&hints).expect("no hints written");
+    assert!(saved.contains("cnf(hint1, axiom, (p(f3(a))))."), "{saved}");
+    let plan = "eres:act14:q=1age/4hint.w";
+    assert_eq!(status(&["-s", plan]).as_deref(), Some("GaveUp"));
+    assert_eq!(status(&["-s", plan, "--hints", file]).as_deref(), Some("Unsatisfiable"));
+}
+
 /// The shape of a TSTP derivation: annotated formulas with unique names,
 /// each with a source, whose parents come before them, ending in `$false`.
 /// (`tools/check-proof.py` checks the steps themselves, with a prover.)

@@ -22,6 +22,9 @@ or THF without type variables.
                         them, in an order drawn from SEED
       --hints FILE      formulas (fof or cnf) that the search may aim at, never
                         inputs: see the class hint of eres:q=
+      --save-hints FILE with a proof by eres or unit, write the clauses it
+                        derived (without epsilon terms) to FILE, as hints
+                        for a later run
   -h, --help            print this
   -V, --version         print the version
 
@@ -88,6 +91,8 @@ pub struct Args {
     pub shuffle: Option<u64>,
     /// The file of hints.
     pub hints: Option<PathBuf>,
+    /// Where to write the derived clauses of a proof, as hints.
+    pub save_hints: Option<PathBuf>,
     /// The strategies run side by side, and those for a higher-order
     /// problem.
     pub strategies: Vec<Strategy>,
@@ -130,6 +135,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         print_tptp: false,
         shuffle: None,
         hints: None,
+        save_hints: None,
         strategies: Vec::new(),
         equality: Vec::new(),
         higher_order: Vec::new(),
@@ -154,6 +160,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--print-tptp" => a.print_tptp = true,
             "--shuffle" => a.shuffle = Some(parse_value(&arg, &value()?)?),
             "--hints" => a.hints = Some(PathBuf::from(value()?)),
+            "--save-hints" => a.save_hints = Some(PathBuf::from(value()?)),
             "-s" | "--strategies" => strategies = value()?,
             "--cores" => a.cores = parse_value(&arg, &value()?)?,
             "--shares" => {

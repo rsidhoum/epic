@@ -147,6 +147,16 @@ first the clauses on the way to the hints:
 epic --hints examples/hints/lrs.p -s eres:q=1age/4hint.w examples/lrs.p
 ```
 
+`--save-hints FILE` writes such a file from a proof: the clauses that
+`eres` derived for it (the facts, for `unit`), those without epsilon
+terms. The proof of one problem then guides the search of a neighbour,
+as the proofs of related problems serve as watch lists in E:
+
+```
+epic --save-hints lemmas.p -s eres examples/lrs.p
+epic --hints lemmas.p -s eres:act14:q=1age/4hint.w examples/lrs.p
+```
+
 ## Examples
 
 ```

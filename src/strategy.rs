@@ -39,6 +39,11 @@ pub trait Search<'a> {
     fn refutation(&mut self) -> &mut Refutation<'a>;
     /// Statistics, for `--verbose`.
     fn statistics(&self) -> String;
+    /// Once it has a refutation: the clauses it derived for it that a later
+    /// run may take as hints (`--save-hints`).
+    fn hints(&self) -> Vec<Vec<Lit>> {
+        Vec::new()
+    }
 }
 
 /// The strategies run side by side by default. Each `unit` setting proves
@@ -217,6 +222,10 @@ pub enum Status {
 pub trait Saturate {
     fn saturate(&mut self, st: &mut Store, until: Instant) -> Status;
     fn statistics(&self) -> String;
+    /// As `Search::hints`.
+    fn hints(&self, _st: &Store) -> Vec<Vec<Lit>> {
+        Vec::new()
+    }
     /// Told once, before the first step: when the search must end, if it
     /// has a time limit. A procedure may plan for it.
     fn deadline(&mut self, _end: Option<Instant>) {}
@@ -300,5 +309,9 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
 
     fn statistics(&self) -> String {
         self.procedure.statistics()
+    }
+
+    fn hints(&self) -> Vec<Vec<Lit>> {
+        self.procedure.hints(self.r.st)
     }
 }

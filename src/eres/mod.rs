@@ -650,6 +650,8 @@ pub struct Eres {
     /// With `orphans`, the clauses inferred from each clause (by
     /// resolution, factoring, superposition), for orphan deletion.
     children: FxHashMap<u32, Vec<u32>>,
+    /// The clauses the refutation depends on, once there is one.
+    proof: Vec<u32>,
     stats: Stats,
 }
 
@@ -747,6 +749,18 @@ impl Saturate for Eres {
         format!("{:?}", self.stats)
     }
 
+    /// The derived clauses of the refutation, but those with an epsilon
+    /// term or a named subformula (`defs`): a file cannot give them back.
+    fn hints(&self, st: &Store) -> Vec<Vec<Lit>> {
+        let derived = |&&c: &&u32| matches!(self.clauses[c as usize].origin, Origin::Derived { .. });
+        let readable = |&(a, _): &Lit| {
+            let x = &st.atoms[a as usize];
+            !self.defs.contains_key(&x.pred) && x.args.iter().all(|&t| st.terms[t as usize].eps_depth == 0)
+        };
+        let clauses = self.proof.iter().filter(derived).map(|&c| &self.clauses[c as usize].lits);
+        clauses.filter(|lits| lits.iter().all(readable)).map(|lits| lits.to_vec()).collect()
+    }
+
     fn deadline(&mut self, end: Option<Instant>) {
         if let Some(lrs) = &mut self.lrs {
             lrs.end = end;
@@ -798,6 +812,7 @@ impl Eres {
             mcands: Vec::new(),
             sub_steps: 0,
             children: FxHashMap::default(),
+            proof: Vec::new(),
             stats: Stats::default(),
         };
         let levels = using.input_levels();
@@ -1392,6 +1407,8 @@ impl Eres {
             }
         }
         self.stats.proof_clauses = seen.len();
+        self.proof = seen.into_iter().collect();
+        self.proof.sort_unstable();
         out
     }
 

@@ -1,5 +1,6 @@
 //! Runs the strategies side by side and reports the first answer.
 
+use crate::clausify::Lit;
 use crate::cli::Args;
 use crate::problem::Problem;
 use crate::proof;
@@ -48,6 +49,8 @@ struct Answer {
     outcome: Outcome,
     proof: Option<Proof>,
     statistics: String,
+    /// With `--save-hints`, the clauses that the proof derived.
+    hints: Vec<Vec<Lit>>,
 }
 
 impl Run<'_> {
@@ -69,7 +72,8 @@ impl Run<'_> {
             }
         });
         // every strategy stopped without an answer
-        let gave_up = Answer { outcome: Outcome::GaveUp, proof: None, statistics: String::new() };
+        let gave_up =
+            Answer { outcome: Outcome::GaveUp, proof: None, statistics: String::new(), hints: Vec::new() };
         self.report(None, &gave_up).unwrap_or(1)
     }
 
@@ -120,6 +124,8 @@ impl Run<'_> {
 
     fn answer<'a>(&self, search: &mut (dyn Search<'a> + 'a), outcome: Outcome) -> Answer {
         let statistics = search.statistics();
+        let saved = outcome == Outcome::Proved && self.args.save_hints.is_some();
+        let hints = if saved { search.hints() } else { Vec::new() };
         let r = search.refutation();
         let proof = (outcome == Outcome::Proved).then(|| r.proof());
         let statistics = format!(
@@ -147,7 +153,7 @@ impl Run<'_> {
                 n => format!(", hints {n}"),
             },
         );
-        Answer { outcome, proof, statistics }
+        Answer { outcome, proof, statistics, hints }
     }
 
     /// Prints the answer (of a strategy, with its store) and returns the
@@ -174,6 +180,16 @@ impl Run<'_> {
             let problem = self.problem.with(&proof.defined);
             proof::print(st, problem.as_ref().unwrap_or(self.problem), proof);
         }
+        if let (Some((k, st)), Some(file), Outcome::Proved) = (winner, &self.args.save_hints, answer.outcome)
+        {
+            let head = format!(
+                "% the clauses derived by {} for its proof of {}\n",
+                self.args.strategies[k], self.problem.name
+            );
+            if let Err(e) = std::fs::write(file, head + &hints_file(st, &answer.hints)) {
+                eprintln!("epic: --save-hints {}: {e}", file.display());
+            }
+        }
         if let (Some((k, _)), true) = (winner, self.args.verbose) {
             let Args { strategies, cores, .. } = self.args;
             let s = if *cores > 1 { "s" } else { "" };
@@ -188,4 +204,16 @@ impl Run<'_> {
         let _ = out.flush();
         Some(if answer.outcome == Outcome::Proved { 0 } else { 1 })
     }
+}
+
+/// Clauses as a TPTP file that `--hints` reads: one `cnf` axiom each,
+/// variables as `X0`, `X1`, ...
+fn hints_file(st: &Store, clauses: &[Vec<Lit>]) -> String {
+    let mut out = String::new();
+    for (i, c) in clauses.iter().enumerate() {
+        let lits: Vec<String> =
+            c.iter().map(|&(a, s)| format!("{}{}", if s { "" } else { "~ " }, st.show_atom(a))).collect();
+        out += &format!("cnf(hint{}, axiom, ({})).\n", i + 1, lits.join(" | "));
+    }
+    out
 }

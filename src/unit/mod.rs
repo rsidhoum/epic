@@ -354,6 +354,8 @@ pub struct Units {
     /// Native equality, if the problem has equality.
     eq: Option<Equality>,
     refuted: Option<(Vec<Pair>, Vec<Vec<Lit>>)>,
+    /// The facts the refutation depends on, once there is one.
+    proof: Vec<u32>,
     stats: Stats,
 }
 
@@ -386,6 +388,18 @@ impl Saturate for Units {
 
     fn statistics(&self) -> String {
         format!("{:?}", self.stats)
+    }
+
+    /// The derived facts of the refutation, but those with an epsilon
+    /// term: a file cannot give them back.
+    fn hints(&self, st: &Store) -> Vec<Vec<Lit>> {
+        let readable = |x: &&Fact| {
+            let args = &st.atoms[x.atom as usize].args;
+            matches!(x.origin, Origin::Derived { .. })
+                && args.iter().all(|&t| st.terms[t as usize].eps_depth == 0)
+        };
+        let facts = self.proof.iter().map(|&f| &self.facts[f as usize]);
+        facts.filter(readable).map(|x| vec![(x.atom, x.val)]).collect()
     }
 
     fn deadline(&mut self, end: Option<Instant>) {
@@ -423,6 +437,7 @@ impl Units {
             rules_left: VecDeque::new(),
             eq: using.native.then(|| Equality::new(st.sym("=", 2, true))),
             refuted: None,
+            proof: Vec::new(),
             stats: Stats::default(),
         };
         for (i, l) in lifted.iter().enumerate() {
@@ -787,6 +802,8 @@ impl Units {
             }
         }
         self.stats.proof_facts = seen.len();
+        self.proof = seen.into_iter().collect();
+        self.proof.sort_unstable();
         out
     }
 
