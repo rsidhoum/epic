@@ -324,6 +324,9 @@ struct Stats {
     pub conflicts: usize,
     pub models: usize,
     pub retracted: usize,
+    /// With `avatar`: the clauses of the solver of the parts that its
+    /// refutation uses, whose pairs go to the main SAT problem.
+    pub split_core: usize,
 }
 
 /// The settings of `eres`, for the usage text.

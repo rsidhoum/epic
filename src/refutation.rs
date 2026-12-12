@@ -485,7 +485,7 @@ pub fn chain(st: &mut Store, own: &[(u32, TermId)], vals: &FxHashMap<u32, TermId
 }
 
 /// The assumptions that the solver used to refute `on`, if it is refuted.
-fn failed(sat: &mut Solver, on: &[i32]) -> Option<Vec<i32>> {
+pub(crate) fn failed(sat: &mut Solver, on: &[i32]) -> Option<Vec<i32>> {
     if sat.solve_with(on.iter().copied()) == Some(false) {
         Some(on.iter().copied().filter(|&g| sat.failed(g)).collect())
     } else {

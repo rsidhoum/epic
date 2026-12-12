@@ -21,9 +21,10 @@
 //! depends on, the main SAT problem implies the image of the clause of the
 //! solver, the name `d` read as `<D>`; so it does for an empty clause, from
 //! the chains of its premises at `bot`, as `refute` makes them. If the
-//! clauses of the solver are unsatisfiable, so are their images: their
-//! pairs refute the input, and the main solver finds and checks that
-//! refutation as any other. No name reaches it.
+//! clauses of the solver are unsatisfiable, so are their images: the
+//! pairs of those that its refutation uses refute the input, and the main
+//! solver finds and checks that refutation as any other. No name reaches
+//! it.
 //!
 //! A clause simplifies another only if it is live and depends on no part
 //! the other does not depend on (`usable`): no simplified clause is then
@@ -35,7 +36,7 @@
 //! are the two signs of one variable.
 
 use super::*;
-use crate::refutation::{Solver, Terminate, new_solver};
+use crate::refutation::{Solver, Terminate, failed, new_solver};
 
 /// A part of split clauses.
 struct Name {
@@ -70,9 +71,12 @@ pub(super) struct Avatar {
     /// The variable of each ground atom that is a part.
     atoms: FxHashMap<AtomId, i32>,
     splits: Vec<Split>,
-    /// Per clause of the solver: the pairs that give its image, and the
-    /// clauses whose own pairs (`dag_pairs`) that needs too.
+    /// The clauses of the solver, and per clause: the pairs that give its
+    /// image, and the clauses whose own pairs (`dag_pairs`) that needs too.
+    clauses: Vec<Box<[i32]>>,
     why: Vec<(Vec<Pair>, Vec<u32>)>,
+    /// When the search ends.
+    end: Option<Instant>,
     /// The solver has clauses that the parts chosen may not satisfy.
     pub(super) dirty: bool,
 }
@@ -86,7 +90,9 @@ impl Avatar {
             names: Vec::new(),
             atoms: FxHashMap::default(),
             splits: Vec::new(),
+            clauses: Vec::new(),
             why: Vec::new(),
+            end: None,
             dirty: false,
         }
     }
@@ -94,6 +100,7 @@ impl Avatar {
     /// The solver stops at `end`.
     pub fn deadline(&mut self, end: Option<Instant>) {
         self.sat.set_callbacks(Some(Terminate::new(end)));
+        self.end = end;
     }
 
     fn lit(&self, k: u32) -> i32 {
@@ -103,7 +110,8 @@ impl Avatar {
     /// A clause of the solver, with the pairs and the clauses its image
     /// needs.
     fn add(&mut self, lits: Vec<i32>, pairs: Vec<Pair>, roots: Vec<u32>) {
-        self.sat.add_clause(lits);
+        self.sat.add_clause(lits.iter().copied());
+        self.clauses.push(lits.into_boxed_slice());
         self.why.push((pairs, roots));
         self.dirty = true;
     }
@@ -146,14 +154,25 @@ impl Avatar {
     }
 
     /// Once the clauses of the solver are unsatisfiable: the pairs that
-    /// refute the input with the pairs of the clauses returned.
-    fn refutation(&self) -> (Vec<Pair>, Vec<u32>) {
+    /// refute the input with the pairs of the clauses returned. Only those
+    /// of the clauses that a refutation uses: a fresh solver has each
+    /// clause with a guard, assumed, and those it blames are kept (all of
+    /// them, should it stop at the deadline). Also how many.
+    fn refutation(&self) -> (Vec<Pair>, Vec<u32>, usize) {
+        let mut sat = new_solver(self.end);
+        let guard = |i: usize| self.nvars + 1 + i as i32;
+        for (i, c) in self.clauses.iter().enumerate() {
+            sat.add_clause(c.iter().copied().chain([-guard(i)]));
+        }
+        let all: Vec<i32> = (0..self.clauses.len()).map(guard).collect();
+        let used = failed(&mut sat, &all).unwrap_or(all);
         let (mut pairs, mut roots) = (Vec::new(), Vec::new());
-        for (p, r) in &self.why {
+        for &g in &used {
+            let (p, r) = &self.why[(g - self.nvars - 1) as usize];
             pairs.extend_from_slice(p);
             roots.extend_from_slice(r);
         }
-        (pairs, roots)
+        (pairs, roots, used.len())
     }
 }
 
@@ -300,7 +319,8 @@ impl Eres {
         let (leave, come) = match r {
             None => return Some(Status::Running),
             Some(false) => {
-                let (mut pairs, roots) = a.refutation();
+                let (mut pairs, roots, used) = a.refutation();
+                self.stats.split_core = used;
                 let mut lemmas = Vec::new();
                 pairs.extend(self.dag_pairs(st, &roots, &mut lemmas));
                 self.stats.proof_pairs = pairs.len();
