@@ -296,6 +296,10 @@ pub enum Status {
     /// Refuted: the critical formulas that refute the input, and the
     /// equality lemmas they need.
     Refuted(Vec<Pair>, Vec<Vec<Lit>>),
+    /// Critical formulas to add to the SAT problem, which is then solved
+    /// with at most this many conflicts: if it is unsatisfiable, that is a
+    /// refutation; else the search goes on.
+    Check(Vec<Pair>, i32),
 }
 
 /// A saturation procedure: it derives facts or clauses until `until`, a
@@ -349,6 +353,15 @@ impl<'a, S: Saturate> Saturation<'a, S> {
         self.defined = 0;
         true
     }
+
+    /// Define in the refutation the lambda terms that the procedure made
+    /// since the last call: its critical formulas may mention them.
+    fn define_lambdas(&mut self) {
+        for l in &self.procedure.lambdas()[self.defined..] {
+            self.r.define(l);
+            self.defined += 1;
+        }
+    }
 }
 
 impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
@@ -362,11 +375,20 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
             Status::Saturated if self.deepen() => return Step::Continue,
             Status::Saturated => return Step::Stopped,
             Status::Refuted(pairs, lemmas) => (pairs, lemmas),
+            Status::Check(pairs, conflicts) => {
+                self.define_lambdas();
+                for p in pairs {
+                    self.r.add(p);
+                }
+                return match self.r.solve_limited(conflicts) {
+                    Some(false) if self.r.well_sorted() => Step::Done(Outcome::Proved),
+                    None if self.r.config.expired() => Step::Done(Outcome::Timeout),
+                    // satisfiable, out of conflicts, or not well sorted
+                    _ => Step::Continue,
+                };
+            }
         };
-        for l in &self.procedure.lambdas()[self.defined..] {
-            self.r.define(l);
-            self.defined += 1;
-        }
+        self.define_lambdas();
         for p in pairs {
             self.r.add(p);
         }
@@ -468,6 +490,8 @@ mod tests {
             "eres:pe",
             "eres:pe5:prep",
             "eres:urr:flr:nores",
+            "eres:satcheck",
+            "eres:satcheck20:fsr",
             "fifo:sg4:lam",
             "eres:nodw",
             "unit:neg:nodw",

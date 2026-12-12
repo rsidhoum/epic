@@ -244,6 +244,15 @@ impl<'a> Refutation<'a> {
         r
     }
 
+    /// The same, but `None` also after `conflicts` conflicts: a check that
+    /// must not hold up the search.
+    pub fn solve_limited(&mut self, conflicts: i32) -> Option<bool> {
+        // the limit holds for the next call only
+        let set = self.sat.set_limit("conflicts", conflicts);
+        debug_assert!(set.is_ok());
+        self.solve()
+    }
+
     /// The same, with a model that keeps the literals `soft` where it can:
     /// they are assumed, and those that the solver blames for an
     /// unsatisfiable answer are given up, in at most `SOFT_CALLS` calls.

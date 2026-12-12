@@ -80,6 +80,7 @@ condense.p                   Unsatisfiable        --strategies eres:cond
 backsub.p                    Unsatisfiable        --strategies eres:bs
 backcut.p                    Unsatisfiable        --strategies eres:bsr
 orphans.p                    Unsatisfiable        --strategies eres:bsr:orphans
+satcheck.p                   Unsatisfiable        --strategies eres:satcheck1
 factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel

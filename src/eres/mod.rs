@@ -71,8 +71,11 @@
 //! `flr`, literals of new clauses are rewritten by equivalences that pairs
 //! of active clauses state (`flr`). With `nores`, no binary resolution: on
 //! problems with equality, superposition alone, and unit-resulting
-//! resolution with `urr`, as Vampire's `br=off`. On problems with equality,
-//! superposition and rewriting (`equality`).
+//! resolution with `urr`, as Vampire's `br=off`. With `satcheck`, as E's
+//! SAT check, the pairs that give the given clauses with their variables at
+//! `bot` go to the SAT solver every so many picks, which then solves: they
+//! are critical formulas, so an unsatisfiable answer is a refutation. On
+//! problems with equality, superposition and rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -120,6 +123,9 @@ const MAX_CLAUSES: usize = 256;
 /// What a primitive substitution adds to the weight of a clause when it is
 /// picked.
 const GUESS_COST: u32 = 5;
+
+/// The most conflicts of the SAT solver in one check of `satcheck`.
+const SAT_CONFLICTS: i32 = 10_000;
 
 enum Origin {
     /// A clause of an input formula: it stands at the input's terms.
@@ -269,6 +275,8 @@ struct Stats {
     /// Clauses the refutation depends on, and its pairs.
     pub proof_clauses: usize,
     pub proof_pairs: usize,
+    /// Calls of the SAT solver on the given clauses at `bot` (`satcheck`).
+    pub sat_checks: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -440,6 +448,13 @@ eres:lcm=M  how literals compare, as Vampire's
             and of one predicate the negative literals
             below the positive ones and in reverse
             order; not complete)
+eres:satcheckN
+            SAT check: every N given clauses (500
+            without N), the SAT problem gets the
+            given clauses so far with every variable
+            set to one constant, and is solved (at
+            most 10000 conflicts): unsatisfiable,
+            it is a refutation
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,6 +569,10 @@ pub struct Options {
     /// How literals compare in the order (`lcm=`), for the maximal
     /// literals and the selections that use them.
     pub literals: order::Literals,
+    /// Every this many given clauses (0: never), the SAT problem gets the
+    /// clauses given since the last time with their variables at `bot`,
+    /// and is solved, as E's `--satcheck`.
+    pub satcheck: u32,
 }
 
 /// The set of support of `eres`.
@@ -606,6 +625,7 @@ impl Default for Options {
             flr: false,
             nores: false,
             literals: order::Literals::Standard,
+            satcheck: 0,
         }
     }
 }
@@ -666,6 +686,8 @@ impl Options {
             ("urr", None) => self.urr = true,
             ("flr", None) => self.flr = true,
             ("nores", None) => self.nores = true,
+            ("satcheck", None) => self.satcheck = 500,
+            ("satcheck", Some(n)) if n > 0 => self.satcheck = n,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -724,7 +746,8 @@ impl Options {
             (self.nores, "nores"),
         ];
         out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
-        let numbers = [(self.seed, "seed"), (self.act, "act"), (self.keep, "keep")];
+        let numbers =
+            [(self.seed, "seed"), (self.act, "act"), (self.keep, "keep"), (self.satcheck, "satcheck")];
         out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
         out.extend(lrs_setting(self.lrs));
         out.extend(self.pe.map(|n| if n == 0 { "pe".to_string() } else { format!("pe{n}") }));
@@ -859,6 +882,9 @@ pub struct Eres {
     flr_ruled: FxHashSet<u32>,
     flr_rules: Vec<(u32, u8)>,
     flr_index: FxHashMap<(SymId, bool), DTree>,
+    /// With `satcheck`, the pairs of the clauses given since the last
+    /// check, at `bot`.
+    sat_pending: Vec<Pair>,
     stats: Stats,
 }
 
@@ -944,10 +970,19 @@ impl Saturate for Eres {
                 }
                 continue;
             }
-            let Some(g) = self.pick() else { return Status::Saturated };
+            let Some(g) = self.pick() else {
+                // the clauses given since the last check, before giving up
+                return self.check().unwrap_or(Status::Saturated);
+            };
             self.given(st, g);
             if self.opts.sos != Sos::Off && !self.clauses[g as usize].goal {
                 self.keep_supported();
+            }
+            if self.opts.satcheck > 0
+                && self.stats.given.is_multiple_of(self.opts.satcheck as usize)
+                && let Some(check) = self.check()
+            {
+                return check;
             }
         }
     }
@@ -1029,6 +1064,7 @@ impl Eres {
             flr_ruled: FxHashSet::default(),
             flr_rules: Vec::new(),
             flr_index: FxHashMap::default(),
+            sat_pending: Vec::new(),
             stats: Stats::default(),
         };
         let levels = using.input_levels();
@@ -1107,6 +1143,28 @@ impl Eres {
             me.wait_inputs(st);
         }
         me
+    }
+
+    /// With `satcheck`: the pairs that give clause `g`, made, at `bot` (each
+    /// variable set to `bot`) from the closed forms of its premises, which
+    /// are input formulas or given clauses whose pairs went before: its
+    /// justification, and the chain from its own terms to `bot`.
+    fn check_later(&mut self, st: &mut Store, g: u32) {
+        let x = &self.clauses[g as usize];
+        self.sat_pending.extend(x.just.iter().flatten().copied());
+        let m: FxHashMap<u32, TermId> = x.ids.iter().map(|&v| (v, self.bot)).collect();
+        let own = x.own.clone();
+        self.sat_pending.extend(chain(st, &own, &m));
+    }
+
+    /// With `satcheck`: a check of the pairs of the clauses given since the
+    /// last one, if there are any.
+    fn check(&mut self) -> Option<Status> {
+        if self.sat_pending.is_empty() {
+            return None;
+        }
+        self.stats.sat_checks += 1;
+        Some(Status::Check(std::mem::take(&mut self.sat_pending), SAT_CONFLICTS))
     }
 
     /// Clause `id` is one of an input: its marks are those of the input,
@@ -1215,6 +1273,9 @@ impl Eres {
         self.stats.us_make += t0.elapsed().as_micros() as u64;
         self.stats.given += 1;
         self.clauses[g as usize].active = true;
+        if self.opts.satcheck > 0 {
+            self.check_later(st, g);
+        }
         if !self.hints.is_empty() {
             let c = &self.clauses[g as usize];
             self.stats.hints_met += self.hints.meet(st, &c.lits, c.nvars, c.weight, c.mask, &c.fv);
