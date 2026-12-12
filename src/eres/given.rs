@@ -70,7 +70,8 @@ impl Eres {
     /// that the next N/2 picks would not take. Not again before N/2 more
     /// clauses wait, should input clauses that wait be more than N. A
     /// waiting clause is named by no other (premises, indexes and tasks
-    /// name active clauses), so its literals and premises are freed.
+    /// name active clauses), so its literals and premises are freed; but a
+    /// clause made before the search (`prep`) may be a premise, and stays.
     fn drop_worst(&mut self) {
         let keep = self.opts.keep as usize;
         let (held, grown) = self.queues.held();
@@ -85,7 +86,7 @@ impl Eres {
             if x.active {
                 return false;
             }
-            if matches!(x.origin, Origin::Input) || reached.contains(&c) {
+            if matches!(x.origin, Origin::Input) || x.just.is_some() || reached.contains(&c) {
                 return true;
             }
             (x.dead, x.active) = (true, true);
