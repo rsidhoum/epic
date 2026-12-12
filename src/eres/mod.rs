@@ -42,7 +42,9 @@
 //! times; with `depth`, the oldest clause is the one fewest inference steps
 //! from the input, the lightest of those, as Vampire's age is. Those are
 //! queues of a plan, which `q=` replaces (`crate::queues`); with `wait`,
-//! the input clauses wait in the queues too. Forward subsumption against
+//! the input clauses wait in the queues too. With `lrs`, a new clause that
+//! the queues will not give before the end of the search (as the picks so
+//! far let one estimate) is dropped at once. Forward subsumption against
 //! the active clauses (`subsume`). Unit deletion by the active unit clauses
 //! (a literal whose complement is an instance of one goes, and the unit
 //! counts as a premise). With `fsr`, subsumption resolution, its
@@ -74,7 +76,7 @@ use crate::index::fingerprint::{Index, fingerprint};
 use crate::index::pdtree::PDTree;
 use crate::order::{lit_gt, maximal};
 use crate::problem::Using;
-use crate::queues::{Plan, Queues};
+use crate::queues::{Lrs, Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{closed_values, tidy};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -161,6 +163,8 @@ struct Stats {
     pub unqueued: usize,
     /// Inferences dropped by the set of support.
     pub unsupported: usize,
+    /// New clauses dropped by `lrs`: beyond the limits of the queues.
+    pub limited: usize,
     /// Literals deleted by unit clauses.
     pub deleted_lits: usize,
     /// Literals deleted by subsumption resolution (`fsr`).
@@ -282,6 +286,13 @@ eres:rq     the queue of each pick is drawn at
             random, with the odds of its picks
 eres:actN   stop (give up) when N clauses have been
             given, after the input clauses
+eres:lrs    limited resource strategy: new clauses
+            that the search cannot give before the
+            time limit (or actN), from the rate of
+            the picks so far, are dropped
+            (incomplete)
+eres:lrsN   lrs, with N/10 times that estimate (lrs5
+            drops more, lrs20 less)
 eres:fwN    in the weight w of the queues, function
             and predicate symbols weigh N (1)
 eres:vwN    variables weigh N in w (1)
@@ -366,6 +377,10 @@ pub struct Options {
     /// input clauses: a bound on the search that does not depend on the
     /// speed of the machine.
     pub act: u32,
+    /// Limited resource strategy (`lrs`), if not 0: new clauses that the
+    /// search cannot give before its end are dropped; the estimate of
+    /// what it can give is multiplied by `lrs` tenths.
+    pub lrs: u32,
     /// The input clauses (but the definitions of a higher-order problem)
     /// wait in the queues, instead of being given before any other, as in
     /// Vampire and E.
@@ -422,6 +437,7 @@ impl Default for Options {
             seed: 0,
             rq: false,
             act: 0,
+            lrs: 0,
             wait: false,
             weights: Weights::default(),
             sos: Sos::Off,
@@ -465,6 +481,8 @@ impl Options {
             ("seed", Some(n)) => self.seed = n,
             ("rq", None) => self.rq = true,
             ("act", Some(n)) => self.act = n,
+            ("lrs", None) => self.lrs = 10,
+            ("lrs", Some(n)) if n > 0 => self.lrs = n,
             ("sos", None) => self.sos = Sos::On,
             ("sost", None) => self.sos = Sos::Total,
             ("fsr", None) => self.fsr = true,
@@ -544,6 +562,8 @@ pub struct Eres {
     /// The kept clauses that wait to be given (`given.rs`), and their
     /// weight `w` for the queues.
     queues: Queues,
+    /// With `lrs`, when to set the limits of the queues.
+    lrs: Option<Lrs>,
     weigher: Weigher,
     opts: Options,
     bot: TermId,
@@ -657,6 +677,12 @@ impl Saturate for Eres {
         format!("{:?}", self.stats)
     }
 
+    fn deadline(&mut self, end: Option<Instant>) {
+        if let Some(lrs) = &mut self.lrs {
+            lrs.end = end;
+        }
+    }
+
     fn lambdas(&self) -> &[Lambda] {
         self.abstraction.as_ref().map_or(&[], |x| &x.lambdas)
     }
@@ -681,6 +707,7 @@ impl Eres {
             back: FxHashMap::default(),
             inputs_left: VecDeque::new(),
             queues: Queues::new(opts.plan()),
+            lrs: (opts.lrs != 0).then(|| Lrs::new(opts.lrs, opts.act)),
             weigher: Weigher::new(opts.weights, None),
             opts,
             bot,
@@ -1141,6 +1168,12 @@ impl Eres {
         let weight = clause_weight(st, &lits);
         if weight > self.opts.max_weight || tree_size(st, &lits) > MAX_SIZE {
             self.stats.heavy += 1;
+            return;
+        }
+        // with `lrs`, a clause that will not be given in time costs no
+        // subsumption test (it is seen before subsumption resolution)
+        if self.queues.limited() && self.beyond(st, &lits, n, &pv) {
+            self.stats.limited += 1;
             return;
         }
         // forward subsumption

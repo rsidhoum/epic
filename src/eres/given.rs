@@ -1,34 +1,46 @@
 //! The choice of the given clause: the queues of the clauses that wait.
 
-use super::{Eres, Sos, Task, lit_weight};
-use crate::queues::{Crit, Features};
-use crate::store::Store;
+use super::{Eres, GUESS_COST, Sos, Task, clause_weight, lit_weight};
+use crate::clausify::Lit;
+use crate::queues::{Crit, Features, Queues};
+use crate::store::{Store, TermId};
+use crate::weights::Weigher;
+use std::time::Instant;
 
 impl Eres {
     /// Put a kept clause in the queues, its weight raised by `penalty`.
     pub(super) fn enqueue(&mut self, st: &Store, id: u32, penalty: u32) {
         let c = &self.clauses[id as usize];
-        let maxlit = match self.queues.uses(Crit::MaxLit) {
-            true => c.lits.iter().map(|l| lit_weight(st, l.0)).max().unwrap_or(0),
-            false => 0,
-        };
-        let w = self.weigher.clause(st, &c.lits, c.goal, c.weight);
-        let far = if self.queues.uses(Crit::Far) { self.weigher.far(st, &c.lits) } else { 0 };
-        let f = Features {
-            id,
-            w: w.saturating_add(penalty),
-            sym: c.weight.saturating_add(penalty),
-            depth: c.depth,
-            lits: c.lits.len() as u32,
-            plits: c.lits.iter().filter(|l| l.1).count() as u32,
-            vars: c.nvars,
-            maxlit,
-            far,
-            goal: c.goal,
-        };
+        let f = features(&mut self.weigher, &self.queues, st, &c.lits, c.weight, c.goal, penalty);
+        let f = Features { id, depth: c.depth, vars: c.nvars, ..f };
         if !self.queues.push(&f) {
             self.stats.unqueued += 1;
         }
+    }
+
+    /// With `lrs`: is the clause that `derive` is about to keep, with
+    /// literals `lits` over `n` variables and premises `pv`, beyond the
+    /// limits of the queues?
+    pub(super) fn beyond(&mut self, st: &Store, lits: &[Lit], n: u32, pv: &[(u32, Box<[TermId]>)]) -> bool {
+        let premises = || pv.iter().map(|p| &self.clauses[p.0 as usize]);
+        let guesses = premises().map(|c| c.guesses).max().unwrap_or(0) + self.guess as u32;
+        let depth = premises().map(|c| c.depth).max().unwrap_or(0) + 1;
+        let goal = premises().any(|c| c.goal);
+        let (weight, penalty) = (clause_weight(st, lits), GUESS_COST * guesses);
+        let f = features(&mut self.weigher, &self.queues, st, lits, weight, goal, penalty);
+        let id = self.clauses.len() as u32;
+        self.queues.beyond(&Features { id, depth, vars: n, ..f })
+    }
+
+    /// With `lrs`, when an update is due: set the limits of the queues to
+    /// what the search can still give.
+    fn maintain(&mut self) {
+        let Some(lrs) = &mut self.lrs else { return };
+        let Some(n) = lrs.plan(self.stats.given, self.stats.generated, self.queues.limited()) else { return };
+        let t0 = Instant::now();
+        let clauses = &self.clauses;
+        self.queues.limit(n, |c| !clauses[c as usize].active);
+        lrs.charge(t0.elapsed());
     }
 
     /// With `wait`: the input clauses other than definitions go to the
@@ -91,8 +103,38 @@ impl Eres {
         if self.opts.act != 0 && self.stats.given >= self.opts.act as usize {
             return None;
         }
+        self.maintain();
         let clauses = &self.clauses;
         self.queues.pick(|c| !clauses[c as usize].active)
+    }
+}
+
+/// What the queues know of a clause with literals `lits`, of `weight`
+/// symbols, but its number, depth and variables.
+fn features(
+    weigher: &mut Weigher,
+    queues: &Queues,
+    st: &Store,
+    lits: &[Lit],
+    weight: u32,
+    goal: bool,
+    penalty: u32,
+) -> Features {
+    let maxlit = match queues.uses(Crit::MaxLit) {
+        true => lits.iter().map(|l| lit_weight(st, l.0)).max().unwrap_or(0),
+        false => 0,
+    };
+    let w = weigher.clause(st, lits, goal, weight);
+    let far = if queues.uses(Crit::Far) { weigher.far(st, lits) } else { 0 };
+    Features {
+        w: w.saturating_add(penalty),
+        sym: weight.saturating_add(penalty),
+        lits: lits.len() as u32,
+        plits: lits.iter().filter(|l| l.1).count() as u32,
+        maxlit,
+        far,
+        goal,
+        ..Features::default()
     }
 }
 
@@ -142,6 +184,9 @@ mod tests {
         assert_eq!(options("nosel").unwrap().act, 0);
         assert_eq!(options("act30:nosel").unwrap().act, 30);
         assert!(options("act").is_none());
+        assert_eq!((options("nosel").unwrap().lrs, options("lrs").unwrap().lrs), (0, 10));
+        assert_eq!(options("act30:lrs5").unwrap().lrs, 5);
+        assert!(options("lrs0").is_none());
     }
 
     #[test]

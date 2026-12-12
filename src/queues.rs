@@ -10,8 +10,10 @@
 //! odds of its picks in a round. The orders that `eres` and `unit` always
 //! had are plans (`Plan::eres`, `Plan::unit`).
 
+use rustc_hash::FxHashSet;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::time::{Duration, Instant};
 
 /// The most queues in a plan.
 pub const MAX_QUEUES: usize = 6;
@@ -213,6 +215,18 @@ impl Plan {
     pub fn uses(&self, c: Crit) -> bool {
         self.queues().iter().any(|q| q.order().iter().any(|&(x, _)| x == c))
     }
+
+    /// The queue of pick `part` of a round, and its picks from there to the
+    /// end of its turn.
+    fn queue_of(&self, mut part: u64) -> (usize, u64) {
+        for (i, q) in self.queues().iter().enumerate() {
+            if part < q.picks as u64 {
+                return (i, q.picks as u64 - part);
+            }
+            part -= q.picks as u64;
+        }
+        unreachable!("a pick of a round is in one of its queues")
+    }
 }
 
 /// What the queues know of a clause. `maxlit` and `far` may be left 0
@@ -283,6 +297,24 @@ impl Features {
 
 type Key = [u32; MAX_CRITS];
 
+/// The key of a clause in queue `q`: the values of its criteria in turn,
+/// turned over where the order says largest first, then zeros.
+fn key(q: &QueueSpec, f: &Features, seed: u32) -> Key {
+    let mut key = [0; MAX_CRITS];
+    for (k, &(c, largest)) in key.iter_mut().zip(q.order()) {
+        let v = f.value(c, seed);
+        *k = if largest { u32::MAX - v } else { v };
+    }
+    key
+}
+
+/// The key of a list or heap of one criterion: that value, then zeros.
+fn key_of(v: u32) -> Key {
+    let mut key = [0; MAX_CRITS];
+    key[0] = v;
+    key
+}
+
 /// A queue ordered by age is a list, since clauses come in the order of
 /// their numbers; one with one criterion is a heap of (value, number)
 /// pairs; one with more, a heap of keys. So the usual plans use no more
@@ -303,21 +335,38 @@ impl Heap {
     }
 
     fn push(&mut self, q: &QueueSpec, f: &Features, seed: u32) {
-        let value = |(c, largest): (Crit, bool)| {
-            let v = f.value(c, seed);
-            if largest { u32::MAX - v } else { v }
-        };
         match self {
             Heap::Fifo(l) => l.push_back(f.id),
-            Heap::One(h) => h.push(Reverse((value(q.order[0]), f.id))),
-            Heap::Many(h) => {
-                let mut key = [0; MAX_CRITS];
-                for (k, &c) in key.iter_mut().zip(q.order()) {
-                    *k = value(c);
-                }
-                h.push(Reverse((key, f.id)));
-            }
+            Heap::One(h) => h.push(Reverse((key(q, f, seed)[0], f.id))),
+            Heap::Many(h) => h.push(Reverse((key(q, f, seed), f.id))),
         }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Heap::Fifo(l) => l.len(),
+            Heap::One(h) => h.len(),
+            Heap::Many(h) => h.len(),
+        }
+    }
+
+    /// Its first `m` entries for which `live` holds, in order, with their
+    /// keys (in a list, the number of the clause). One pass over a heap,
+    /// and a sort of `m` entries.
+    fn first(&self, m: usize, live: impl Fn(u32) -> bool) -> Vec<(Key, u32)> {
+        let mut v: Vec<(Key, u32)> = match self {
+            Heap::Fifo(l) => {
+                return l.iter().filter(|&&c| live(c)).take(m).map(|&c| (key_of(c), c)).collect();
+            }
+            Heap::One(h) => h.iter().filter(|e| live(e.0.1)).map(|&Reverse((x, c))| (key_of(x), c)).collect(),
+            Heap::Many(h) => h.iter().filter(|e| live(e.0.1)).map(|e| e.0).collect(),
+        };
+        if v.len() > m {
+            v.select_nth_unstable(m);
+            v.truncate(m);
+        }
+        v.sort_unstable();
+        v
     }
 
     fn pop(&mut self) -> Option<u32> {
@@ -329,23 +378,60 @@ impl Heap {
     }
 }
 
-/// The queues of a plan, filled.
-pub struct Queues {
-    plan: Plan,
-    heaps: Vec<Heap>,
-    /// Picks of one round: the sum of those of the queues.
-    total: u64,
+/// Whose turn it is.
+#[derive(Clone, Copy)]
+struct Turns {
     /// Picks made so far.
     picks: u64,
     /// With `random`, the state of the generator that draws the queues.
     draws: u64,
 }
 
+impl Turns {
+    /// One pick of `plan`, of `total` picks a round: `next(q)` takes the
+    /// next clause of queue `q`, if it has one. From the queue whose turn
+    /// it is (or that is drawn) or, when it has none left, from the queue
+    /// of the next pick, and so on for one round.
+    fn pick(&mut self, plan: &Plan, total: u64, mut next: impl FnMut(usize) -> Option<u32>) -> Option<u32> {
+        if plan.random {
+            self.picks = draw(&mut self.draws) % total;
+        }
+        let mut left = total;
+        while left > 0 {
+            let (q, rest) = plan.queue_of(self.picks % total);
+            self.picks += 1;
+            left -= 1;
+            if let Some(c) = next(q) {
+                return Some(c);
+            }
+            // its other picks of this round pass their turn too
+            let skip = (rest - 1).min(left);
+            self.picks += skip;
+            left -= skip;
+        }
+        None
+    }
+}
+
+/// The queues of a plan, filled.
+pub struct Queues {
+    plan: Plan,
+    heaps: Vec<Heap>,
+    /// Picks of one round: the sum of those of the queues.
+    total: u64,
+    turns: Turns,
+    /// With `lrs`, the limits of the queues, if some queue has one: a new
+    /// clause beyond the limit of every queue that takes it will not be
+    /// given in time.
+    limits: Option<Vec<Option<Key>>>,
+}
+
 impl Queues {
     pub fn new(plan: Plan) -> Self {
         let heaps = plan.queues().iter().map(Heap::new).collect();
         let total = plan.queues().iter().map(|q| q.picks as u64).sum();
-        Queues { plan, heaps, total, picks: 0, draws: mix(plan.seed as u64) }
+        let turns = Turns { picks: 0, draws: mix(plan.seed as u64) };
+        Queues { plan, heaps, total, turns, limits: None }
     }
 
     /// Does a queue order by `c`?
@@ -367,46 +453,149 @@ impl Queues {
     }
 
     /// The next clause for which `live` holds (entries for which it fails
-    /// are dropped): from the queue whose turn it is (or that is drawn)
-    /// or, when it has none left, from the queue of the next pick, and so
-    /// on for one round.
+    /// are dropped), as `Turns::pick` says.
     pub fn pick(&mut self, mut live: impl FnMut(u32) -> bool) -> Option<u32> {
-        if self.plan.random {
-            self.picks = draw(&mut self.draws) % self.total;
-        }
-        let mut left = self.total;
-        while left > 0 {
-            let (q, rest) = self.queue_of(self.picks % self.total);
-            self.picks += 1;
-            left -= 1;
-            while let Some(c) = self.heaps[q].pop() {
+        let heaps = &mut self.heaps;
+        self.turns.pick(&self.plan, self.total, |q| {
+            while let Some(c) = heaps[q].pop() {
                 if live(c) {
                     return Some(c);
                 }
             }
-            // its other picks of this round pass their turn too
-            let skip = (rest - 1).min(left);
-            self.picks += skip;
-            left -= skip;
-        }
-        None
+            None
+        })
     }
 
     /// The last pick does not count.
     pub fn unpick(&mut self) {
-        self.picks -= 1;
+        self.turns.picks -= 1;
     }
 
-    /// The queue of pick `part` of a round, and its picks from there to the
-    /// end of its turn.
-    fn queue_of(&self, mut part: u64) -> (usize, u64) {
-        for (i, q) in self.plan.queues().iter().enumerate() {
-            if part < q.picks as u64 {
-                return (i, q.picks as u64 - part);
+    /// The entries of the queues: at least the clauses that wait.
+    pub fn entries(&self) -> usize {
+        self.heaps.iter().map(Heap::len).sum()
+    }
+
+    /// Replays the next `n` picks among the clauses for which `live`
+    /// holds, taking nothing: what they would take if no clause came in.
+    /// The limit of each queue (the key of its first clause not taken,
+    /// none if the replay emptied it), and the clauses taken. A queue's
+    /// replay never passes more than `n` entries, all taken, so its first
+    /// `n + 1` entries are enough.
+    pub fn reach(&self, n: usize, live: impl Fn(u32) -> bool) -> (Vec<Option<Key>>, FxHashSet<u32>) {
+        let lists: Vec<Vec<(Key, u32)>> = self.heaps.iter().map(|h| h.first(n + 1, &live)).collect();
+        let mut at = vec![0; lists.len()];
+        let mut reached = FxHashSet::default();
+        let mut turns = self.turns;
+        for _ in 0..n {
+            let next = |q: usize| {
+                while let Some(&(_, c)) = lists[q].get(at[q]) {
+                    at[q] += 1;
+                    if reached.insert(c) {
+                        return Some(c);
+                    }
+                }
+                None
+            };
+            if turns.pick(&self.plan, self.total, next).is_none() {
+                break;
             }
-            part -= q.picks as u64;
         }
-        unreachable!("a pick of a round is in one of its queues")
+        let limits = lists
+            .iter()
+            .zip(at)
+            .map(|(l, i)| l[i..].iter().find(|e| !reached.contains(&e.1)).map(|e| e.0))
+            .collect();
+        (limits, reached)
+    }
+
+    /// With `lrs`: set the limits of the queues to what the next `n` picks
+    /// reach (`reach`); none if they reach every clause.
+    pub fn limit(&mut self, n: usize, live: impl Fn(u32) -> bool) {
+        self.limits = None;
+        if n < self.entries() {
+            let (limits, _) = self.reach(n, live);
+            self.limits = limits.iter().any(Option::is_some).then_some(limits);
+        }
+    }
+
+    pub fn limited(&self) -> bool {
+        self.limits.is_some()
+    }
+
+    /// Is a new clause beyond the limit of every queue that would take it?
+    /// Strictly beyond: a clause with the key of a limit is kept. In a
+    /// queue by age, a new clause is beyond any limit.
+    pub fn beyond(&self, f: &Features) -> bool {
+        let Some(limits) = &self.limits else { return false };
+        let seed = self.plan.seed;
+        let mut queues = self.plan.queues().iter().zip(limits);
+        queues.all(|(q, l)| q.picks == 0 || !q.takes(f) || l.is_some_and(|l| key(q, f, seed) > l))
+    }
+}
+
+/// When a limited resource strategy (`lrs`) sets the limits of the queues,
+/// and for how many more picks, as Vampire's: from the rate of the picks
+/// so far and the time left, or from a bound on the given clauses.
+pub struct Lrs {
+    /// The estimate is multiplied by `coef` tenths.
+    coef: u32,
+    /// The bound on the given clauses (`actN`), if not 0: the plan is for
+    /// it alone and never reads the clock, so that a run can be repeated.
+    act: u32,
+    /// The end of the search, if it has a time limit.
+    pub end: Option<Instant>,
+    /// The first pick from the queues, and the picks since.
+    start: Option<Instant>,
+    picks: u64,
+    /// The clauses given (with `act`) or generated at the last update.
+    last: usize,
+    /// The time spent on updates.
+    spent: Duration,
+}
+
+impl Lrs {
+    pub fn new(coef: u32, act: u32) -> Lrs {
+        Lrs { coef, act, end: None, start: None, picks: 0, last: 0, spent: Duration::ZERO }
+    }
+
+    /// Called at every pick from the queues, with the clauses given and
+    /// generated so far: if the limits are due for an update, the picks
+    /// that the search can still make, times `coef` tenths. With `act`:
+    /// every twentieth of it, the given clauses left. With a time limit:
+    /// not before 10 picks
+    /// nor before 5 % of the time, then every 500 clauses generated (50
+    /// once there are limits), and not while updates took more than 5 %
+    /// of the time; the picks so far times the time left over the time
+    /// spent. Else never.
+    pub fn plan(&mut self, given: usize, generated: usize, limited: bool) -> Option<usize> {
+        self.picks += 1;
+        if self.act != 0 {
+            let act = self.act as usize;
+            if given < self.last + (act / 20).max(1) {
+                return None;
+            }
+            self.last = given;
+            return Some(act.saturating_sub(given) * self.coef as usize / 10);
+        }
+        let end = self.end?;
+        let start = *self.start.get_or_insert_with(Instant::now);
+        if self.picks <= 10 || generated < self.last + if limited { 50 } else { 500 } {
+            return None;
+        }
+        let now = Instant::now();
+        let (elapsed, left) = (now - start, end.saturating_duration_since(now));
+        if elapsed < end.saturating_duration_since(start) / 20 || self.spent > elapsed / 20 {
+            return None;
+        }
+        self.last = generated;
+        let n = self.picks as u128 * left.as_nanos() * self.coef as u128 / (elapsed.as_nanos().max(1) * 10);
+        Some(n.min(usize::MAX as u128) as usize)
+    }
+
+    /// Count the time of an update.
+    pub fn charge(&mut self, time: Duration) {
+        self.spent += time;
     }
 }
 
@@ -582,6 +771,82 @@ mod tests {
         }
         let neg = (0..4000).filter(|_| q.pick(|_| true).unwrap().is_multiple_of(2)).count();
         assert!((3000..3400).contains(&neg), "{neg}");
+    }
+
+    #[test]
+    fn the_replay_takes_what_the_picks_take() {
+        for (plan, random) in [("1age/2w@neg/2w@-neg", false), ("3w/1age", true), ("1depth.-w/2rnd", false)] {
+            let mut q = Queues::new(Plan { seed: 3, random, ..Plan::parse(plan).unwrap() });
+            for id in 0..40 {
+                q.push(&clause(id, id * 7 % 11, id % 4, id % 3 == 0));
+            }
+            let mut taken = std::collections::HashSet::new();
+            for _ in 0..5 {
+                q.pick(|c| taken.insert(c));
+            }
+            let (limits, reached) = q.reach(12, |c| !taken.contains(&c));
+            assert_eq!(limits.len(), q.plan.queues().len());
+            let next: FxHashSet<u32> = (0..12).filter_map(|_| q.pick(|c| taken.insert(c))).collect();
+            assert_eq!(reached, next, "{plan}");
+        }
+    }
+
+    #[test]
+    fn limits_are_the_first_clauses_not_reached() {
+        // by age once, by weight twice
+        let mut q = Queues::new(Plan::parse("1age/2w").unwrap());
+        for (id, w) in [5, 1, 4, 2, 6, 3].into_iter().enumerate() {
+            q.push(&clause(id as u32, w, 0, false));
+        }
+        let (limits, reached) = q.reach(3, |_| true);
+        assert_eq!(reached, FxHashSet::from_iter([0, 1, 3]));
+        assert_eq!(limits, [Some(key_of(2)), Some(key_of(3))]);
+        let (limits, reached) = q.reach(5, |_| true);
+        assert_eq!(reached, FxHashSet::from_iter([0, 1, 3, 2, 5]));
+        assert_eq!(limits, [Some(key_of(4)), Some(key_of(6))]);
+        // a queue that the replay empties has no limit
+        assert_eq!(q.reach(6, |_| true).0, [None, None]);
+        // a new clause beyond every limit goes; one as heavy as the limit
+        // of the weight queue stays (a new one is beyond any limit by age)
+        q.limit(3, |_| true);
+        assert!(q.limited());
+        assert!(!q.beyond(&clause(6, 3, 0, false)) && q.beyond(&clause(6, 4, 0, false)));
+        q.limit(6, |_| true);
+        assert!(!q.limited() && !q.beyond(&clause(6, 9, 0, false)));
+        q.limit(100, |_| true);
+        assert!(!q.limited());
+    }
+
+    #[test]
+    fn a_queue_that_does_not_take_a_clause_does_not_keep_it() {
+        let mut q = Queues::new(Plan::parse("1w@neg/1w@-neg").unwrap());
+        for id in 0..10 {
+            q.push(&clause(id, id, 0, id < 5));
+        }
+        q.limit(4, |_| true);
+        // limits 2 and 7: a clause is judged by the queue that takes it
+        assert!(!q.beyond(&clause(10, 3, 0, false)));
+        assert!(q.beyond(&clause(10, 3, 0, true)));
+        // the negative queue runs out: the positive one takes its turns
+        let (limits, reached) = q.reach(6, |c| !(2..=4).contains(&c));
+        assert_eq!(reached, FxHashSet::from_iter([0, 5, 1, 6, 7, 8]));
+        assert_eq!(limits, [None, Some(key_of(9))]);
+    }
+
+    #[test]
+    fn lrs_plans_for_the_bound_or_the_time() {
+        // with act60: every 3 given clauses, those left (times lrs5)
+        let mut lrs = Lrs::new(5, 60);
+        assert_eq!(lrs.plan(2, 0, false), None);
+        assert_eq!(lrs.plan(3, 0, false), Some(28));
+        assert_eq!(lrs.plan(5, 900, true), None);
+        assert_eq!(lrs.plan(6, 900, true), Some(27));
+        // without act or time limit, never
+        let mut lrs = Lrs::new(10, 0);
+        assert!((0..1000).all(|i| lrs.plan(i, i * 1000, i > 500).is_none()));
+        // not before 5 % of the time
+        lrs.end = Some(Instant::now() + Duration::from_secs(3600));
+        assert!((0..1000).all(|i| lrs.plan(i, i * 1000, false).is_none()));
     }
 
     #[test]
