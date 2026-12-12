@@ -26,9 +26,10 @@
 //! refutable), not in general. Facts are taken lightest first, with one
 //! oldest fact every `ratio` picks, or from the queues of a plan (`q=`,
 //! `crate::queues`); facts heavier than `max_weight` are dropped; a fact that an active fact subsumes is dropped, and an active
-//! fact that a new one subsumes is retired. On problems with equality,
-//! superposition from the equations among the facts, and rewriting
-//! (`equality`).
+//! fact that a new one subsumes is retired. With `lrs`, so is a step whose
+//! fact the queues will not give before the end of the search. On
+//! problems with equality, superposition from the equations among the
+//! facts, and rewriting (`equality`).
 
 mod equality;
 mod given;
@@ -37,7 +38,7 @@ use crate::clausify::{Lit, clause_form, distribute};
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
 use crate::problem::Using;
-use crate::queues::{Plan, Queues};
+use crate::queues::{Lrs, Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{Premise, closed_values};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -143,6 +144,8 @@ struct Stats {
     pub unqueued: usize,
     /// Steps dropped by the set of support.
     pub unsupported: usize,
+    /// Steps dropped by `lrs`: beyond the limits of the queues.
+    pub limited: usize,
     /// Variants of active facts, dropped.
     pub variants: usize,
     /// Recipes built into facts, when picked.
@@ -178,6 +181,9 @@ unit:rq     the queue of each pick is drawn, as
             eres:rq
 unit:actN   stop (give up) when N facts have been
             given, after the input facts
+unit:lrs    limited resource strategy, as eres:lrs,
+            for the unit-resulting steps; unit:lrsN
+            as eres:lrsN
 unit:neg    derive negative facts too
 unit:sos    set of support, as eres:sos, for the
             unit-resulting steps (not superposition);
@@ -206,6 +212,10 @@ pub struct Options {
     /// Stop when this many facts have been given (0: never), after the
     /// input facts.
     pub act: u32,
+    /// Limited resource strategy (`lrs`), if not 0: the steps whose facts
+    /// the search cannot give before its end are dropped; the estimate of
+    /// what it can give is multiplied by `lrs` tenths.
+    pub lrs: u32,
     /// The parameters of the weight `w` of the queues.
     pub weights: Weights,
     /// Set of support: only the unit-resulting steps that use a fact or
@@ -225,6 +235,7 @@ impl Default for Options {
             seed: 0,
             rq: false,
             act: 0,
+            lrs: 0,
             weights: Weights::default(),
             sos: false,
         }
@@ -253,6 +264,8 @@ impl Options {
             ("seed", Some(n)) => self.seed = n,
             ("rq", None) => self.rq = true,
             ("act", Some(n)) => self.act = n,
+            ("lrs", None) => self.lrs = 10,
+            ("lrs", Some(n)) if n > 0 => self.lrs = n,
             ("w", Some(n)) => self.max_weight = n,
             ("r", Some(n)) if self.plan.is_none() => self.ratio = Some(n as usize),
             ("v", Some(n)) => self.max_vars = n,
@@ -286,6 +299,8 @@ pub struct Units {
     recipes: Vec<Recipe>,
     rprem: Vec<u32>,
     queues: Queues,
+    /// With `lrs`, when to set the limits of the queues.
+    lrs: Option<Lrs>,
     /// The weight `w` of recipes for the queues.
     weigher: Weigher,
     /// Which recipes were taken already (from any queue).
@@ -340,6 +355,12 @@ impl Saturate for Units {
     fn statistics(&self) -> String {
         format!("{:?}", self.stats)
     }
+
+    fn deadline(&mut self, end: Option<Instant>) {
+        if let Some(lrs) = &mut self.lrs {
+            lrs.end = end;
+        }
+    }
 }
 
 impl Units {
@@ -356,6 +377,7 @@ impl Units {
             recipes: Vec::new(),
             rprem: Vec::new(),
             queues: Queues::new(opts.plan()),
+            lrs: (opts.lrs != 0).then(|| Lrs::new(opts.lrs, opts.act)),
             weigher: Weigher::new(opts.weights, None),
             taken: Vec::new(),
             seen: FxHashSet::default(),
@@ -999,6 +1021,11 @@ impl Units {
         // set of support: a step that does not use the goal is dropped
         if self.opts.sos && !self.supported(r, prem.iter().map(|p| p.1)) {
             self.stats.unsupported += 1;
+            return false;
+        }
+        // with `lrs`, so is one whose fact will not be given in time
+        if self.queues.limited() && self.beyond(st, r, p as u32, w, prem.iter().map(|p| p.1)) {
+            self.stats.limited += 1;
             return false;
         }
         // with equality, a variant of one that waits is dropped as well: the

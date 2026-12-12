@@ -5,6 +5,7 @@ use super::{REFLEXIVITY, Recipe, SWAPPED, Units};
 use crate::queues::{Crit, Features};
 use crate::store::Store;
 use crate::under::vars_of;
+use std::time::Instant;
 
 impl Units {
     /// Keep a recipe, of weight `key`, in the queues. The variables of a
@@ -15,17 +16,11 @@ impl Units {
         let mut f = Features { id, w: key, sym: key, lits: 1, maxlit: key, ..Features::default() };
         match recipe {
             Recipe::Step { rule, res, start, .. } => {
-                let x = &self.rules[rule as usize];
-                let facts = &self.rprem[start as usize..start as usize + x.lits.len() - 1];
-                let l = x.lits[res as usize];
-                f.goal = self.supported(rule, facts.iter().copied());
-                f.w = self.weigher.lit_under(st, &self.u, l, 0, f.goal, key);
-                if self.queues.uses(Crit::Far) {
-                    f.far = self.weigher.far_under(st, &self.u, l, 0);
-                }
-                f.plits = l.1 as u32;
-                f.vars = self.hvars.len() as u32;
-                f.depth = self.depth(rule, facts.iter().copied());
+                let n = self.rules[rule as usize].lits.len() - 1;
+                let facts = &self.rprem[start as usize..start as usize + n];
+                let goal = self.supported(rule, facts.iter().copied());
+                let depth = self.depth(rule, facts.iter().copied());
+                f = Features { id, ..self.step_features(st, rule, res, key, goal, depth) };
             }
             Recipe::Fact(g) => {
                 let x = &self.facts[g as usize];
@@ -61,6 +56,46 @@ impl Units {
         }
     }
 
+    /// What the queues know of the result of a step of rule `r` on its
+    /// literal `res`, of weight `key`, descending from the goal or not, at
+    /// `depth`, but its number. The unifier of the step is in place, and
+    /// `hvars` holds its variables.
+    fn step_features(&mut self, st: &Store, r: u32, res: u32, key: u32, goal: bool, depth: u32) -> Features {
+        let l = self.rules[r as usize].lits[res as usize];
+        let w = self.weigher.lit_under(st, &self.u, l, 0, goal, key);
+        let far = if self.queues.uses(Crit::Far) { self.weigher.far_under(st, &self.u, l, 0) } else { 0 };
+        let (plits, vars) = (l.1 as u32, self.hvars.len() as u32);
+        Features { w, sym: key, depth, lits: 1, plits, vars, maxlit: key, far, goal, ..Features::default() }
+    }
+
+    /// With `lrs`: is the result of a step of rule `r` on literal `res`, of
+    /// weight `key`, with the facts `facts`, beyond the limits of the
+    /// queues? As `step_features`, the unifier of the step is in place.
+    pub(super) fn beyond(
+        &mut self,
+        st: &Store,
+        r: u32,
+        res: u32,
+        key: u32,
+        facts: impl Iterator<Item = u32> + Clone,
+    ) -> bool {
+        let goal = self.supported(r, facts.clone());
+        let depth = self.depth(r, facts);
+        let f = self.step_features(st, r, res, key, goal, depth);
+        self.queues.beyond(&Features { id: self.recipes.len() as u32, ..f })
+    }
+
+    /// With `lrs`, when an update is due: set the limits of the queues to
+    /// what the search can still give.
+    fn maintain(&mut self) {
+        let Some(lrs) = &mut self.lrs else { return };
+        let Some(n) = lrs.plan(self.stats.given, self.stats.generated, self.queues.limited()) else { return };
+        let t0 = Instant::now();
+        let taken = &self.taken;
+        self.queues.limit(n, |r| !taken[r as usize]);
+        lrs.charge(t0.elapsed());
+    }
+
     /// Does a step of rule `r` with the facts `facts` use the goal: does
     /// the rule or one of the facts descend from it?
     pub(super) fn supported(&self, r: u32, mut facts: impl Iterator<Item = u32>) -> bool {
@@ -82,6 +117,7 @@ impl Units {
         if self.opts.act != 0 && self.stats.given >= self.opts.act as usize {
             return None;
         }
+        self.maintain();
         let taken = &mut self.taken;
         self.queues.pick(|r| !std::mem::replace(&mut taken[r as usize], true))
     }
@@ -102,6 +138,9 @@ mod tests {
         assert_eq!(options("neg").unwrap().act, 0);
         assert_eq!(options("neg:act30").unwrap().act, 30);
         assert!(options("act").is_none());
+        assert_eq!((options("neg").unwrap().lrs, options("lrs").unwrap().lrs), (0, 10));
+        assert_eq!(options("act30:lrs15").unwrap().lrs, 15);
+        assert!(options("lrs0").is_none());
     }
 
     #[test]

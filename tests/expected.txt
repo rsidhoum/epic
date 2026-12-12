@@ -223,6 +223,12 @@ lrs.p                        Unsatisfiable        --strategies eres:act30:lrs2
 lrs.p                        GaveUp               --strategies eres:act30:lrs1
 group.p                      Unsatisfiable        --strategies eres:act300:lrs
 ho-induction.p               Theorem              --strategies eres:pattern:act100:lrs
+# the same in unit (unit:act30:lrs: 78 steps dropped, -v)
+lrs.p                        Unsatisfiable        --strategies unit:lrs
+lrs.p                        Unsatisfiable        --strategies unit:act30:lrs
+lrs.p                        Unsatisfiable        --strategies unit:act30:lrs2
+lrs.p                        GaveUp               --strategies unit:act30:lrs1
+group.p                      Unsatisfiable        --strategies unit:act30:lrs
 # set of support in unit: with unit:neg it chains backward from the goal;
 # plain unit never uses the goal before the last step
 goal.p                       Theorem              --strategies unit:neg:sos
