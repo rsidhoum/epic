@@ -94,10 +94,19 @@ fn prove(mut args: Args) -> ExitCode {
     }
     let mut st = Store::new();
     st.def_weights = tptp::definition_weights(&statements);
-    let problem = match Problem::new(name.clone(), statements, sorts, &mut st) {
+    let mut problem = match Problem::new(name.clone(), statements, sorts, &mut st) {
         Ok(p) => p,
         Err(e) => return reject(&name, e),
     };
+    if let Some(file) = &args.hints {
+        match problem::load_hints(file, args.root.clone()) {
+            Ok(hints) => problem.hints = hints,
+            Err(e) => {
+                eprintln!("epic: --hints {}: {e}", file.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
     let config = Config {
         // the search aims to stop at 95% of the limit; the watchdog enforces it
         deadline: limited.then(|| start + Duration::from_secs_f64(args.time * 0.95)),

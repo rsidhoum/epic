@@ -270,3 +270,6 @@ unused.p                     Theorem              --strategies eres:updr
 unused.p                     Theorem              --strategies fifo:updr,cost:updr,unit:updr
 equality.p                   Theorem              --strategies eres:updr
 ho-choice.p                  Theorem              --strategies eres:lam:updr
+# hints (--hints FILE): formulas that the search may aim at, never inputs
+# (-v: hints 2)
+lrs.p                        Unsatisfiable        --hints examples/hints/lrs.p --strategies eres

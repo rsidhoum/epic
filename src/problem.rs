@@ -19,6 +19,9 @@ pub struct Problem {
     pub sorts: Option<Sorts>,
     /// The symbols of the statements, for the axiom selection.
     symbols: Symbols,
+    /// The formulas of `--hints`: never inputs, only what the search may
+    /// aim at.
+    pub hints: Vec<Statement>,
 }
 
 /// What a strategy uses of a problem.
@@ -80,6 +83,17 @@ pub fn load(file: &Path, root: Option<PathBuf>) -> Result<(Vec<Statement>, Optio
     Ok((statements, Some(sorts)))
 }
 
+/// The formulas of a file of hints (`--hints`), FOF or CNF: each is read
+/// as an axiom whatever its role, since a hint is a formula that the
+/// search may derive, not one to refute.
+pub fn load_hints(file: &Path, root: Option<PathBuf>) -> Result<Vec<Statement>, String> {
+    let (hints, sorts) = load(file, root).map_err(|e| e.message)?;
+    if sorts.is_some() {
+        return Err("hints in thf are not supported".into());
+    }
+    Ok(hints.into_iter().map(|s| Statement { role: Role::Axiom, ..s }).collect())
+}
+
 impl Problem {
     /// The problem, translated in `st`, with the equality axioms if it
     /// uses equality.
@@ -95,7 +109,7 @@ impl Problem {
         let inputs = translate::translate(st, &statements, sorts.as_ref())
             .map_err(|message| Rejected { status: "Inappropriate", message })?;
         let symbols = Symbols::new(&statements);
-        Ok(Problem { name, statements, inputs, sorts, symbols })
+        Ok(Problem { name, statements, inputs, sorts, symbols, hints: Vec::new() })
     }
 
     pub fn has_conjecture(&self) -> bool {
@@ -164,7 +178,8 @@ impl Problem {
         statements.extend(defined.iter().map(|d| d.0.clone()));
         inputs.extend(defined.iter().map(|d| d.1.clone()));
         let symbols = self.symbols.clone();
-        Some(Problem { name: self.name.clone(), statements, inputs, sorts: None, symbols })
+        let hints = self.hints.clone();
+        Some(Problem { name: self.name.clone(), statements, inputs, sorts: None, symbols, hints })
     }
 
     /// The formulas with their epsilon terms of universal force read as

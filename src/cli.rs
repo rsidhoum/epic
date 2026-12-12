@@ -20,6 +20,8 @@ or THF without type variables.
       --print-tptp      print the problem, includes expanded, and stop
       --shuffle SEED    put the formulas, and the operands of &, | and <=> in
                         them, in an order drawn from SEED
+      --hints FILE      formulas (fof or cnf) that the search may aim at; they
+                        are never inputs
   -h, --help            print this
   -V, --version         print the version
 
@@ -84,6 +86,8 @@ pub struct Args {
     pub print_tptp: bool,
     /// Shuffle the input with this seed.
     pub shuffle: Option<u64>,
+    /// The file of hints.
+    pub hints: Option<PathBuf>,
     /// The strategies run side by side, and those for a higher-order
     /// problem.
     pub strategies: Vec<Strategy>,
@@ -125,6 +129,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         trace: false,
         print_tptp: false,
         shuffle: None,
+        hints: None,
         strategies: Vec::new(),
         equality: Vec::new(),
         higher_order: Vec::new(),
@@ -148,6 +153,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--trace" => a.trace = true,
             "--print-tptp" => a.print_tptp = true,
             "--shuffle" => a.shuffle = Some(parse_value(&arg, &value()?)?),
+            "--hints" => a.hints = Some(PathBuf::from(value()?)),
             "-s" | "--strategies" => strategies = value()?,
             "--cores" => a.cores = parse_value(&arg, &value()?)?,
             "--shares" => {
