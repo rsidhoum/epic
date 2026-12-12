@@ -19,6 +19,9 @@
 //!   4, not a positive equation, fewer variables as arguments, fewer
 //!   variable occurrences, heavier; for 10, a negative equation, heavier,
 //!   negative.
+//! - 1002, 1003, 1004, 1010: the best literal alone, as 2, 3, 4 and 10
+//!   rank them, positive or not, maximal or not. Not complete: a proof
+//!   may need an inference on a literal that is never selected.
 
 use super::{Eres, lit_weight};
 use crate::clausify::Lit;
@@ -28,7 +31,7 @@ use crate::under::vars_of;
 use std::cmp::Ordering;
 
 /// The numbers of the selection functions of `eres:sN`.
-pub(super) const SELECTIONS: &[u32] = &[0, 1, 2, 3, 4, 10, 20, 21, 22];
+pub(super) const SELECTIONS: &[u32] = &[0, 1, 2, 3, 4, 10, 20, 21, 22, 1002, 1003, 1004, 1010];
 
 /// How many variable occurrences `t` has.
 fn var_occurrences(st: &Store, t: TermId) -> u32 {
@@ -97,6 +100,7 @@ impl Eres {
                 .copied()
                 .find(|&i| negative.iter().all(|&j| !lit_gt(st, eq, lits[j], lits[i]))),
             2 | 3 | 4 | 10 => self.complete_best(st, lits),
+            1002 | 1003 | 1004 | 1010 => self.ranked(st, lits).first().copied(),
             20 => None,
             21 if (0..lits.len()).filter(|&i| maximal(st, eq, lits, i)).nth(1).is_none() => None,
             _ => heaviest(),
@@ -104,8 +108,8 @@ impl Eres {
         one.map(|i| i as u32).into_iter().collect()
     }
 
-    /// What selection 2, 3, 4 or 10 looks at in a literal, criterion
-    /// after criterion: greater is better.
+    /// What selection 2, 3, 4 or 10 (and 1002 ...) looks at in a literal,
+    /// criterion after criterion: greater is better.
     fn quality(&self, st: &Store, l: Lit) -> [u32; 4] {
         let atom = &st.atoms[l.0 as usize];
         let eq = Some(atom.pred) == self.eq_pred();
@@ -113,7 +117,7 @@ impl Eres {
         let is_var = |t: &&TermId| matches!(st.terms[**t as usize].node, TermNode::Var(_));
         let top = fewest(atom.args.iter().filter(is_var).count());
         let weight = lit_weight(st, l.0);
-        match self.opts.selection {
+        match self.opts.selection % 1000 {
             2 => [weight, 0, 0, 0],
             3 => {
                 let mut vars = Vec::new();
@@ -128,13 +132,19 @@ impl Eres {
         }
     }
 
+    /// The literals of `lits`, the best first, by `quality` and then `lex`.
+    fn ranked(&self, st: &Store, lits: &[Lit]) -> Vec<usize> {
+        let quality: Vec<[u32; 4]> = lits.iter().map(|&l| self.quality(st, l)).collect();
+        let mut order: Vec<usize> = (0..lits.len()).collect();
+        order.sort_by(|&i, &j| quality[j].cmp(&quality[i]).then_with(|| lex(st, lits[j], lits[i])));
+        order
+    }
+
     /// The best literal of `lits` if it is negative; else the best negative
     /// literal better than one of the maximal literals; else `None`, for
     /// the maximal literals.
     fn complete_best(&self, st: &Store, lits: &[Lit]) -> Option<usize> {
-        let quality: Vec<[u32; 4]> = lits.iter().map(|&l| self.quality(st, l)).collect();
-        let mut order: Vec<usize> = (0..lits.len()).collect();
-        order.sort_by(|&i, &j| quality[j].cmp(&quality[i]).then_with(|| lex(st, lits[j], lits[i])));
+        let order = self.ranked(st, lits);
         // the first negative literal not after the worst maximal one
         let eq = self.eq_pred();
         let last = order.iter().rposition(|&i| maximal(st, eq, lits, i))?;

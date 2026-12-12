@@ -91,6 +91,10 @@ selection-best.p             Unsatisfiable        --strategies eres:s10
 eps-equality.p               Theorem              --strategies eres:s3
 eps-equality.p               Theorem              --strategies eres:s10
 principia.p                  Unsatisfiable        --strategies eres:s10
+selection-incomplete.p       Unsatisfiable        --strategies eres:s1002
+selection-incomplete.p       Unsatisfiable        --strategies eres:s1003
+selection-incomplete.p       Unsatisfiable        --strategies eres:s1004
+selection-incomplete.p       Unsatisfiable        --strategies eres:s1010
 cd.p                         Unsatisfiable        --strategies unit:neg:w48:r8
 counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres

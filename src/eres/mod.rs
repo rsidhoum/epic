@@ -31,7 +31,7 @@
 //! Horn rules whose head is the largest literal, that chains backward from
 //! the goal. Other selection functions (`sN`, numbered as Vampire's) are in
 //! `select`. All this is complete (ordered resolution with selection), up
-//! to the weight bound. The given-clause loop takes the input clauses first,
+//! to the weight bound, except the selections that `select` says are not. The given-clause loop takes the input clauses first,
 //! then in every nine picks the oldest clause once (`aN`: N times), the
 //! lightest negative clause four times, the lightest other clause four
 //! times; with `depth`, the oldest clause is the one fewest inference steps
@@ -200,6 +200,9 @@ eres:sN     literal selection N, numbered as in
                variables as arguments, fewer
                variable occurrences, heavier
             10 a negative equation, heavier, negative
+            1002, 1003, 1004, 1010: the best literal
+               alone, as 2, 3, 4, 10 rank them; not
+               complete
 eres:head   a positive literal greater than the
             others is the only one resolved on
 eres:depth  the age picks take the shallowest
