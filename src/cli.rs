@@ -25,6 +25,10 @@ or THF without type variables.
                         by reverse unit propagation; also read a statement
                         of role question as such a conjecture (else it is
                         not supported)
+      --cax             say ContradictoryAxioms, not Theorem, when the
+                        checked proof does not use the conjecture: the
+                        axioms alone are contradictory (looked for first,
+                        for at most a second)
   -v, --verbose         print statistics, and first the features of the
                         problem and its class
       --trace           print every critical formula as it is added (stderr)
@@ -206,6 +210,8 @@ pub struct Args {
     pub print_strategies: bool,
     /// Read questions as conjectures.
     pub answers: bool,
+    /// Say when the axioms alone are contradictory.
+    pub cax: bool,
     /// Shuffle the input with this seed.
     pub shuffle: Option<u64>,
     /// The file of hints.
@@ -274,6 +280,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         print_tptp: false,
         print_strategies: false,
         answers: false,
+        cax: false,
         shuffle: None,
         hints: None,
         save_hints: None,
@@ -321,6 +328,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--print-tptp" => a.print_tptp = true,
             "--print-strategies" => a.print_strategies = true,
             "--answers" => a.answers = true,
+            "--cax" => a.cax = true,
             "--shuffle" => a.shuffle = Some(parse_value(&arg, &value()?)?),
             "--hints" => a.hints = Some(PathBuf::from(value()?)),
             "--save-hints" => a.save_hints = Some(PathBuf::from(value()?)),

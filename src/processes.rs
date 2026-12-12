@@ -120,7 +120,16 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
         let status = text.lines().find_map(|l| l.strip_prefix("% SZS status ")?.split_whitespace().next());
         let code = exit.and_then(|e| e.code());
         match (status, code) {
-            (Some("Theorem" | "Unsatisfiable" | "Satisfiable" | "CounterSatisfiable"), Some(0))
+            (
+                Some(
+                    "Theorem"
+                    | "Unsatisfiable"
+                    | "ContradictoryAxioms"
+                    | "Satisfiable"
+                    | "CounterSatisfiable",
+                ),
+                Some(0),
+            )
             | (Some(_), Some(3)) => {
                 kill(&mut running);
                 print_answer(args, &r, &text);
@@ -175,6 +184,7 @@ fn spawn(
         (!args.certify, "--no-certify"),
         (args.verbose, "-v"),
         (args.answers, "--answers"),
+        (args.cax, "--cax"),
     ];
     c.args(flags.iter().filter(|f| f.0).map(|f| f.1));
     if args.trace {

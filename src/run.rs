@@ -9,6 +9,7 @@ use crate::proof;
 use crate::refutation::{Config, Proof};
 use crate::store::{Store, TermId};
 use crate::strategy::{Outcome, Search, Step, Strategy};
+use crate::tptp::Role;
 use std::io::Write;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -307,6 +308,7 @@ impl<'r> Run<'r> {
             return None;
         }
         let status = match answer.outcome {
+            Outcome::Proved if self.contradictory(answer) => "ContradictoryAxioms",
             Outcome::Proved if self.problem.has_conjecture() => "Theorem",
             Outcome::Proved => "Unsatisfiable",
             Outcome::Satisfiable if self.problem.has_conjecture() => "CounterSatisfiable",
@@ -357,6 +359,20 @@ impl<'r> Run<'r> {
         }
         let _ = out.flush();
         Some(if matches!(answer.outcome, Outcome::Proved | Outcome::Satisfiable) { 0 } else { 1 })
+    }
+
+    /// With `--cax`, in a problem with a conjecture: does the proof refute
+    /// the axioms alone? Its check encodes only the inputs it uses, so a
+    /// checked proof without the conjecture's input shows that the axioms
+    /// are contradictory (the definitions of lambda terms made in the
+    /// search, after the inputs of the problem, are axioms).
+    fn contradictory(&self, answer: &Answer) -> bool {
+        let Some(proof) = &answer.proof else { return false };
+        let axiom = |i: &usize| self.problem.inputs.get(*i).is_none_or(|x| x.role == Role::Axiom);
+        self.args.cax
+            && self.problem.has_conjecture()
+            && proof.checked.is_some()
+            && proof.inputs.iter().all(axiom)
     }
 }
 

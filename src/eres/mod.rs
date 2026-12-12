@@ -2329,7 +2329,7 @@ mod tests {
         let mut st = Store::new();
         let problem = chain_problem(&mut st, 60, 20);
         let lifted = problem.lift(&mut st).unwrap();
-        let config = Config { deadline: None, certify: false, minimize: false, trace: false };
+        let config = Config { deadline: None, certify: false, minimize: false, trace: false, cax: false };
         let r = Refutation::new(&mut st, &problem, &config);
         let using = problem.using(r.st, false, false, false, Selection::default());
         let mut o = Options::default();

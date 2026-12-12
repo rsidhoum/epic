@@ -1308,7 +1308,7 @@ mod tests {
     }
 
     fn config() -> Config {
-        Config { deadline: None, certify: true, minimize: false, trace: false }
+        Config { deadline: None, certify: true, minimize: false, trace: false, cax: false }
     }
 
     /// The problem of the axioms and the conjecture, in a new store.

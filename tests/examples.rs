@@ -31,11 +31,11 @@ fn examples_have_the_expected_status() {
             failures.push(format!("{}: {}", file, out.status));
         } else if got != want {
             failures.push(format!("{}: expected {}, got {}", file, want, got));
-        } else if (got == "Theorem" || got == "Unsatisfiable")
+        } else if ["Theorem", "Unsatisfiable", "ContradictoryAxioms"].contains(&got)
             && !stdout.contains("checked by reverse unit propagation")
         {
             failures.push(format!("{}: proof not checked", file));
-        } else if (got == "Theorem" || got == "Unsatisfiable")
+        } else if ["Theorem", "Unsatisfiable", "ContradictoryAxioms"].contains(&got)
             && let Err(e) = check_derivation(&stdout)
         {
             failures.push(format!("{}: {}", file, e));

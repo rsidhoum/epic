@@ -1266,7 +1266,7 @@ mod tests {
         let mut st = Store::new();
         let problem = Problem::of_clauses(&mut st, forms);
         let lifted = problem.lift(&mut st).unwrap();
-        let config = Config { deadline: None, certify: false, minimize: false, trace: false };
+        let config = Config { deadline: None, certify: false, minimize: false, trace: false, cax: false };
         let r = Refutation::new(&mut st, &problem, &config);
         let using = problem.using(r.st, false, false, false, Selection::default());
         let later = Instant::now() + Duration::from_secs(60);

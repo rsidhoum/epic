@@ -135,7 +135,9 @@ fn prove(mut args: Args) -> ExitCode {
     let hard = limited.then(|| start + Duration::from_secs_f64(args.time * 0.95));
     // the search stops then too, or at the soft limit
     let soft = args.soft_time.map(|s| start + Duration::from_secs_f64(s));
-    let check = Config { deadline: hard, certify: args.certify, minimize: args.proof, trace: args.trace };
+    // a proof that needs no conjecture is looked for in a core
+    let minimize = args.proof || args.cax;
+    let check = Config { deadline: hard, certify: args.certify, minimize, trace: args.trace, cax: args.cax };
     let config = Config { deadline: soft.into_iter().chain(hard).min(), ..check.clone() };
     run::Run { args: &args, problem: &problem, config: &config, check: &check, start }.run(st).into()
 }

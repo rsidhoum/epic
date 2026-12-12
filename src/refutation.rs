@@ -40,6 +40,8 @@ pub struct Config {
     pub minimize: bool,
     /// Print every critical formula as it is added (stderr).
     pub trace: bool,
+    /// Look first for a core without the conjecture (`--cax`).
+    pub cax: bool,
 }
 
 impl Config {
@@ -436,10 +438,6 @@ impl<'a> Refutation<'a> {
         let links: Vec<_> = self.own_links().copied().collect();
         let link_guards: Vec<i32> = links.iter().map(|l| guarded(l.2)).collect();
         let lemma_guards: Vec<i32> = self.lemmas.iter().map(|l| guarded(l.1)).collect();
-        let mut sat = new_solver(self.config.deadline);
-        for c in enc.out.drain(..) {
-            sat.add_clause(c);
-        }
         let all: Vec<i32> = input_guards
             .iter()
             .chain(&instance_guards)
@@ -447,8 +445,20 @@ impl<'a> Refutation<'a> {
             .chain(&lemma_guards)
             .copied()
             .collect();
-        let on = failed(&mut sat, &all)?;
-        let on: FxHashSet<i32> = shrink(&mut sat, on, self.config.until(SHRINK_TIME)).into_iter().collect();
+        let quick =
+            if self.config.cax { self.without_conjecture(&enc.out, &all, &input_guards) } else { None };
+        let on = match quick {
+            Some(on) => on,
+            None => {
+                let mut sat = new_solver(self.config.deadline);
+                for c in enc.out.drain(..) {
+                    sat.add_clause(c);
+                }
+                let on = failed(&mut sat, &all)?;
+                shrink(&mut sat, on, self.config.until(SHRINK_TIME))
+            }
+        };
+        let on: FxHashSet<i32> = on.into_iter().collect();
         Some(Proof {
             inputs: (0..self.inputs.len()).filter(|&i| on.contains(&input_guards[i])).collect(),
             defined: self.defined.clone(),
@@ -470,6 +480,36 @@ impl<'a> Refutation<'a> {
     /// The links that the search did not add as instances too.
     fn own_links(&self) -> impl Iterator<Item = &(TermId, TermId, FId)> {
         self.links.iter().filter(|l| !self.added.contains(&(l.0, l.1)))
+    }
+
+    /// The guards of `all` that refute the clauses without the inputs of
+    /// the conjecture, if a solver of its own finds them in `SHRINK_TIME`:
+    /// when the axioms alone are contradictory (`--cax`). If they are not,
+    /// that call is satisfiable, and may take all that time.
+    fn without_conjecture(
+        &self,
+        clauses: &[Vec<i32>],
+        all: &[i32],
+        input_guards: &[i32],
+    ) -> Option<Vec<i32>> {
+        let goal: FxHashSet<i32> = self
+            .inputs
+            .iter()
+            .zip(input_guards)
+            .filter(|(i, _)| i.role != Role::Axiom)
+            .map(|(_, &g)| g)
+            .collect();
+        if goal.is_empty() {
+            return None;
+        }
+        let end = self.config.until(SHRINK_TIME);
+        let mut sat = new_solver(Some(end));
+        for c in clauses {
+            sat.add_clause(c.iter().copied());
+        }
+        let axioms: Vec<i32> = all.iter().copied().filter(|g| !goal.contains(g)).collect();
+        let on = failed(&mut sat, &axioms)?;
+        Some(shrink(&mut sat, on, end))
     }
 
     /// Rebuild the proof's critical formulas, check its equality lemmas by
