@@ -99,6 +99,19 @@ Strategies:
                                       prec=, instead of the
                                       Knuth-Bendix order: the weights
                                       then play no part
+                          NAME:ord=auto
+                                      the weights and the precedence
+                                      that kw= and prec= do not set
+                                      are chosen from the class of
+                                      the problem (-v prints them), as
+                                      E's automatic orders: for unit
+                                      equality (class FU?P with a
+                                      unit goal or none) kw=rare and
+                                      prec=rare; for the other
+                                      first-order problems with
+                                      equality and functions
+                                      (F??[SP]F) kw=rare; else the
+                                      default
                         in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality

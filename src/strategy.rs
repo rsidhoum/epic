@@ -236,7 +236,7 @@ impl Strategy {
             Kind::InstGen(s) => {
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, s.axioms, self.lambdas, self.noext, self.selection);
-                self.order.apply(r.st, problem, &using, !self.flat_weights);
+                r.stats.order = self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
                 let options = instgen::Options {
                     cheapest_first: s.cheapest_first,
@@ -258,7 +258,7 @@ impl Strategy {
                 let lifted = problem.lift(st)?;
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
-                self.order.apply(r.st, problem, &using, !self.flat_weights);
+                r.stats.order = self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
                 let units = Units::new(r.st, &lifted, r.bot, o, &using);
                 let again: Option<Again<'a, Units>> = o.deepen.then(|| {
@@ -270,7 +270,7 @@ impl Strategy {
                 let lifted = problem.lift(st)?;
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
-                self.order.apply(r.st, problem, &using, !self.flat_weights);
+                r.stats.order = self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
                 let eres = Eres::new(r.st, &lifted, r.bot, o, &using);
                 let again: Option<Again<'a, Eres>> = o.deepen.then(|| {
@@ -482,6 +482,10 @@ mod tests {
             "eres:lpo",
             "unit:lpo:prec=rare-goal",
             "cost:lpo:nodw",
+            "eres:ord=auto",
+            "unit:ord=auto:kw=common",
+            "unit:ord=auto:prec=arity",
+            "fifo:lpo:ord=auto:prec=occ",
             "eres:lcm=predicate",
             "eres:nosel:lcm=reverse:lpo",
             "eres:lcm=standard",
@@ -515,6 +519,10 @@ mod tests {
         }
         assert_eq!(Strategy::parse("eres:s22:w1000:a1:gtg").unwrap().canonical(), "eres:gtgp1:gtgs1:a1");
         assert_eq!(Strategy::parse("eres:prec=arity").unwrap().canonical(), "eres");
+        assert_eq!(
+            Strategy::parse("unit:prec=arity:ord=auto").unwrap().canonical(),
+            "unit:ord=auto:prec=arity"
+        );
         assert_eq!(Strategy::parse("eres:lcm=standard").unwrap().canonical(), "eres");
         for bad in [
             "eres:prec=",

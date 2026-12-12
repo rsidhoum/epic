@@ -19,6 +19,7 @@
 //! simplification order too, for any total precedence.
 
 use crate::clausify::Lit;
+use crate::features::Features;
 use crate::problem::{Problem, Using};
 use crate::store::{AtomId, FId, FNode, Store, SymId, SymKind, TermId, TermNode};
 use crate::strategy::setting;
@@ -407,7 +408,12 @@ pub struct Settings {
     /// The lexicographic path order instead of the Knuth-Bendix order
     /// (`lpo`).
     lpo: bool,
+    /// The weights and the precedence that `kw=` and `prec=` do not set
+    /// are chosen from the class of the problem (`ord=auto`).
+    auto: bool,
     scheme: Scheme,
+    /// `kw=` was given: `ord=auto` does not choose the scheme.
+    scheme_given: bool,
     /// The weight of the constants of the input (`kwcN`), 0 if the scheme
     /// gives it.
     constants: u32,
@@ -417,6 +423,9 @@ pub struct Settings {
     /// The precedence (`prec=rare+goal-eps`).
     base: Base,
     moves: Moves,
+    /// `prec=` was given: `ord=auto` does not choose the precedence, even
+    /// if it is the default one (`prec=arity`).
+    precedence_given: bool,
 }
 
 impl Settings {
@@ -426,12 +435,16 @@ impl Settings {
             self.lpo = true;
             return true;
         }
+        if s == "ord=auto" {
+            self.auto = true;
+            return true;
+        }
         if let Some(text) = s.strip_prefix("prec=") {
             return self.set_precedence(text);
         }
         if let Some(name) = s.strip_prefix("kw=") {
             match SCHEMES.iter().find(|x| x.1 == name) {
-                Some(x) => self.scheme = x.0,
+                Some(x) => (self.scheme, self.scheme_given) = (x.0, true),
                 None => return false,
             }
             return true;
@@ -464,7 +477,7 @@ impl Settings {
         if !rest.is_empty() {
             return false;
         }
-        (self.base, self.moves) = (base, moves);
+        (self.base, self.moves, self.precedence_given) = (base, moves, true);
         true
     }
 
@@ -478,11 +491,16 @@ impl Settings {
         self.scheme != Scheme::One || self.constants > 0 || self.epsilons > 0
     }
 
-    /// The settings that differ from the default, as `set` reads them.
+    /// The settings that differ from the default, as `set` reads them;
+    /// with `ord=auto`, also a `prec=` given that is the default, since
+    /// it stops the precedence from being chosen.
     pub fn settings(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.lpo {
             out.push("lpo".to_string());
+        }
+        if self.auto {
+            out.push("ord=auto".to_string());
         }
         if let Some(x) = SCHEMES.iter().find(|x| x.0 == self.scheme) {
             out.push(format!("kw={}", x.1));
@@ -493,7 +511,7 @@ impl Settings {
         if self.epsilons > 0 {
             out.push(format!("kwe{}", self.epsilons));
         }
-        if self.has_precedence() {
+        if self.has_precedence() || (self.auto && self.precedence_given) {
             let name = |b: Base| BASES.iter().find(|x| x.0 == b).map_or("", |x| x.1);
             let mut text = format!("prec={}", name(self.base));
             for &(class, up) in self.moves.iter().flatten() {
@@ -506,12 +524,63 @@ impl Settings {
         out
     }
 
+    /// With `ord=auto`, the settings with the weights and the precedence
+    /// that the rules give for a problem of this class (`Features::class`),
+    /// where the strategy does not give `kw=` or `prec=` itself; `kwcN`
+    /// and `kweN` still let the scheme be chosen, as they only weigh some
+    /// symbols. For unit equality (first-order, unit axioms, a unit goal
+    /// or none, every atom an equation), rare symbols weigh more and are
+    /// greater (`kw=rare`, `prec=rare`), as E's automatic mode takes
+    /// inverse frequency weights and precedence there; for the other
+    /// first-order problems with equality and function symbols, rare
+    /// symbols weigh more; else the default order. Without equality the
+    /// order matters little (with the default selection, only in clauses
+    /// without negative literals), and `prec=rare` made problems without
+    /// functions much harder. With `lpo`, no weights are chosen: they
+    /// play no part.
+    fn chosen(&self, class: &str) -> Settings {
+        let c: Vec<char> = class.chars().collect();
+        let first_order = c.first() == Some(&'F');
+        let unit = c.get(1) == Some(&'U') && matches!(c.get(2), Some('U' | 'N'));
+        let (equality, functions) = (c.get(3).copied().unwrap_or('N'), c.get(4) == Some(&'F'));
+        let mut s = Settings { auto: false, ..*self };
+        let pure_unit = first_order && unit && equality == 'P';
+        if !self.scheme_given && !self.lpo && first_order && equality != 'N' && (functions || pure_unit) {
+            s.scheme = Scheme::Rare;
+        }
+        if !self.precedence_given && pure_unit {
+            s.base = Base::Rare;
+        }
+        s
+    }
+
     /// Give `st`, a strategy's own store, the order of these settings, and
     /// its symbols their weights and precedence, from the input formulas
     /// that the strategy uses. With `definitions`, a symbol that an input
     /// equation defines weighs enough for the definition to rewrite it
     /// away, as by default. Nothing changes with the default settings.
-    pub fn apply(&self, st: &mut Store, problem: &Problem, using: &Using, definitions: bool) {
+    /// With `ord=auto`: the order chosen, as settings, and the class of the
+    /// problem.
+    pub fn apply(
+        &self,
+        st: &mut Store,
+        problem: &Problem,
+        using: &Using,
+        definitions: bool,
+    ) -> Option<String> {
+        if !self.auto {
+            self.set_up(st, problem, using, definitions);
+            return None;
+        }
+        let class = Features::new(&problem.statements, problem.sorts.is_some()).class();
+        let chosen = self.chosen(&class);
+        chosen.set_up(st, problem, using, definitions);
+        let text = chosen.settings().join(":");
+        Some(format!("{} for class {class}", if text.is_empty() { "default" } else { &text }))
+    }
+
+    /// `apply` with the order of these settings as they are.
+    fn set_up(&self, st: &mut Store, problem: &Problem, using: &Using, definitions: bool) {
         st.lpo = self.lpo;
         if !self.has_weights() && !self.has_precedence() {
             return;
@@ -692,5 +761,30 @@ mod tests {
         // of one predicate, positive above negative, negative reversed
         assert!(gt(&st, (pa, true), (pfa, false)) && gt(&st, (pa, true), (pa, false)));
         assert!(gt(&st, (pa, false), (pfa, false)) && gt(&st, (pfa, true), (pa, true)));
+    }
+
+    #[test]
+    fn the_order_is_chosen_by_class() {
+        let chosen = |settings: &[&str], class: &str| {
+            let mut s = Settings::default();
+            settings.iter().for_each(|x| assert!(s.set(x), "{x}"));
+            s.chosen(class).settings().join(":")
+        };
+        let auto = ["ord=auto"];
+        assert_eq!(chosen(&auto, "FUUPFGS"), "kw=rare:prec=rare");
+        assert_eq!(chosen(&auto, "FUNPEGS"), "kw=rare:prec=rare");
+        assert_eq!(chosen(&auto, "FHUSFGM"), "kw=rare");
+        assert_eq!(chosen(&auto, "FUGPFNS"), "kw=rare");
+        assert_eq!(chosen(&auto, "FGUSEGS"), "");
+        assert_eq!(chosen(&auto, "FGUNFGS"), "");
+        assert_eq!(chosen(&auto, "HUUPFGS"), "");
+        // what the strategy sets stays
+        assert_eq!(chosen(&["ord=auto", "kw=common"], "FUUPFGS"), "kw=common:prec=rare");
+        assert_eq!(chosen(&["ord=auto", "prec=occ"], "FUUPFGS"), "kw=rare:prec=occ");
+        assert_eq!(chosen(&["ord=auto", "lpo"], "FUUPFGS"), "lpo:prec=rare");
+        // even the default precedence, and kwcN only sets the constants
+        assert_eq!(chosen(&["prec=arity", "ord=auto"], "FUUPFGS"), "kw=rare");
+        assert_eq!(chosen(&["ord=auto", "kwc2"], "FUUPFGS"), "kw=rare:kwc2:prec=rare");
+        assert_eq!(chosen(&["ord=auto", "kwe3"], "FHUSFGM"), "kw=rare:kwe3");
     }
 }

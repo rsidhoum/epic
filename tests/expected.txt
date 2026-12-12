@@ -450,6 +450,14 @@ literal-modes.p              Unsatisfiable        --strategies eres:nosel:lcm=re
 equality.p                   Theorem              --strategies eres:lcm=predicate
 epr.p                        Unsatisfiable        --strategies eres:nosel:lcm=reverse
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:lcm=predicate
+# the order chosen from the class of the problem (ord=auto): kw=rare and
+# prec=rare for the unit equality of auto-order.p, kw=rare for
+# kbo-weights.p, which rewrites its goal instead of its axiom
+auto-order.p                 Unsatisfiable        --strategies unit:ord=auto
+auto-order.p                 Unsatisfiable        --strategies eres:ord=auto
+kbo-weights.p                Unsatisfiable        --strategies eres:ord=auto
+epr.p                        Unsatisfiable        --strategies eres:ord=auto
+group.p                      Unsatisfiable        --strategies fifo:ord=auto:lpo
 # a strategy with a time (NAME@SECONDS) stops after it, and the next one of
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1

@@ -98,6 +98,8 @@ pub struct Stats {
     pub levels: u32,
     /// The input formulas that are goals: the conjecture, or those guessed.
     pub goals: usize,
+    /// The order chosen for the problem, with `ord=auto`.
+    pub order: Option<String>,
     pub rounds: usize,
     pub sat_ms: u128,
     pub certify_ms: u128,
