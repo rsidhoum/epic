@@ -30,9 +30,10 @@ equality by its axioms, it works).
 With `satcheckN` (`satcheck` is `satcheck500`), as E's SAT check, the
 clauses given since the last check go to the SAT problem every N given
 clauses, with every variable set to one constant (the first constant of
-the problem, or one of εpic's own if it has none). A given clause has its own epsilon terms and the critical
-formulas that justify it from its premises; one more chain of critical
-formulas takes it to that constant. So the SAT problem only gets
+the problem, or one of εpic's own if it has none). A given clause has
+its own epsilon terms and the critical formulas that justify it from its
+premises; one more chain of critical formulas takes it to that
+constant. So the SAT problem only gets
 critical formulas, and an unsatisfiable answer is a refutation like any
 other. Each check stops after 10000 conflicts, and the search goes on.
 
@@ -96,7 +97,12 @@ second solver refutes the split clauses with few or no empty clauses.
 With `avsoft`, the second solver first looks for a model in which the
 parts chosen before still hold (but those of the empty clauses found
 since), as iProver's soft assumptions: fewer clauses are deleted and
-derived again, at the cost of a call under assumptions each time.
+derived again, at the cost of a call under assumptions each time. When
+the parts chosen before cannot all hold, the solver blames some of
+them, and the clauses that depend on one of these are in the class
+`core` of the queues (docs/search.md), as iProver's priority for the
+clauses of an unsatisfiable core: `eres:avatar:avsoft:q=1age/4core.w`
+gives them first.
 
 ## Examples
 
@@ -106,6 +112,8 @@ eres:gs:fsr                  global subsumption and subsumption resolution
 eres:gsi:probe               the input shortened, its implied units added
 eres:avatar                  splitting
 eres:avatar:avsoft           splitting that keeps its choices
+eres:avatar:avsoft:q=1age/4core.w@neg/4core.w@-neg
+                             the default queues, the class core first
 ```
 
 ```
@@ -120,4 +128,5 @@ epic -v -s eres:gs examples/global.p
 parts), `models` (calls of the second solver), `retracted` (clauses
 deleted with their parts), `split_core` (clauses of the second solver
 that its refutation uses) (`avatar`); `soft` (calls under the parts
-chosen before, `avsoft`).
+chosen before), `soft_failed` (those that failed) and `core_kept`
+(clauses kept in the class `core`) (`avsoft`).

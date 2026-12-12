@@ -13,11 +13,13 @@ use std::time::Instant;
 impl Eres {
     /// Put a kept clause in the queues, its weight raised by `penalty`.
     pub(super) fn enqueue(&mut self, st: &Store, id: u32, penalty: u32) {
+        let core = self.in_core(&self.clauses[id as usize].deps);
+        self.stats.core_kept += core as usize;
         let c = &self.clauses[id as usize];
         let f = features(&mut self.weigher, &self.queues, st, &c.lits, c.weight, c.goal, penalty);
         let hint = !self.hints.is_empty() && self.hints.aims(st, &c.lits, c.nvars, c.weight, c.mask, &c.fv);
         self.stats.hinted += hint as usize;
-        let f = Features { id, depth: c.depth, vars: c.nvars, hint, level: c.level, ..f };
+        let f = Features { id, depth: c.depth, vars: c.nvars, hint, level: c.level, core, ..f };
         if !self.queues.push(&f) {
             self.stats.unqueued += 1;
         }
@@ -39,7 +41,8 @@ impl Eres {
             self.hints.aims(st, lits, n, weight, mask, &fv)
         };
         let id = self.clauses.len() as u32;
-        self.queues.beyond(&Features { id, depth, vars: n, hint, level, ..f })
+        let core = self.in_core(&self.deps_of(pv));
+        self.queues.beyond(&Features { id, depth, vars: n, hint, level, core, ..f })
     }
 
     /// With `lrs`, when an update is due: set the limits of the queues to

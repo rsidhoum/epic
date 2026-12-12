@@ -327,8 +327,12 @@ struct Stats {
     /// With `avatar`: the clauses of the solver of the parts that its
     /// refutation uses, whose pairs go to the main SAT problem.
     pub split_core: usize,
-    /// With `avsoft`: calls of that solver under the parts chosen before.
+    /// With `avsoft`: calls of that solver under the parts chosen before,
+    /// those that failed (they give the parts of the class `core`), and
+    /// the clauses put in the queues in that class.
     pub soft: usize,
+    pub soft_failed: usize,
+    pub core_kept: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -402,7 +406,8 @@ eres:q=PLAN queues of given clauses, in place of aN
             (descends from the negated conjecture)
             hint (subsumes a clause of --hints that
             no given clause subsumes yet) lvK (of
-            level K at most)
+            level K at most) core (depends on a part
+            that avsoft last failed to keep)
 eres:seedN  the seed of rnd and rq (0)
 eres:rq     the queue of each pick is drawn at
             random, with the odds of its picks

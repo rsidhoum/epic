@@ -38,6 +38,9 @@ pub enum Class {
     Goal,
     /// Subsumes a hint (`--hints`) that no given clause subsumed yet.
     Hint,
+    /// Depends on a part that the solver of `eres:avatar:avsoft` blamed
+    /// the last time it could not keep the parts chosen before.
+    Core,
     /// Of a level of the axiom selection at most this one (`lvK`).
     Level(u32),
 }
@@ -52,6 +55,7 @@ impl Class {
             "horn" => Some(Class::Horn),
             "goal" => Some(Class::Goal),
             "hint" => Some(Class::Hint),
+            "core" => Some(Class::Core),
             _ => match name.strip_prefix("lv") {
                 Some(k) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) => {
                     k.parse().ok().map(Class::Level)
@@ -73,6 +77,7 @@ impl fmt::Display for Class {
             Class::Horn => f.write_str("horn"),
             Class::Goal => f.write_str("goal"),
             Class::Hint => f.write_str("hint"),
+            Class::Core => f.write_str("core"),
             Class::Level(k) => write!(f, "lv{k}"),
         }
     }
@@ -338,6 +343,8 @@ pub struct Features {
     pub goal: bool,
     /// It subsumes a hint.
     pub hint: bool,
+    /// It depends on a part of the last core (`Class::Core`).
+    pub core: bool,
     /// The least level of the inputs it comes from, as the axiom selection
     /// reaches them (`Using::input_levels`).
     pub level: u32,
@@ -384,6 +391,7 @@ impl Features {
             Class::Horn => self.plits <= 1,
             Class::Goal => self.goal,
             Class::Hint => self.hint,
+            Class::Core => self.core,
             Class::Level(k) => self.level <= k,
         }
     }
@@ -864,6 +872,8 @@ mod tests {
         assert!(Features { goal: true, ..f(1, 1, 1) }.is(Class::Goal) && !f(1, 1, 1).is(Class::Goal));
         assert!(Features { hint: true, ..f(1, 1, 1) }.is(Class::Hint) && !f(1, 1, 1).is(Class::Hint));
         assert!(Plan::parse("1age/4hint.w").unwrap().uses_class(Class::Hint));
+        assert!(Features { core: true, ..f(1, 1, 1) }.is(Class::Core) && !f(1, 1, 1).is(Class::Core));
+        assert!(Plan::parse("1age/4core.w@neg/4w@-neg").unwrap().uses_class(Class::Core));
         let l = Plan::parse("1level.w/2w@lv0/2lv12.w@-lv1").unwrap();
         assert_eq!(l.queues()[0].order(), [(Crit::Level, false), (Crit::W, false)]);
         assert_eq!(l.queues()[1].only, Some((Class::Level(0), false)));

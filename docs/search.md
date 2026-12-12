@@ -65,6 +65,7 @@ ties go to the oldest clause.
 | `unit`, `ground`, `horn` | one literal, no variable, at most one positive literal |
 | `goal` | descends from the negated conjecture |
 | `hint` | subsumes a hint not met yet (`eres` only, below) |
+| `core` | depends on a part that `eres:avatar:avsoft` could not keep with the others the last time (`eres` only; see sat.md) |
 | `lvK` | of level at most K |
 
 A clause that no queue takes is never given (`-v` counts them as

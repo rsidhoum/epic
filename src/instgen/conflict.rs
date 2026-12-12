@@ -26,9 +26,9 @@ use std::cmp::Reverse;
 
 /// Can a plan order the pending conflicts? Their queues know neither the
 /// positive literals nor the variables of the instances they ask for, nor
-/// hints, nor the levels of the axiom selection.
+/// hints, nor the levels of the axiom selection, nor parts of clauses.
 pub(super) fn fits(plan: &Plan) -> bool {
-    let unknown = [Class::Neg, Class::Pos, Class::Ground, Class::Horn, Class::Hint];
+    let unknown = [Class::Neg, Class::Pos, Class::Ground, Class::Horn, Class::Hint, Class::Core];
     !plan.uses(Crit::PLits) && !plan.uses_level() && !unknown.iter().any(|&c| plan.uses_class(c))
 }
 
@@ -212,6 +212,7 @@ impl InstGen<'_> {
             far,
             goal: self.goal_types.contains(&schema.ty),
             hint: false,
+            core: false,
             level: 0,
         }
     }

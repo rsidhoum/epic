@@ -87,6 +87,7 @@ probe.p                      Unsatisfiable        --strategies eres:probe
 avatar.p                     Unsatisfiable        --strategies eres:avatar
 avatar-ground.p              Unsatisfiable        --strategies eres:avatar
 avatar-soft.p                Unsatisfiable        --strategies eres:avatar:avsoft
+avatar-core.p                Unsatisfiable        --strategies eres:avatar:avsoft:q=1age/4core.w@neg/4core.w@-neg
 factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel

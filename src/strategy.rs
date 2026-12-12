@@ -497,6 +497,7 @@ mod tests {
             "eres:probe:gsi:gs",
             "eres:avatar:fsr:bs",
             "eres:avatar:avsoft",
+            "eres:avatar:avsoft:q=1age/4core.w@neg/4core.w@-neg",
             "fifo:sg4:lam",
             "eres:nodw",
             "unit:neg:nodw",

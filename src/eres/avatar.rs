@@ -36,6 +36,9 @@
 //! are the two signs of one variable. With `avsoft`, the solver looks
 //! first for a model in which the parts chosen before still hold, as
 //! iProver's soft assumptions: fewer clauses are deleted and given again.
+//! When it cannot keep them all, the parts it blames make the class `core`
+//! of the queues (a clause that depends on one of them), as iProver's
+//! priority for the clauses of an unsatisfiable core.
 
 use super::*;
 use crate::refutation::{Solver, Terminate, failed, new_solver};
@@ -52,6 +55,9 @@ struct Name {
     chosen: bool,
     /// An empty clause that depends on it came since the last model.
     blamed: bool,
+    /// With `soft`, it was among the names that the solver blamed the
+    /// last time it could not keep them all (the class `core`).
+    in_core: bool,
     /// The clauses that depend on it, since it was chosen.
     users: Vec<u32>,
     /// The splits of clauses that depend on it.
@@ -125,10 +131,11 @@ impl Avatar {
 
     /// Solve; with `soft`, first under the names chosen, but those of the
     /// empty clauses since the last call, and without them if they cannot
-    /// all hold. Were names assumed?
-    fn solve(&mut self) -> (Option<bool>, bool) {
+    /// all hold: then those that the solver blames are the new core. Were
+    /// names assumed, and did that fail?
+    fn solve(&mut self) -> (Option<bool>, bool, bool) {
         if !self.soft {
-            return (self.sat.solve(), false);
+            return (self.sat.solve(), false, false);
         }
         let held = self.names.iter().filter(|x| x.chosen && !x.blamed).map(|x| x.lit);
         let assumed: Vec<i32> = held.collect();
@@ -136,13 +143,17 @@ impl Avatar {
             x.blamed = false;
         }
         if assumed.is_empty() {
-            return (self.sat.solve(), false);
+            return (self.sat.solve(), false, false);
         }
-        let r = match self.sat.solve_with(assumed) {
-            Some(false) => self.sat.solve(),
-            r => r,
-        };
-        (r, true)
+        let r = self.sat.solve_with(assumed.iter().copied());
+        if r != Some(false) {
+            return (r, true, false);
+        }
+        let core: FxHashSet<i32> = assumed.into_iter().filter(|&l| self.sat.failed(l)).collect();
+        for x in &mut self.names {
+            x.in_core = core.contains(&x.lit);
+        }
+        (self.sat.solve(), true, true)
     }
 
     /// After a satisfiable call: the names to choose, as the module says.
@@ -206,6 +217,12 @@ impl Avatar {
 }
 
 impl Eres {
+    /// With `avsoft`: do the parts `deps` include one of the last core?
+    pub(super) fn in_core(&self, deps: &[u32]) -> bool {
+        let Some(a) = &self.avatar else { return false };
+        deps.iter().any(|&d| a.names[d as usize].in_core)
+    }
+
     /// With `avatar`: the parts that the premises `pv` depend on, sorted.
     pub(super) fn deps_of(&self, pv: &[Premise]) -> Box<[u32]> {
         if self.avatar.is_none() {
@@ -337,6 +354,7 @@ impl Eres {
             closed,
             chosen: false,
             blamed: false,
+            in_core: false,
             users: Vec::new(),
             assumed_by: Vec::new(),
         };
@@ -352,8 +370,9 @@ impl Eres {
     pub(super) fn choose_parts(&mut self, st: &mut Store) -> Option<Status> {
         let a = self.avatar.as_mut()?;
         self.stats.models += 1;
-        let (r, soft) = a.solve();
+        let (r, soft, failed) = a.solve();
         self.stats.soft += soft as usize;
+        self.stats.soft_failed += failed as usize;
         if r.is_some() {
             a.dirty = false;
         }
