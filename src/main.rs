@@ -13,6 +13,7 @@ mod cli;
 mod cnf;
 mod eres;
 mod euf;
+mod features;
 mod hol;
 mod index;
 mod instgen;
@@ -87,6 +88,9 @@ fn prove(mut args: Args) -> ExitCode {
             println!("{}", tptp::show_statement(s));
         }
         return ExitCode::SUCCESS;
+    }
+    if args.verbose {
+        println!("% features: {}", features::Features::new(&statements, sorts.is_some()));
     }
     if sorts.is_some() {
         args.strategies = std::mem::take(&mut args.higher_order);

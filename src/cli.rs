@@ -15,7 +15,8 @@ or THF without type variables.
       --tptp-root DIR   where include() files are looked up (also $TPTP)
       --no-proof        do not print the proof
       --no-certify      do not check the proof
-  -v, --verbose         print statistics
+  -v, --verbose         print statistics, and first the features of the
+                        problem and its class
       --trace           print every critical formula as it is added (stderr)
       --print-tptp      print the problem, includes expanded, and stop
       --shuffle SEED    put the formulas, and the operands of &, | and <=> in

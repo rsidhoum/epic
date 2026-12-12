@@ -400,3 +400,5 @@ instance-subsumption.p       Unsatisfiable        --strategies fifo:subs,cost:su
 cd.p                         Unsatisfiable        --strategies fifo:subs,cost:subs:learn100
 ho-choice.p                  Theorem              --strategies fifo:lam:subs
 group.p                      Unsatisfiable        --strategies fifo:subs
+# the features of the problem and its class, printed first with -v
+features.p                   Theorem              -v
