@@ -570,3 +570,8 @@ drinker.p                    Theorem              --strategies default,models
 # without the option, the role is not supported, as before
 question.p                   Theorem              --strategies eres --answers
 question.p                   Inappropriate        --strategies eres
+# --answers: the answer to a question, the witnesses of the proof checked
+# by reverse unit propagation (tests/output.rs checks the answers)
+question-pair.p              Theorem              --strategies eres --answers
+question-shared.p            Theorem              --strategies eres --answers
+question-any.p               Theorem              --strategies eres --answers

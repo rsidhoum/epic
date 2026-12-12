@@ -20,9 +20,10 @@ or THF without type variables.
       --tptp-root DIR   where include() files are looked up (also $TPTP)
       --no-proof        do not print the proof or the model
       --no-certify      do not check the proof
-      --answers         read the statements of role question as
-                        conjectures (else, as without the option, they are
-                        not supported)
+      --answers         read a statement of role question as a
+                        conjecture (else it is not supported), and print
+                        the values of its variables that a proof gives,
+                        checked by reverse unit propagation
   -v, --verbose         print statistics, and first the features of the
                         problem and its class
       --trace           print every critical formula as it is added (stderr)

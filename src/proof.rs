@@ -631,7 +631,7 @@ pub fn print_model(st: &Store, problem: &Problem, m: &Structure) {
     let all = if all.len() == 1 { all[0].clone() } else { format!("({})", all.join(" | ")) };
     println!("fof(domain,fi_domain,! [X] : {all}).");
     if !m.terms.is_empty() {
-        print_elements(st, m, &syms, &elem);
+        print_elements(st, m, &elem);
     }
     let mut names: FxHashSet<String> = ["domain".to_string()].into_iter().collect();
     let mut left = MODEL_ENTRIES;
@@ -672,10 +672,23 @@ pub fn print_model(st: &Store, problem: &Problem, m: &Structure) {
 
 /// Comments that say which closed term each element is, and what the
 /// epsilon symbols in them stand for.
-fn print_elements(st: &Store, m: &Structure, syms: &FxHashSet<&str>, elem: &dyn Fn(u32) -> String) {
+fn print_elements(st: &Store, m: &Structure, elem: &dyn Fn(u32) -> String) {
+    let (terms, lines) = show_terms(st, &m.terms);
+    for (v, t) in terms.iter().enumerate() {
+        println!("% {} is {t}", elem(v as u32));
+    }
+    for line in lines {
+        println!("{line}");
+    }
+}
+
+/// Terms as a proof prints them, its prefix for the epsilon symbols
+/// included, and comment lines that say what the epsilon symbols in them
+/// stand for, those in their bodies too: `% eps0(X1) = @+[X0] : r(X0,X1)`.
+pub fn show_terms(st: &Store, terms: &[TermId]) -> (Vec<String>, Vec<String>) {
     let mut p = Printer {
         st,
-        eps: fresh_prefix(&["eps", "epsilon", "sK_eps"], syms),
+        eps: fresh_prefix(&["eps", "epsilon", "sK_eps"], &symbol_names(st)),
         tdef: String::new(),
         named: FxHashSet::default(),
         names: FxHashMap::default(),
@@ -686,9 +699,7 @@ fn print_elements(st: &Store, m: &Structure, syms: &FxHashSet<&str>, elem: &dyn 
         first_order: FxHashMap::default(),
     };
     let mut u = Uses::default();
-    for (v, &t) in m.terms.iter().enumerate() {
-        println!("% {} is {}", elem(v as u32), p.term(t, None, &mut u));
-    }
+    let shown = terms.iter().map(|&t| p.term(t, None, &mut u)).collect();
     // the epsilon symbols, and those of their bodies
     let mut types: Vec<u32> = Vec::new();
     let mut todo = u.types;
@@ -701,17 +712,19 @@ fn print_elements(st: &Store, m: &Structure, syms: &FxHashSet<&str>, elem: &dyn 
         }
     }
     types.sort_unstable();
+    let mut lines = Vec::new();
     for k in types {
         let ty = &st.types[k as usize];
         let params = (1..=ty.nparams).map(|i| format!("X{i}")).collect();
         let body = p.form(ty.body, None, &mut Uses::default());
-        println!("% {} = @+[X0] : {body}", p.app(ty.sym, params));
+        lines.push(format!("% {} = @+[X0] : {body}", p.app(ty.sym, params)));
     }
+    (shown, lines)
 }
 
 /// The function and predicate symbols of a statement, as (name, arity,
 /// is a predicate), added to `out` if new.
-fn statement_symbols(f: &PForm, out: &mut Vec<(String, u32, bool)>) {
+pub fn statement_symbols(f: &PForm, out: &mut Vec<(String, u32, bool)>) {
     fn add(name: &str, arity: usize, pred: bool, out: &mut Vec<(String, u32, bool)>) {
         let key = (name.to_string(), arity as u32, pred);
         if !out.contains(&key) {

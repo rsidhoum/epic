@@ -23,7 +23,7 @@ pub type Pair = (TermId, TermId);
 const SHRINK_TIME: Duration = Duration::from_millis(1000);
 
 /// The most conflicts spent on checking a propositional refutation.
-const CHECK_CONFLICTS: usize = 2_000_000;
+pub(crate) const CHECK_CONFLICTS: usize = 2_000_000;
 
 /// The most calls under soft assumptions before one without them (see
 /// `Refutation::solve_soft`).

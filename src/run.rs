@@ -1,12 +1,13 @@
 //! Runs the strategies side by side and reports the first answer.
 
+use crate::answers;
 use crate::clausify::Lit;
 use crate::cli::Args;
 use crate::model::Checked;
 use crate::problem::Problem;
 use crate::proof;
 use crate::refutation::{Config, Proof};
-use crate::store::Store;
+use crate::store::{Store, TermId};
 use crate::strategy::{Outcome, Search, Step, Strategy};
 use std::io::Write;
 use std::process;
@@ -64,6 +65,9 @@ struct Answer {
     hints: Vec<Vec<Lit>>,
     /// The model of a satisfiable answer.
     model: Option<Checked>,
+    /// With `--answers`, after a proof: the tuples of the answer to the
+    /// question, checked, or why there is none.
+    answers: Option<Result<Vec<Vec<TermId>>, &'static str>>,
 }
 
 impl<'r> Run<'r> {
@@ -95,6 +99,7 @@ impl<'r> Run<'r> {
             statistics: String::new(),
             hints: Vec::new(),
             model: None,
+            answers: None,
         };
         self.report(None, &gave_up).unwrap_or(1)
     }
@@ -173,6 +178,7 @@ impl<'r> Run<'r> {
             statistics: String::new(),
             hints: Vec::new(),
             model: None,
+            answers: None,
         };
         self.report(None, &gave_up).unwrap_or(1)
     }
@@ -253,6 +259,10 @@ impl<'r> Run<'r> {
         let hints = if saved { search.hints() } else { Vec::new() };
         let r = search.refutation();
         let proof = (outcome == Outcome::Proved).then(|| r.proof());
+        let answers = match &proof {
+            Some(proof) if self.args.answers => Some(answers::find(r, self.problem, proof)),
+            _ => None,
+        };
         let statistics = format!(
             "% search: {statistics}\n\
              % stats: rounds {} instances {} core {} types {} atoms {} clauses {} terms {} checked {}\n\
@@ -283,7 +293,7 @@ impl<'r> Run<'r> {
             },
             r.stats.order.as_ref().map_or(String::new(), |o| format!("\n% order: {o}")),
         );
-        Answer { outcome, proof, statistics, hints, model }
+        Answer { outcome, proof, statistics, hints, model, answers }
     }
 
     /// Prints the answer (of a strategy, with its store) and returns the
@@ -305,6 +315,13 @@ impl<'r> Run<'r> {
             Outcome::Timeout => "Timeout",
         };
         println!("% SZS status {status} for {}", self.problem.name);
+        if let (Some((_, _, st)), Some(answers)) = (winner, &answer.answers) {
+            let printed =
+                answers.as_ref().map_err(|e| *e).and_then(|t| answers::print(st, &self.problem.name, t));
+            if let (Err(why), true) = (printed, self.args.verbose) {
+                println!("% no answer: {why}");
+            }
+        }
         if answer.outcome == Outcome::GaveUp {
             println!("% Every strategy stopped without an answer.");
         }
