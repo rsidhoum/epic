@@ -78,8 +78,9 @@
 //! `gs`, global subsumption: a new clause loses the literals that unit
 //! propagation over the made clauses, variables read as constants, shows
 //! unnecessary (`global`); with `gsi` the input clauses do, before the
-//! search. On problems with equality, superposition and rewriting
-//! (`equality`).
+//! search; with `probe`, the unit clauses that propagation shows the input
+//! clauses imply join them. On problems with equality, superposition and
+//! rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -104,7 +105,7 @@ use crate::order::{self, lit_gt, maximal};
 use crate::problem::Using;
 use crate::queues::{Class, Lrs, Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
-use crate::rewrite::{closed_values, tidy};
+use crate::rewrite::{Premise, closed_values, tidy};
 use crate::store::{AtomId, Store, SymId, TermId};
 use crate::strategy::{Saturate, Status};
 use crate::subsume::{clause_mask, features, match_atom, match_term};
@@ -139,6 +140,9 @@ const GS_BUDGET: usize = 20_000;
 /// The most premises that global subsumption adds to a clause: each is a
 /// chain of critical formulas in the proof.
 const GS_CONE: usize = 64;
+
+/// The most watches that the search for implied units (`probe`) visits.
+const PROBE_BUDGET: usize = 1_000_000;
 
 enum Origin {
     /// A clause of an input formula: it stands at the input's terms.
@@ -299,6 +303,8 @@ struct Stats {
     pub us_global: u64,
     /// Input clauses that global subsumption shortened (`gsi`).
     pub gsi_cut: usize,
+    /// Unit clauses that the input clauses imply by propagation (`probe`).
+    pub probe_units: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -485,6 +491,10 @@ eres:gs     global subsumption: a new clause loses
             problems)
 eres:gsi    the same on the input clauses, before
             the search
+eres:probe  the unit clauses that the input clauses
+            imply by unit propagation, their
+            variables read as constants, literal by
+            literal, join them before the search
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,6 +619,9 @@ pub struct Options {
     pub gs: bool,
     /// The same on the input clauses, before the search.
     pub gsi: bool,
+    /// The unit clauses that the input clauses imply by unit propagation,
+    /// variables read as constants, join them before the search.
+    pub probe: bool,
 }
 
 /// The set of support of `eres`.
@@ -664,6 +677,7 @@ impl Default for Options {
             satcheck: 0,
             gs: false,
             gsi: false,
+            probe: false,
         }
     }
 }
@@ -728,6 +742,7 @@ impl Options {
             ("satcheck", Some(n)) if n > 0 => self.satcheck = n,
             ("gs", None) => self.gs = true,
             ("gsi", None) => self.gsi = true,
+            ("probe", None) => self.probe = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -786,6 +801,7 @@ impl Options {
             (self.nores, "nores"),
             (self.gs, "gs"),
             (self.gsi, "gsi"),
+            (self.probe, "probe"),
         ];
         out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
         let numbers =
@@ -1174,10 +1190,13 @@ impl Eres {
         if opts.prep {
             me.interreduce(st, &fixed);
         }
-        if (opts.gs || opts.gsi) && me.beta.is_none() && me.refuted.is_none() {
+        if (opts.gs || opts.gsi || opts.probe) && me.beta.is_none() && me.refuted.is_none() {
             me.ground_inputs(st);
             if opts.gsi {
                 me.shorten_inputs(st, &fixed);
+            }
+            if opts.probe {
+                me.probe_inputs(st);
             }
             if !opts.gs {
                 me.ground = None;
@@ -1211,9 +1230,9 @@ impl Eres {
         self.sat_pending.extend(chain(st, &own, &m));
     }
 
-    /// With `gs` or `gsi`, before the search: global subsumption starts
-    /// from the input clauses, made (those that `pe` and `prep` derived,
-    /// too).
+    /// With `gs`, `gsi` or `probe`, before the search: global subsumption
+    /// starts from the input clauses, made (those that `pe` and `prep`
+    /// derived, too).
     fn ground_inputs(&mut self, st: &mut Store) {
         self.ground = Some(Ground::default());
         let live: Vec<u32> =
@@ -1224,9 +1243,9 @@ impl Eres {
         }
     }
 
-    /// With `gs` or `gsi`: clause `c`, made, joins the clauses of global
-    /// subsumption; if they are then unsatisfiable by unit propagation,
-    /// those it used refute the input at `bot`.
+    /// With `gs`, `gsi` or `probe`: clause `c`, made, joins the clauses of
+    /// global subsumption; if they are then unsatisfiable by unit
+    /// propagation, those it used refute the input at `bot`.
     fn ground_add(&mut self, st: &mut Store, c: u32) {
         let Some(g) = &mut self.ground else { return };
         let t0 = Instant::now();
@@ -1278,16 +1297,78 @@ impl Eres {
                 pv.push((p, vals));
             }
             let n = renumber(st, &mut lits, &mut pv);
-            let start = self.clauses.len() as u32;
-            self.derive(st, lits, pv, n);
-            for d in start..self.clauses.len() as u32 {
-                self.make(st, d);
-                self.ground_add(st, d);
-            }
+            self.derive_made(st, lits, pv, n);
         }
         self.preprocessing = false;
         let clauses = &self.clauses;
         self.inputs_left.retain(|&c| !clauses[c as usize].dead);
+    }
+
+    /// With `probe`, before the search (after `gsi`): the unit clauses that
+    /// the input clauses imply by unit propagation, variables read as
+    /// constants, join them, as iProver's implied units. First each literal
+    /// whose complement propagates to a conflict, each unit added at once,
+    /// so that it propagates for the next ones; then each literal that
+    /// holds without assumptions and is no unit clause yet. A unit is
+    /// derived from the clauses used, at the values of their own variables:
+    /// they imply it at every value of its variables.
+    fn probe_inputs(&mut self, st: &mut Store) {
+        let t0 = Instant::now();
+        let mut budget = PROBE_BUDGET;
+        let vars = self.ground.as_ref().map_or(0, |g| g.vars());
+        self.preprocessing = true;
+        'vars: for v in 0..vars {
+            for sign in [true, false] {
+                let Some(g) = &mut self.ground else { break 'vars };
+                if self.refuted.is_some() || budget == 0 {
+                    break 'vars;
+                }
+                if let Some((lit, cone)) = g.probe(v, sign, &mut budget) {
+                    self.implied_unit(st, lit, cone);
+                }
+            }
+        }
+        let units = match &mut self.ground {
+            Some(g) if self.refuted.is_none() => g.root_units(),
+            _ => Vec::new(),
+        };
+        for (lit, cone) in units {
+            if self.refuted.is_some() {
+                break;
+            }
+            self.implied_unit(st, lit, cone);
+        }
+        self.preprocessing = false;
+        self.stats.us_global += t0.elapsed().as_micros() as u64;
+    }
+
+    /// With `probe`: the unit clause `lit` that the clauses `cone` imply,
+    /// variables read as constants.
+    fn implied_unit(&mut self, st: &mut Store, lit: Lit, cone: Vec<u32>) {
+        if cone.len() > GS_CONE {
+            return;
+        }
+        let mut lits = vec![lit];
+        let mut pv = Vec::new();
+        for p in cone {
+            let vals = self.identity(st, p);
+            pv.push((p, vals));
+        }
+        let n = renumber(st, &mut lits, &mut pv);
+        self.stats.probe_units += self.derive_made(st, lits, pv, n);
+    }
+
+    /// Before the search: derive a clause, as `derive` does, and make the
+    /// clauses it keeps at once: they join global subsumption, and later
+    /// clauses may use them as premises. How many it kept.
+    fn derive_made(&mut self, st: &mut Store, lits: Vec<Lit>, pv: Vec<Premise>, n: u32) -> usize {
+        let start = self.clauses.len() as u32;
+        self.derive(st, lits, pv, n);
+        for d in start..self.clauses.len() as u32 {
+            self.make(st, d);
+            self.ground_add(st, d);
+        }
+        (self.clauses.len() as u32 - start) as usize
     }
 
     /// The variables of clause `p`, as the values of its own variables.

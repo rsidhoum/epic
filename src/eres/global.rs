@@ -15,6 +15,10 @@
 //!
 //! The engine does not search: a literal that propagation alone does not
 //! show unnecessary stays.
+//!
+//! The same reading gives units (`probe`): a literal whose complement
+//! propagates to a conflict, or that holds without assumptions, follows
+//! from the clauses used, so at every value of its variables.
 
 use crate::clausify::Lit;
 use crate::store::AtomId;
@@ -33,6 +37,8 @@ const FALSE: i8 = -1;
 #[derive(Default)]
 pub(super) struct Ground {
     var: FxHashMap<AtomId, u32>,
+    /// By variable, its atom.
+    atoms: Vec<AtomId>,
     clauses: Vec<Box<[u32]>>,
     /// The `eres` clause of each.
     owner: Vec<u32>,
@@ -73,6 +79,45 @@ impl Ground {
     /// How many clauses it holds.
     pub fn len(&self) -> usize {
         self.clauses.len()
+    }
+
+    /// How many variables (atoms) it has.
+    pub fn vars(&self) -> u32 {
+        self.atoms.len() as u32
+    }
+
+    /// Failed literal probing: if the complement of the literal of
+    /// variable `v` with sign `sign` propagates to a conflict, within
+    /// `budget` watch visits, that literal follows: the literal, and the
+    /// `eres` clauses used. Nothing for a variable with a value without
+    /// assumptions.
+    pub fn probe(&mut self, v: u32, sign: bool, budget: &mut usize) -> Option<(Lit, Vec<u32>)> {
+        if self.conflict || self.value[v as usize] != UNSET {
+            return None;
+        }
+        let l = 2 * v + !sign as u32;
+        self.assign(l ^ 1, NONE);
+        let found = match self.propagate(budget) {
+            Prop::Conflict(c) => Some(self.explain(c).1),
+            _ => None,
+        };
+        self.backtrack();
+        found.map(|cone| ((self.atoms[v as usize], sign), cone))
+    }
+
+    /// The literals that hold without assumptions, but those that a unit
+    /// clause states: each with the `eres` clauses that imply it.
+    pub fn root_units(&mut self) -> Vec<(Lit, Vec<u32>)> {
+        let mut out = Vec::new();
+        for i in 0..self.root {
+            let l = self.trail[i];
+            let v = l >> 1;
+            if self.clauses[self.reason[v as usize] as usize].len() > 1 {
+                let cone = self.explain_var(v).1;
+                out.push(((self.atoms[v as usize], l & 1 == 0), cone));
+            }
+        }
+        out
     }
 
     /// Add `eres` clause `owner`, of literals `lits`, once. The cone of
@@ -240,6 +285,7 @@ impl Ground {
         let n = self.var.len() as u32;
         let v = *self.var.entry(a).or_insert(n);
         if v == n {
+            self.atoms.push(a);
             self.value.push(UNSET);
             self.reason.push(NONE);
             self.seen.push(false);
@@ -452,6 +498,19 @@ mod tests {
         assert_eq!(g.add(&lits(&[-2]), 3), Some(vec![0, 1, 3]));
         assert!(g.shorten(&lits(&[1, 3]), 1000).is_none());
         assert!(g.add(&lits(&[4]), 4).is_none());
+    }
+
+    #[test]
+    fn units_are_probed() {
+        // 1 | 2, ~1 | 3, ~2 | 3, ~3 | 4: probing 3 fails; 4 then holds
+        let mut g = ground(&[&[1, 2], &[-1, 3], &[-2, 3], &[-3, 4]]);
+        let mut budget = 1000;
+        assert!(g.probe(0, true, &mut budget).is_none() && g.probe(0, false, &mut budget).is_none());
+        assert_eq!(g.probe(2, true, &mut budget), Some(((3, true), vec![0, 1, 2])));
+        assert!(g.root_units().is_empty());
+        assert!(g.add(&lits(&[3]), 4).is_none());
+        assert_eq!(g.root_units(), vec![((4, true), vec![3, 4])]);
+        assert!(g.probe(2, false, &mut budget).is_none());
     }
 
     #[test]
