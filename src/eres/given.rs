@@ -286,4 +286,10 @@ mod tests {
         assert!(options("pe:prep").unwrap().prep);
         assert!(options("prep2").is_none());
     }
+
+    #[test]
+    fn unit_resulting_is_read() {
+        assert!(!options("nosel").unwrap().urr);
+        assert!(options("sos:urr").unwrap().urr);
+    }
 }

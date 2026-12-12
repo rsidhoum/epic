@@ -357,3 +357,10 @@ prep-equality.p              Unsatisfiable        --strategies eres:axioms:prep
 pelletier/p34.p              Theorem              --strategies eres:prep
 nonunit.p                    Unsatisfiable        --strategies eres:sost:prep
 ho-pattern.p                 Theorem              --strategies eres:lam:prep
+# unit-resulting resolution; nothing in higher-order problems
+urr.p                        Unsatisfiable        --strategies eres:urr
+urr.p                        Unsatisfiable        --strategies eres:sos:urr
+pelletier/p36.p              Theorem              --strategies eres:sos:urr
+equality.p                   Theorem              --strategies eres:axioms:urr
+prep-equality.p              Unsatisfiable        --strategies eres:urr
+ho-cantor.p                  Theorem              --strategies eres:lam:urr

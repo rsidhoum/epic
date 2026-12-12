@@ -67,8 +67,8 @@
 //! `semf` those that the semantic filter takes out (`crate::prune`); with
 //! `pe`, the input clauses with a predicate are replaced by their
 //! resolvents on it (`elim`); with `prep`, the input clauses simplify each
-//! other (`prep`). On problems with equality, superposition and rewriting
-//! (`equality`).
+//! other (`prep`). With `urr`, unit-resulting resolution (`urr`). On
+//! problems with equality, superposition and rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -80,6 +80,7 @@ mod prep;
 mod prune;
 mod select;
 mod subsume;
+mod urr;
 
 use crate::clausify::{Defs, Lit, clause_form, clausify_from, distribute, expand_defs};
 use crate::hol::Lambda;
@@ -218,6 +219,10 @@ struct Stats {
     /// a simpler clause.
     pub prep_subsumed: usize,
     pub prep_simplified: usize,
+    /// Unit-resulting resolutions (`urr`), and the given clauses whose
+    /// search for them ran out of steps.
+    pub urr: usize,
+    pub urr_out: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -408,6 +413,10 @@ eres:prep   simplify the input clauses by each other
             before the search: subsumption, unit
             deletion, subsumption resolution and
             condensation
+eres:urr    unit-resulting resolution: a clause and
+            unit clauses that resolve away all its
+            literals but one give that one, at once
+            (not in higher-order problems)
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -510,6 +519,8 @@ pub struct Options {
     pub pe: Option<u32>,
     /// Simplify the input clauses by each other before the search.
     pub prep: bool,
+    /// Unit-resulting resolution, beside resolution.
+    pub urr: bool,
 }
 
 /// The set of support of `eres`.
@@ -558,6 +569,7 @@ impl Default for Options {
             semf: false,
             pe: None,
             prep: false,
+            urr: false,
         }
     }
 }
@@ -610,6 +622,7 @@ impl Options {
             ("semf", None) => self.semf = true,
             ("pe", n) => self.pe = Some(n.unwrap_or(0)),
             ("prep", None) => self.prep = true,
+            ("urr", None) => self.urr = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -723,6 +736,12 @@ pub struct Eres {
     /// Clauses derived now are derived before the search (`pe`, `prep`):
     /// they join the input clauses, given first, instead of the queues.
     preprocessing: bool,
+    /// With `urr`, the active unit clauses by their literal, and the
+    /// literals of the other active clauses (slots into `urr_slots`:
+    /// clause, literal), for unit-resulting resolution.
+    urr_units: FxHashMap<(SymId, bool), Index>,
+    urr_lits: FxHashMap<(SymId, bool), Index>,
+    urr_slots: Vec<(u32, u32)>,
     stats: Stats,
 }
 
@@ -885,6 +904,9 @@ impl Eres {
             children: FxHashMap::default(),
             proof: Vec::new(),
             preprocessing: false,
+            urr_units: FxHashMap::default(),
+            urr_lits: FxHashMap::default(),
+            urr_slots: Vec::new(),
             stats: Stats::default(),
         };
         let levels = using.input_levels();
@@ -1084,6 +1106,9 @@ impl Eres {
             let (subsumed, cut) = self.backward(st, g, self.opts.bs, self.opts.bsr);
             self.stats.back_subsumed += subsumed;
             self.stats.back_cut += cut;
+        }
+        if self.opts.urr && self.beta.is_none() {
+            self.unit_resulting(st, g);
         }
         let c = &self.clauses[g as usize];
         if self.opts.selection % 1000 == 11
