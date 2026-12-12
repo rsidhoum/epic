@@ -1,11 +1,13 @@
-//! The queues of the clauses that wait to be given in `eres`.
+//! The queues of what waits to be given: clauses in `eres`, facts in
+//! `unit` (their recipes).
 //!
 //! A *plan* is a list of queues. Each has a number of picks, an order (one
 //! to three criteria compared in turn, the number of the clause breaking
 //! ties) and maybe a class of clauses, the only ones it takes. In one round
 //! the first queue is asked its number of picks in a row, then the second,
 //! and so on; a queue with nothing left passes its turn to the next pick.
-//! The order that `eres` always had is a plan (`Plan::eres`).
+//! The orders that `eres` and `unit` always had are plans (`Plan::eres`,
+//! `Plan::unit`).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -151,6 +153,20 @@ impl Plan {
             QueueSpec::new(9 - age - neg, &[(Crit::W, false)], Some((Class::Neg, true))),
         ])
     }
+
+    /// The order of `unit:rN`: `ratio` lightest facts per oldest one.
+    pub fn unit(ratio: usize) -> Plan {
+        let ratio = ratio.min(u32::MAX as usize) as u32;
+        Plan::new(&[
+            QueueSpec::new(ratio, &[(Crit::W, false)], None),
+            QueueSpec::new(1, &[(Crit::Age, false)], None),
+        ])
+    }
+
+    /// Does a queue order by `c`?
+    pub fn uses(&self, c: Crit) -> bool {
+        self.queues().iter().any(|q| q.order().iter().any(|&(x, _)| x == c))
+    }
 }
 
 /// What the queues know of a clause.
@@ -278,6 +294,11 @@ impl Queues {
         None
     }
 
+    /// The last pick does not count.
+    pub fn unpick(&mut self) {
+        self.picks -= 1;
+    }
+
     /// The queue of pick `part` of a round, and its picks from there to the
     /// end of its turn.
     fn queue_of(&self, mut part: u64) -> (usize, u64) {
@@ -332,6 +353,10 @@ mod tests {
             assert_eq!(Plan::parse(bad), None, "{bad}");
         }
         assert!(Plan::parse("1w/1w/1w/1w/1w/1w").is_some());
+        assert_eq!(Plan::parse("4w/1age"), Some(Plan::unit(4)));
+        assert_eq!(Plan::parse("0w/1age"), Some(Plan::unit(0)));
+        assert!(Plan::parse("2depth.w/3w").unwrap().uses(Crit::Depth));
+        assert!(!Plan::unit(4).uses(Crit::Depth));
     }
 
     #[test]
@@ -389,5 +414,20 @@ mod tests {
         q.push(&clause(2, 7, 1, false));
         q.push(&clause(3, 7, 1, false));
         assert_eq!(picks(&mut q, 4), [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn unpick_gives_the_turn_back() {
+        let mut q = Queues::new(Plan::unit(2));
+        for id in 0..6 {
+            q.push(&clause(id, 10 - id, 0, false));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut live = |c| seen.insert(c);
+        assert_eq!(q.pick(&mut live), Some(5));
+        assert_eq!(q.pick(&mut live), Some(4));
+        q.unpick();
+        assert_eq!(q.pick(&mut live), Some(3));
+        assert_eq!(q.pick(&mut live), Some(0));
     }
 }

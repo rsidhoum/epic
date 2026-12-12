@@ -24,18 +24,20 @@
 //!
 //! Unit-resulting resolution is complete for Horn sets (they are unit
 //! refutable), not in general. Facts are taken lightest first, with one
-//! oldest fact every `ratio` picks; facts heavier than `max_weight` are
-//! dropped; a fact that an active fact subsumes is dropped, and an active
+//! oldest fact every `ratio` picks, or from the queues of a plan (`q=`,
+//! `crate::queues`); facts heavier than `max_weight` are dropped; a fact that an active fact subsumes is dropped, and an active
 //! fact that a new one subsumes is retired. On problems with equality,
 //! superposition from the equations among the facts, and rewriting
 //! (`equality`).
 
 mod equality;
+mod given;
 
 use crate::clausify::{Lit, clause_form, distribute};
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
 use crate::problem::Using;
+use crate::queues::{Crit, Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{Premise, closed_values};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -45,8 +47,7 @@ use crate::under::{MAX_SIZE, canon_under, resolve_atom, tree_size, unify_atoms, 
 use crate::unify::Unifier;
 use equality::Equality;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 /// The most clauses that the clausal form of one input formula may have.
@@ -128,6 +129,8 @@ struct Stats {
     pub generated: usize,
     pub heavy: usize,
     pub kept: usize,
+    /// Recipes kept that no queue takes: never given.
+    pub unqueued: usize,
     /// Variants of active facts, dropped.
     pub variants: usize,
     /// Recipes built into facts, when picked.
@@ -153,6 +156,9 @@ pub const SETTINGS: &str = "\
 unit:wN     heaviest fact kept (64)
 unit:vN     most distinct variables in a fact
 unit:rN     lightest facts taken per oldest one (4)
+unit:q=PLAN queues of facts, as eres:q= but without
+            depth, in place of rN (default 4w/1age);
+            @neg: only negative facts
 unit:neg    derive negative facts too
 unit:axioms equality by its axioms
 ";
@@ -163,33 +169,53 @@ pub struct Options {
     pub max_weight: u32,
     /// The most distinct variables in a fact kept.
     pub max_vars: u32,
-    /// Lightest facts taken per oldest one.
-    pub ratio: usize,
+    /// Lightest facts taken per oldest one (4 if not set).
+    pub ratio: Option<usize>,
     /// Derive negative facts too (not only positive ones).
     pub negative: bool,
     /// Reason about equality with its axioms, not natively.
     pub axioms: bool,
+    /// The queues of facts, if set: in place of `ratio`.
+    pub plan: Option<Plan>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_weight: 64, max_vars: u32::MAX, ratio: 4, negative: false, axioms: false }
+        Options {
+            max_weight: 64,
+            max_vars: u32::MAX,
+            ratio: None,
+            negative: false,
+            axioms: false,
+            plan: None,
+        }
     }
 }
 
 impl Options {
     /// Reads a setting of the strategy string (`neg`, `w48`); false if it
-    /// is not one of `unit`.
+    /// is not one of `unit`, or if it mixes `q=` with `rN`.
     pub fn set(&mut self, s: &str) -> bool {
+        // a plan has digits, which `setting` would split at; facts have no
+        // depth
+        if let Some(plan) = s.strip_prefix("q=") {
+            self.plan = Plan::parse(plan).filter(|p| self.ratio.is_none() && !p.uses(Crit::Depth));
+            return self.plan.is_some();
+        }
         match crate::strategy::setting(s) {
             ("neg", None) => self.negative = true,
             ("axioms", None) => self.axioms = true,
             ("w", Some(n)) => self.max_weight = n,
-            ("r", Some(n)) => self.ratio = n as usize,
+            ("r", Some(n)) if self.plan.is_none() => self.ratio = Some(n as usize),
             ("v", Some(n)) => self.max_vars = n,
             _ => return false,
         }
         true
+    }
+
+    /// The queues of facts.
+    pub fn plan(&self) -> Plan {
+        self.plan.unwrap_or(Plan::unit(self.ratio.unwrap_or(4)))
     }
 }
 
@@ -204,12 +230,12 @@ pub struct Units {
     /// generalizations of a new fact.
     index: FxHashMap<(SymId, bool), Index>,
     gens: FxHashMap<(SymId, bool), PDTree>,
-    /// Recipes waiting, by weight (or size) and by age.
+    /// Recipes, numbered in the order they are made, and the queues of
+    /// those that wait (`given.rs`).
     recipes: Vec<Recipe>,
     rprem: Vec<u32>,
-    passive: BinaryHeap<Reverse<(u32, u32)>>,
-    fifo: VecDeque<u32>,
-    /// Which recipes were taken already (from either queue).
+    queues: Queues,
+    /// Which recipes were taken already (from any queue).
     taken: Vec<bool>,
     /// Hashes of the active facts, up to the names of their variables: a
     /// new variant of one is dropped at once, without the index.
@@ -218,7 +244,6 @@ pub struct Units {
     /// scratch variables, for those.
     ghash: Vec<u64>,
     hvars: Vec<(u32, u8)>,
-    picks: usize,
     opts: Options,
     bot: TermId,
     u: Unifier,
@@ -276,13 +301,11 @@ impl Units {
             gens: FxHashMap::default(),
             recipes: Vec::new(),
             rprem: Vec::new(),
-            passive: BinaryHeap::new(),
-            fifo: VecDeque::new(),
+            queues: Queues::new(opts.plan()),
             taken: Vec::new(),
             seen: FxHashSet::default(),
             ghash: Vec::new(),
             hvars: Vec::new(),
-            picks: 0,
             opts,
             bot,
             u: Unifier::default(),
@@ -381,25 +404,6 @@ impl Units {
         self.stats.input_facts += 1;
     }
 
-    /// The recipe of the lightest fact, or every `ratio + 1`-th pick the
-    /// oldest.
-    fn pick(&mut self) -> Option<u32> {
-        self.picks += 1;
-        if self.picks.is_multiple_of(self.opts.ratio + 1) {
-            while let Some(r) = self.fifo.pop_front() {
-                if !std::mem::replace(&mut self.taken[r as usize], true) {
-                    return Some(r);
-                }
-            }
-        }
-        while let Some(Reverse((_, r))) = self.passive.pop() {
-            if !std::mem::replace(&mut self.taken[r as usize], true) {
-                return Some(r);
-            }
-        }
-        None
-    }
-
     /// Unify atom `a` (bank 0) with fact `f` (bank `b`, unless it is
     /// reflexivity).
     fn unify_fact(&mut self, st: &Store, a: AtomId, f: u32, b: u8) -> bool {
@@ -459,7 +463,7 @@ impl Units {
                 );
                 if hit {
                     self.stats.subsumed += 1;
-                    self.picks -= 1;
+                    self.queues.unpick();
                     return None;
                 }
             }
@@ -937,14 +941,6 @@ impl Units {
         self.enqueue(Recipe::Step { rule: r, res: p as u32, size, start: rstart }, w);
         self.stats.kept += 1;
         false
-    }
-
-    fn enqueue(&mut self, recipe: Recipe, key: u32) {
-        let id = self.recipes.len() as u32;
-        self.recipes.push(recipe);
-        self.taken.push(false);
-        self.passive.push(Reverse((key, id)));
-        self.fifo.push_back(id);
     }
 
     /// Rule `r` with every literal contradicted by the premises `prem`
