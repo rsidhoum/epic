@@ -1,0 +1,7 @@
+# A schedule for the tests (--schedule FILE): the first rule whose pattern
+# matches the class of the problem (printed by -v) gives its strategies;
+# the built-in rules come after these. goal.p, of class FHUNFGS, gets the
+# set of support alone, which gives up on it; features.p, of class
+# FGUSFNS, gets eres and unit:neg.
+FHUNFGS: eres:sos
+FG?S*: eres, unit:neg

@@ -25,6 +25,7 @@ mod queues;
 mod refutation;
 mod rewrite;
 mod run;
+mod schedule;
 mod shuffle;
 mod sine;
 mod store;
@@ -89,13 +90,11 @@ fn prove(mut args: Args) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    let features = features::Features::new(&statements, sorts.is_some());
+    let class = features.class();
+    let rule = args.choose(&class).to_string();
     if args.verbose {
-        println!("% features: {}", features::Features::new(&statements, sorts.is_some()));
-    }
-    if sorts.is_some() {
-        args.strategies = std::mem::take(&mut args.higher_order);
-    } else if tptp::uses_equality(&statements) {
-        args.strategies = std::mem::take(&mut args.equality);
+        println!("% features: {features}\n% schedule: rule {rule}");
     }
     let mut st = Store::new();
     st.def_weights = tptp::definition_weights(&statements);

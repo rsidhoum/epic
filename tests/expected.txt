@@ -402,3 +402,8 @@ ho-choice.p                  Theorem              --strategies fifo:lam:subs
 group.p                      Unsatisfiable        --strategies fifo:subs
 # the features of the problem and its class, printed first with -v
 features.p                   Theorem              -v
+# a schedule read from a file, by the class of the problem: goal.p gets
+# eres:sos alone, which gives up; in -s, `default` stands for that list
+goal.p                       GaveUp               --schedule examples/schedule.txt
+goal.p                       Theorem              --schedule examples/schedule.txt -s eres:sost,default
+features.p                   Theorem              --schedule examples/schedule.txt -v

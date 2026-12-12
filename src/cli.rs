@@ -1,8 +1,8 @@
 //! The command line.
 
-use crate::strategy::{self, Strategy};
-use crate::{eres, instgen, unit};
-use std::path::PathBuf;
+use crate::strategy::Strategy;
+use crate::{eres, instgen, schedule, unit};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 const USAGE: &str = "\
@@ -59,15 +59,29 @@ Strategies:
                           NAME:noext  no extensionality
                           eres:pattern
                                       make lambda terms that unify
-                        by default (`default` in a list stands for them):
+                        by default, those of the schedule for the class of
+                        the problem (`default` in a list stands for them):
                           fifo,cost,eres,eres:nosel,unit:w32:r8,unit:neg,
                           unit:r16,unit:v5
-                        for problems with equality:
+                        for problems with equality (classes ???S* ???P*):
                           fifo,cost,eres,eres:nosel,eres:head:depth:a7,
                           unit:r16,cost:axioms,unit:neg:axioms
-                        and for higher-order problems:
+                        and for higher-order problems (class H*):
                           cost,fifo:lam,fifo:noext,eres,eres:lam:pattern,
                           eres:lam:noext,unit:w32:r8,unit:neg
+      --schedule FILE   rules of FILE before those above, one per line:
+                          CLASS-PATTERN: STRATEGY,STRATEGY,...
+                        the first rule whose pattern matches the class of
+                        the problem gives its strategies; in a pattern ?
+                        stands for any letter, * for any letters; lines
+                        that start with # or % are comments. The class
+                        (printed by -v) has seven letters: F first-order,
+                        H higher-order; axiom clauses U unit, H Horn, G
+                        general; goal clauses U, H, G, or N for none;
+                        equality N none, S some, P pure; E no function
+                        but constants after Skolemization, F functions;
+                        goal clauses G ground, N not; size by atoms S
+                        under 100, M under 1000, L more
       --cores N         threads; strategy k runs on thread k mod N (default:
                         one per strategy, at most the cores available)
       --shares LIST     relative time of each strategy on a shared thread
@@ -95,11 +109,12 @@ pub struct Args {
     pub hints: Option<PathBuf>,
     /// Where to write the derived clauses of a proof, as hints.
     pub save_hints: Option<PathBuf>,
-    /// The strategies run side by side, and those for a higher-order
-    /// problem.
+    /// The strategies run side by side: the schedule's for the class of
+    /// the problem (`choose`).
     pub strategies: Vec<Strategy>,
-    pub equality: Vec<Strategy>,
-    pub higher_order: Vec<Strategy>,
+    /// The schedule, `--strategies` applied: per pattern of classes, the
+    /// strategies.
+    pub schedule: Vec<(String, Vec<Strategy>)>,
     /// Relative share of the time of each strategy (default: equal).
     pub shares: Vec<f64>,
     /// Threads, at most one per strategy.
@@ -139,8 +154,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         hints: None,
         save_hints: None,
         strategies: Vec::new(),
-        equality: Vec::new(),
-        higher_order: Vec::new(),
+        schedule: Vec::new(),
         shares: Vec::new(),
         cores: 0,
         instgen: instgen::Options {
@@ -161,6 +175,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     };
     let mut file = None;
     let mut strategies = "default".to_string();
+    let mut table = None;
     let mut args = args;
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -178,6 +193,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--hints" => a.hints = Some(PathBuf::from(value()?)),
             "--save-hints" => a.save_hints = Some(PathBuf::from(value()?)),
             "-s" | "--strategies" => strategies = value()?,
+            "--schedule" => table = Some(value()?),
             "--cores" => a.cores = parse_value(&arg, &value()?)?,
             "--shares" => {
                 a.shares = value()?.split(',').map(|x| parse_value(&arg, x)).collect::<Result<_, _>>()?
@@ -194,14 +210,32 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     if !(a.time >= 0.0 && a.time.is_finite()) {
         return Err("the time limit must not be negative".into());
     }
-    a.strategies = parse_strategies(&strategies, &strategy::DEFAULT)?;
-    a.equality = parse_strategies(&strategies, &strategy::EQUALITY)?;
-    a.higher_order = parse_strategies(&strategies, &strategy::HIGHER_ORDER)?;
+    let mut rules = match table {
+        Some(file) => schedule::read(Path::new(&file))?,
+        None => Vec::new(),
+    };
+    rules.extend(schedule::builtin());
+    for (pattern, names) in rules {
+        let list = parse_strategies(&strategies, &names)?;
+        a.schedule.push((pattern, list));
+    }
     if a.cores == 0 {
         a.cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     }
-    a.cores = a.cores.min(a.strategies.len());
     Ok(Command::Run(Box::new(a)))
+}
+
+impl Args {
+    /// Takes the strategies that the schedule gives for a problem of this
+    /// class, at most one thread each; the pattern that matched.
+    pub fn choose(&mut self, class: &str) -> &str {
+        let k = self.schedule.iter().position(|(pattern, _)| schedule::matches(pattern, class));
+        // the last built-in rule matches every class
+        let (pattern, list) = &self.schedule[k.unwrap_or(self.schedule.len() - 1)];
+        self.strategies = list.clone();
+        self.cores = self.cores.min(self.strategies.len());
+        pattern
+    }
 }
 
 fn parse_value<T: FromStr>(option: &str, value: &str) -> Result<T, String> {
@@ -209,8 +243,9 @@ fn parse_value<T: FromStr>(option: &str, value: &str) -> Result<T, String> {
 }
 
 /// The strategies of a list, where `default` stands for those of `default`.
-fn parse_strategies(list: &str, default: &[&str]) -> Result<Vec<Strategy>, String> {
-    let names =
-        list.split(',').flat_map(|name| if name == "default" { default.to_vec() } else { vec![name] });
+fn parse_strategies(list: &str, default: &[String]) -> Result<Vec<Strategy>, String> {
+    let names = list.split(',').flat_map(|name| {
+        if name == "default" { default.iter().map(String::as_str).collect() } else { vec![name] }
+    });
     names.map(|name| Strategy::parse(name).ok_or_else(|| format!("unknown strategy {name}"))).collect()
 }
