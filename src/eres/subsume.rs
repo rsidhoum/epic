@@ -244,6 +244,121 @@ impl Eres {
         false
     }
 
+    /// Forward subsumption resolution (`fsr`): a literal `L` of `lits` that
+    /// an active clause `D` resolves away, as `D s` lies in `lits` with `L`
+    /// complemented. Then `lits` without `L` follows from `lits` and `D s`
+    /// by one resolution step, so `D` at the values of its variables
+    /// (`bot` for those `s` leaves unbound) is a premise. Returns the
+    /// index of `L` and that premise. Unit clauses `D` are left to unit
+    /// deletion. The candidates are the clauses of `by_lit` under a literal
+    /// more general than a literal of `lits` or than its complement: every
+    /// clause is there under one of its literals, which `s` maps into
+    /// `lits` with one literal complemented. Each literal of a candidate
+    /// is matched once against every literal of `lits`, with either sign;
+    /// only the `L` that some literal of `D` matches complemented are then
+    /// tried, by the search of `subsumes_ordered`.
+    pub(super) fn resolved_literal(
+        &mut self,
+        st: &Store,
+        lits: &[Lit],
+    ) -> Option<(usize, (u32, Box<[TermId]>))> {
+        let n = lits.len();
+        if !(2..=64).contains(&n) {
+            return None;
+        }
+        self.round = self.round.wrapping_add(1);
+        self.stamp.resize(self.clauses.len(), 0);
+        let mut found = Vec::new();
+        for &(a, s) in lits {
+            let pred = st.atoms[a as usize].pred;
+            for sign in [s, !s] {
+                let Some(idx) = self.by_lit.get_mut(&(pred, sign)) else { continue };
+                self.cand.clear();
+                idx.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
+                for &d in &self.cand {
+                    if self.stamp[d as usize] != self.round && self.clauses[d as usize].lits.len() >= 2 {
+                        self.stamp[d as usize] = self.round;
+                        found.push(d);
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        let weight = clause_weight(st, lits);
+        let flipped: Vec<Lit> = lits.iter().map(|&(a, s)| (a, !s)).collect();
+        let mask = clause_mask(st, lits) | clause_mask(st, &flipped);
+        let fv = features(st, lits);
+        // per literal of `D`: the literals of `lits` it matches with its own
+        // sign, and those it matches with the other sign
+        let mut both: Vec<(u64, u64)> = Vec::new();
+        'cands: for &d in &found {
+            let dc = &self.clauses[d as usize];
+            if dc.weight > weight || dc.lits.len() > n || dc.mask & !mask != 0 || !may_cut(&dc.fv, &fv) {
+                continue;
+            }
+            let (bind, trail) = (&mut self.mbind, &mut self.mtrail);
+            bind.clear();
+            bind.resize(dc.nvars as usize, None);
+            trail.clear();
+            both.clear();
+            let mut cut = 0u64;
+            for &(da, ds) in dc.lits.iter() {
+                let (mut same, mut other) = (0u64, 0u64);
+                for (i, &(ca, cs)) in lits.iter().enumerate() {
+                    self.sub_steps += 1;
+                    if match_atom(st, da, ca, bind, trail) {
+                        if cs == ds {
+                            same |= 1 << i;
+                        } else {
+                            other |= 1 << i;
+                        }
+                    }
+                    undo(bind, trail, 0);
+                }
+                if same | other == 0 {
+                    continue 'cands;
+                }
+                cut |= other;
+                both.push((same, other));
+            }
+            while cut != 0 {
+                let k = cut.trailing_zeros() as usize;
+                cut &= cut - 1;
+                let bit = 1u64 << k;
+                self.mcands.clear();
+                for (j, &(same, other)) in both.iter().enumerate() {
+                    let m = (same & !bit) | (other & bit);
+                    if m == 0 {
+                        break;
+                    }
+                    self.mcands.push((m, j as u8));
+                }
+                if self.mcands.len() < both.len() {
+                    continue;
+                }
+                self.mcands.sort_unstable_by_key(|&(m, _)| m.count_ones());
+                self.stats.sub_tests += 1;
+                let (bind, trail, steps) = (&mut self.mbind, &mut self.mtrail, &mut self.sub_steps);
+                if !match_rest(st, dc, lits, &self.mcands, 0, 0, bind, trail, steps) {
+                    continue;
+                }
+                // the variables of `D` are all bound: this only compares
+                let l = flipped[k];
+                if !dc.lits.iter().any(|&(da, ds)| ds == l.1 && match_atom(st, da, l.0, bind, trail)) {
+                    // `D s` lies in `lits` itself: forward subsumption
+                    // deletes the whole clause, so do not cut it here one
+                    // literal at a time
+                    return None;
+                }
+                let bot = self.bot;
+                return Some((k, (d, self.mbind.iter().map(|b| b.unwrap_or(bot)).collect())));
+            }
+        }
+        None
+    }
+
     /// Clause `d` subsumed a new clause: it goes first among the recent
     /// subsumers.
     fn note_subsumer(&mut self, d: u32) {
@@ -280,6 +395,15 @@ fn may_subsume(d: &Clause, n: usize, weight: u32, mask: u64, fv: &[u8; 32]) -> b
         && d.fv.iter().zip(fv.iter()).all(|(x, y)| x <= y)
 }
 
+/// The prefilter of features for subsumption resolution: can a clause of
+/// features `d` subsume one of features `c` with one literal complemented?
+/// That literal adds one to one bucket of literal counts (0-15) and takes
+/// one from another; the symbol counts (16-31) stay.
+fn may_cut(d: &[u8; 32], c: &[u8; 32]) -> bool {
+    let over: u32 = (0..16).map(|b| d[b].saturating_sub(c[b]) as u32).sum();
+    over <= 1 && (16..32).all(|b| d[b] <= c[b])
+}
+
 /// Does clause `d` subsume the literals `c`: does some substitution map the
 /// literals of `d` to different literals of `c`? Each literal of `d` first
 /// gets the literals of `c` it matches on its own; the search then binds the
@@ -293,35 +417,6 @@ fn subsumes_ordered(
     cands: &mut Vec<(u64, u8)>,
     steps: &mut usize,
 ) -> bool {
-    #[allow(clippy::too_many_arguments)]
-    fn go(
-        st: &Store,
-        d: &Clause,
-        c: &[Lit],
-        cands: &[(u64, u8)],
-        k: usize,
-        used: u64,
-        bind: &mut [Option<TermId>],
-        trail: &mut Vec<u32>,
-        steps: &mut usize,
-    ) -> bool {
-        let Some(&(m, j)) = cands.get(k) else { return true };
-        let da = d.lits[j as usize].0;
-        let mut free = m & !used;
-        while free != 0 {
-            let i = free.trailing_zeros() as usize;
-            free &= free - 1;
-            let mark = trail.len();
-            *steps += 1;
-            if match_atom(st, da, c[i].0, bind, trail)
-                && go(st, d, c, cands, k + 1, used | 1 << i, bind, trail, steps)
-            {
-                return true;
-            }
-            undo(bind, trail, mark);
-        }
-        false
-    }
     if d.lits.len() > c.len() || c.len() > 64 {
         return false;
     }
@@ -346,5 +441,38 @@ fn subsumes_ordered(
         cands.push((m, j as u8));
     }
     cands.sort_unstable_by_key(|&(m, _)| m.count_ones());
-    go(st, d, c, cands, 0, 0, bind, trail, steps)
+    match_rest(st, d, c, cands, 0, 0, bind, trail, steps)
+}
+
+/// The search of `subsumes_ordered`, from its `k`-th literal on: `cands`
+/// are the literals of `d` with the literals of `c` each may go to (a bit
+/// set), `used` those of `c` taken already.
+#[allow(clippy::too_many_arguments)]
+fn match_rest(
+    st: &Store,
+    d: &Clause,
+    c: &[Lit],
+    cands: &[(u64, u8)],
+    k: usize,
+    used: u64,
+    bind: &mut [Option<TermId>],
+    trail: &mut Vec<u32>,
+    steps: &mut usize,
+) -> bool {
+    let Some(&(m, j)) = cands.get(k) else { return true };
+    let da = d.lits[j as usize].0;
+    let mut free = m & !used;
+    while free != 0 {
+        let i = free.trailing_zeros() as usize;
+        free &= free - 1;
+        let mark = trail.len();
+        *steps += 1;
+        if match_atom(st, da, c[i].0, bind, trail)
+            && match_rest(st, d, c, cands, k + 1, used | 1 << i, bind, trail, steps)
+        {
+            return true;
+        }
+        undo(bind, trail, mark);
+    }
+    false
 }

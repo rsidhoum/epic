@@ -45,8 +45,11 @@
 //! the input clauses wait in the queues too. Forward subsumption against
 //! the active clauses (`subsume`). Unit deletion by the active unit clauses
 //! (a literal whose complement is an instance of one goes, and the unit
-//! counts as a premise). On problems with equality, superposition and
-//! rewriting (`equality`).
+//! counts as a premise). With `fsr`, subsumption resolution, its
+//! generalization to any active clause `D`: a literal goes when `D s` lies
+//! in the new clause with that literal complemented, and `D` counts as a
+//! premise. On problems with equality, superposition and rewriting
+//! (`equality`).
 
 mod abstraction;
 mod beta;
@@ -151,6 +154,8 @@ struct Stats {
     pub unsupported: usize,
     /// Literals deleted by unit clauses.
     pub deleted_lits: usize,
+    /// Literals deleted by subsumption resolution (`fsr`).
+    pub resolved_lits: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -176,7 +181,7 @@ struct Stats {
     pub lemmas: usize,
     pub lemma_terms: usize,
     /// Time (µs) making given clauses (epsilon terms, justification), and
-    /// in forward subsumption.
+    /// in forward subsumption (and subsumption resolution).
     pub us_make: u64,
     pub us_subsume: u64,
     /// Full subsumption tests, after the prefilters.
@@ -273,6 +278,9 @@ eres:sos    set of support: every inference has a
 eres:sost   sos, where the input clauses outside
             the support infer on all their literals
 eres:axioms equality by its axioms
+eres:fsr    subsumption resolution: a literal of a
+            new clause goes when an active clause
+            resolves it away
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +330,9 @@ pub struct Options {
     /// Set of support: only inferences with a premise that descends from
     /// the goal.
     pub sos: Sos,
+    /// Forward subsumption resolution: a literal of a new clause goes when
+    /// an active clause and the rest of the new clause resolve it away.
+    pub fsr: bool,
 }
 
 /// The set of support of `eres`.
@@ -353,6 +364,7 @@ impl Default for Options {
             wait: false,
             weights: Weights::default(),
             sos: Sos::Off,
+            fsr: false,
         }
     }
 }
@@ -387,6 +399,7 @@ impl Options {
             ("wait", None) => self.wait = true,
             ("sos", None) => self.sos = Sos::On,
             ("sost", None) => self.sos = Sos::Total,
+            ("fsr", None) => self.fsr = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -492,6 +505,32 @@ fn lit_weight(st: &Store, a: AtomId) -> u32 {
 
 fn clause_weight(st: &Store, lits: &[Lit]) -> u32 {
     lits.iter().fold(0u32, |w, &(a, _)| w.saturating_add(lit_weight(st, a)))
+}
+
+/// Renumber the variables of a derived clause after some of its literals
+/// went: those left in `lits` in order, the others (in `pv` only) for
+/// `bot`. Their number.
+fn renumber(st: &mut Store, lits: &mut [Lit], pv: &mut [(u32, Box<[TermId]>)]) -> u32 {
+    let mut order: Vec<u32> = Vec::new();
+    for &(a, _) in lits.iter() {
+        for &t in st.atoms[a as usize].args.clone().iter() {
+            vars_of(st, t, &mut order);
+        }
+    }
+    let n = order.len() as u32;
+    let rho: FxHashMap<u32, TermId> = order.iter().enumerate().map(|(i, &v)| (v, st.var(i as u32))).collect();
+    let extra = st.var(n);
+    let env = |v: u32| Some(rho.get(&v).copied().unwrap_or(extra));
+    let mut m = FxHashMap::default();
+    for l in lits.iter_mut() {
+        l.0 = st.subst_atom(l.0, &env, &mut m);
+    }
+    for (_, vals) in pv.iter_mut() {
+        for t in vals.iter_mut() {
+            *t = st.subst_term(*t, &env, &mut m);
+        }
+    }
+    n
 }
 
 impl Saturate for Eres {
@@ -992,32 +1031,7 @@ impl Eres {
                 None => k += 1,
             }
         }
-        let n = if deleted {
-            // renumber: the variables left in order, the others for `bot`
-            let mut order: Vec<u32> = Vec::new();
-            for &(a, _) in &lits {
-                for &t in st.atoms[a as usize].args.clone().iter() {
-                    vars_of(st, t, &mut order);
-                }
-            }
-            let n = order.len() as u32;
-            let rho: FxHashMap<u32, TermId> =
-                order.iter().enumerate().map(|(i, &v)| (v, st.var(i as u32))).collect();
-            let extra = st.var(n);
-            let env = |v: u32| Some(rho.get(&v).copied().unwrap_or(extra));
-            let mut m = FxHashMap::default();
-            for l in lits.iter_mut() {
-                l.0 = st.subst_atom(l.0, &env, &mut m);
-            }
-            for (_, vals) in pv.iter_mut() {
-                for t in vals.iter_mut() {
-                    *t = st.subst_term(*t, &env, &mut m);
-                }
-            }
-            n
-        } else {
-            n0
-        };
+        let mut n = if deleted { renumber(st, &mut lits, &mut pv) } else { n0 };
         if lits.is_empty() {
             self.refute(st, pv);
             return;
@@ -1038,6 +1052,23 @@ impl Eres {
         if subsumed {
             self.stats.subsumed += 1;
             return;
+        }
+        // forward subsumption resolution: a literal that an active clause
+        // resolves away goes, and that clause is a premise; after forward
+        // subsumption, as a clause not subsumed has no part subsumed
+        if self.opts.fsr {
+            let t0 = Instant::now();
+            let mut cut = false;
+            while let Some((k, m)) = self.resolved_literal(st, &lits) {
+                lits.remove(k);
+                pv.push(m);
+                cut = true;
+                self.stats.resolved_lits += 1;
+            }
+            if cut {
+                n = renumber(st, &mut lits, &mut pv);
+            }
+            self.stats.us_subsume += t0.elapsed().as_micros() as u64;
         }
         let guesses = pv.iter().map(|p| self.clauses[p.0 as usize].guesses).max().unwrap_or(0);
         let guesses = guesses + self.guess as u32;

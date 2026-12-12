@@ -75,6 +75,7 @@ clauses.p                    Unsatisfiable        --strategies eres
 drinker.p                    Theorem              --strategies eres
 factor.p                     Unsatisfiable        --strategies eres
 unitdel.p                    Unsatisfiable        --strategies eres
+fsr.p                        Unsatisfiable        --strategies eres:fsr
 factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel
