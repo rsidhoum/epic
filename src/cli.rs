@@ -12,6 +12,11 @@ FILE is a TPTP problem: FOF or CNF, which may have epsilon terms @+[X] : F,
 or THF without type variables.
 
   -t, --time SECONDS    time limit (default 300; 0: none)
+      --soft-time SECONDS
+                        the searches stop then (default: at 95% of the
+                        time limit), so that the check and the printing
+                        of a proof found late end before the limit; the
+                        check itself stops at 95% of it
       --tptp-root DIR   where include() files are looked up (also $TPTP)
       --no-proof        do not print the proof
       --no-certify      do not check the proof
@@ -121,6 +126,8 @@ pub struct Args {
     pub file: PathBuf,
     /// Seconds; 0: no limit.
     pub time: f64,
+    /// Seconds: when the searches stop, if before 95% of `time`.
+    pub soft_time: Option<f64>,
     pub root: Option<PathBuf>,
     pub proof: bool,
     pub certify: bool,
@@ -175,6 +182,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut a = Args {
         file: PathBuf::new(),
         time: 300.0,
+        soft_time: None,
         root: None,
         proof: true,
         certify: true,
@@ -218,6 +226,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "-t" | "--time" => a.time = parse_value(&arg, &value()?)?,
+            "--soft-time" => a.soft_time = Some(parse_value(&arg, &value()?)?),
             "--tptp-root" => a.root = Some(PathBuf::from(value()?)),
             "--no-proof" => a.proof = false,
             "--no-certify" => a.certify = false,
@@ -248,6 +257,9 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     a.file = file.ok_or("no file")?;
     if !(a.time >= 0.0 && a.time.is_finite()) {
         return Err("the time limit must not be negative".into());
+    }
+    if a.soft_time.is_some_and(|s| !(s >= 0.0 && s.is_finite())) {
+        return Err("the soft time limit must not be negative".into());
     }
     let mut rules = match table {
         Some(file) => schedule::read(Path::new(&file))?,

@@ -46,7 +46,11 @@ pub fn watchdog(name: String, limit: Duration) {
 pub struct Run<'a> {
     pub args: &'a Args,
     pub problem: &'a Problem,
+    /// For the searches: they stop at its deadline, the soft time limit.
     pub config: &'a Config,
+    /// For the proofs: made and checked until its deadline, after the
+    /// searches' when a soft time limit is set.
+    pub check: &'a Config,
     pub start: Instant,
 }
 
@@ -59,7 +63,7 @@ struct Answer {
     hints: Vec<Vec<Lit>>,
 }
 
-impl Run<'_> {
+impl<'r> Run<'r> {
     /// Runs the strategies, each on its own copy of the store, strategy k on
     /// thread k mod cores; the exit code. A list with times is a schedule:
     /// see `run_in_turn`.
@@ -189,8 +193,6 @@ impl Run<'_> {
                         break;
                     }
                     Step::Done(outcome) => {
-                        // the proof is made in the time of the run
-                        search.refutation().config = self.config;
                         self.finish(number, &strategy, &mut *search, outcome);
                         return; // another strategy reports
                     }
@@ -207,10 +209,15 @@ impl Run<'_> {
         strategy: &Strategy,
         search: &mut (dyn Search<'a> + 'a),
         outcome: Outcome,
-    ) {
+    ) where
+        'r: 'a,
+    {
         if outcome == Outcome::Proved {
             PROVED.store(true, Ordering::SeqCst);
         }
+        // the proof is made in the time of the run, not of the search or
+        // its slice
+        search.refutation().config = self.check;
         let answer = self.answer(search, outcome);
         // end the process at once: freeing the searches can take longer
         // than the margin left before the time limit

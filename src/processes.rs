@@ -49,6 +49,7 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
     };
     let turns = Turns::new(&args.strategies, args.repeat);
     let end = (args.time > 0.0).then(|| start + Duration::from_secs_f64(args.time).saturating_sub(LAST));
+    let soft = args.soft_time.map(|s| start + Duration::from_secs_f64(s));
     let (tx, rx) = mpsc::channel::<(usize, Vec<u8>)>();
     let mut running: Vec<Running> = Vec::new();
     // how each child ended, for -v
@@ -60,15 +61,18 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
             && !out_of_time
             && let Turn::Run(number, strategy) = turns.turn()
         {
-            let left = end.map(|e| e.saturating_duration_since(Instant::now()));
+            let now = Instant::now();
+            let left = end.map(|e| e.saturating_duration_since(now));
             let slice = strategy.time().filter(|&t| left.is_none_or(|l| t < l));
             let time = slice.or(left);
-            if time.is_some_and(|t| t < SHORTEST) {
+            // the searches stop at the soft limit, the checks later
+            let soft = soft.map(|s| s.saturating_duration_since(now)).filter(|&s| time.is_none_or(|t| s < t));
+            if time.into_iter().chain(soft).any(|t| t < SHORTEST) {
                 turns.stopped(number, false);
                 out_of_time = true;
                 continue;
             }
-            let mut child = match spawn(&exe, args, &strategy, time) {
+            let mut child = match spawn(&exe, args, &strategy, time, soft) {
                 Ok(child) => child,
                 Err(e) => {
                     eprintln!("epic: cannot start a process: {e}");
@@ -147,10 +151,19 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
 }
 
 /// Starts a child that runs `strategy` for `time` (none: no limit), its
-/// output on a pipe.
-fn spawn(exe: &Path, args: &Args, strategy: &Strategy, time: Option<Duration>) -> std::io::Result<Child> {
+/// search for `soft` if given, its output on a pipe.
+fn spawn(
+    exe: &Path,
+    args: &Args,
+    strategy: &Strategy,
+    time: Option<Duration>,
+    soft: Option<Duration>,
+) -> std::io::Result<Child> {
     let mut c = Command::new(exe);
     c.arg("-t").arg(time.map_or(0.0, |t| t.as_secs_f64()).to_string());
+    if let Some(soft) = soft {
+        c.arg("--soft-time").arg(soft.as_secs_f64().to_string());
+    }
     c.arg("-s").arg(strategy.with_time(None).to_string());
     c.args(["--cores", "1"]);
     if let Some(root) = &args.root {

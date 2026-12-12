@@ -437,3 +437,8 @@ ho-choice.p                  Theorem              --processes --shuffle 5
 # killed, eres:head:depth:a7 proves it)
 principia.p                  GaveUp               --strategies eres,eres:head:depth:a7 --memory-limit 1
 principia.p                  Unsatisfiable        --strategies eres,eres:head:depth:a7 --memory-limit 30 --processes --cores 1
+# --soft-time: the searches stop at 0.5 s (not at 95% of the 20 s), a
+# proof found before is checked until 95% of the limit
+principia.p                  Timeout              --strategies eres --soft-time 0.5
+principia.p                  Timeout              --strategies eres --soft-time 0.5 --processes
+principia.p                  Unsatisfiable        --strategies eres@0.2,eres:head:depth:a7 --soft-time 5 --cores 1

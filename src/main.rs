@@ -121,14 +121,14 @@ fn prove(mut args: Args) -> ExitCode {
             }
         }
     }
-    let config = Config {
-        // the search aims to stop at 95% of the limit; the watchdog enforces it
-        deadline: limited.then(|| start + Duration::from_secs_f64(args.time * 0.95)),
-        certify: args.certify,
-        minimize: args.proof,
-        trace: args.trace,
-    };
-    run::Run { args: &args, problem: &problem, config: &config, start }.run(st).into()
+    // a proof is made and checked until 95% of the limit; the watchdog
+    // enforces the limit
+    let hard = limited.then(|| start + Duration::from_secs_f64(args.time * 0.95));
+    // the search stops then too, or at the soft limit
+    let soft = args.soft_time.map(|s| start + Duration::from_secs_f64(s));
+    let check = Config { deadline: hard, certify: args.certify, minimize: args.proof, trace: args.trace };
+    let config = Config { deadline: soft.into_iter().chain(hard).min(), ..check.clone() };
+    run::Run { args: &args, problem: &problem, config: &config, check: &check, start }.run(st).into()
 }
 
 /// Reports a problem that cannot be read.
