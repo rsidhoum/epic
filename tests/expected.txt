@@ -379,3 +379,4 @@ nores.p                      Unsatisfiable        --strategies eres:urr:nores
 nores.p                      Unsatisfiable        --strategies eres:axioms:urr:nores
 nores.p                      GaveUp               --strategies eres:nores
 group.p                      Unsatisfiable        --strategies eres:nores
+dismatching.p                Unsatisfiable        --strategies fifo:dism,cost:dism

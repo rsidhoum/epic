@@ -120,8 +120,8 @@ impl Strategy {
     pub fn parse(name: &str) -> Option<Self> {
         let (base, settings) = name.split_once(':').map_or((name, None), |(b, s)| (b, Some(s)));
         let mut kind = match base {
-            "fifo" => Kind::InstGen(instgen::Settings { cheapest_first: false, axioms: false }),
-            "cost" => Kind::InstGen(instgen::Settings { cheapest_first: true, axioms: false }),
+            "fifo" => Kind::InstGen(instgen::Settings::default()),
+            "cost" => Kind::InstGen(instgen::Settings { cheapest_first: true, ..Default::default() }),
             "unit" => Kind::Unit(unit::Options::default()),
             "eres" => Kind::Eres(eres::Options::default()),
             _ => return None,
@@ -173,7 +173,11 @@ impl Strategy {
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, s.axioms, self.lambdas, self.noext, self.selection);
                 self.count(problem, &using, &mut r.stats);
-                let options = instgen::Options { cheapest_first: s.cheapest_first, ..options };
+                let options = instgen::Options {
+                    cheapest_first: s.cheapest_first,
+                    dismatching: s.dismatching,
+                    ..options
+                };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
             Kind::Unit(o) => {

@@ -1,10 +1,16 @@
 //! Conflicts: selected literals of opposite sign that unify. Each asks for
 //! a more specific instance.
+//!
+//! An instance is made once. With dismatching constraints (`dism`, as
+//! iProver's), an instance is not made either from an instance that made
+//! a more general one before: that one covers it, and its own conflicts
+//! ask for it if need be.
 
 use super::InstGen;
 use super::lambda::GUESS;
 use super::schema::Key;
 use crate::index::fingerprint::{self, Index};
+use crate::index::pdtree::PDTree;
 use crate::store::{AtomId, Store, TermId};
 use crate::unify::Unifier;
 use rustc_hash::FxHashMap;
@@ -85,7 +91,28 @@ impl InstGen<'_> {
         if self.inst_keys.contains(&key) {
             return None;
         }
+        if self.opts.dismatching && self.dismatched(i, &key) {
+            self.stats.dismatched += 1;
+            return None;
+        }
         Some(key)
+    }
+
+    /// With dismatching constraints: is `key`, asked for by instance `i`, an
+    /// instance of one that `i` asked for before? Each instance carries the
+    /// constraint that it is not one of those: their own instances belong
+    /// to them, and a conflict of `i` that asks for one is left to the
+    /// instance that covers it. Otherwise the constraint of `i` gets `key`.
+    fn dismatched(&mut self, i: usize, key: &Key) -> bool {
+        let (si, theta) = (key.0, &key.1);
+        let made = self.made.entry(si).or_insert_with(PDTree::new);
+        let from = &self.made_from;
+        if made.any_generalization(self.r.st, theta, &mut |x| from[x as usize] == i as u32) {
+            return true;
+        }
+        made.insert(self.r.st, theta, self.made_from.len() as u32);
+        self.made_from.push(i as u32);
+        false
     }
 
     pub(super) fn atom_cost(&self, a: AtomId) -> u32 {

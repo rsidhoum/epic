@@ -47,6 +47,7 @@ mod schema;
 mod shape;
 
 use crate::index::fingerprint::Index;
+use crate::index::pdtree::PDTree;
 use crate::problem::{Problem, Using};
 use crate::refutation::{Pair, Refutation};
 use crate::store::{AtomId, FId, FNode, TermId};
@@ -71,29 +72,40 @@ pub struct Options {
     /// Expand queued literals cheapest first (alternating with the oldest,
     /// as for conflicts), instead of in the order they were selected.
     pub cheapest_first: bool,
+    /// Dismatching constraints: an instance made from another blocks its
+    /// own instances there (see `conflict`).
+    pub dismatching: bool,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
 pub const SETTINGS: &str = "\
 fifo:axioms, cost:axioms
             equality by its axioms
+fifo:dism, cost:dism
+            dismatching constraints: an instance
+            made from another blocks the instances
+            of itself that a later conflict of the
+            other one asks for
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     /// `cost`: see `Options::cheapest_first`.
     pub cheapest_first: bool,
     /// Reason about equality with its axioms, not natively.
     pub axioms: bool,
+    /// See `Options::dismatching`.
+    pub dismatching: bool,
 }
 
 impl Settings {
-    /// Reads a setting of the strategy string (`axioms`); false if it is
-    /// not one of `fifo` and `cost`.
+    /// Reads a setting of the strategy string (`axioms`, `dism`); false if
+    /// it is not one of `fifo` and `cost`.
     pub fn set(&mut self, s: &str) -> bool {
         match s {
             "axioms" => self.axioms = true,
+            "dism" => self.dismatching = true,
             _ => return false,
         }
         true
@@ -105,6 +117,8 @@ struct Stats {
     scanned: usize,
     specialized: usize,
     unifications: usize,
+    /// Instances that a dismatching constraint blocked.
+    dismatched: usize,
 }
 
 pub struct InstGen<'a> {
@@ -128,6 +142,11 @@ pub struct InstGen<'a> {
     schemas: Vec<Schema>,
     insts: Vec<Inst>,
     inst_keys: FxHashSet<Key>,
+    /// With dismatching constraints: per schema, the instances made from
+    /// conflicts, numbered in `made_from`, which holds the instance each
+    /// was made from.
+    made: FxHashMap<u32, PDTree>,
+    made_from: Vec<u32>,
     /// Nested terms of a schema at its root: generic elements.
     default_chain: FxHashSet<TermId>,
     seen_terms: FxHashSet<TermId>,
@@ -241,6 +260,8 @@ impl<'a> InstGen<'a> {
             schemas: Vec::new(),
             insts: Vec::new(),
             inst_keys: FxHashSet::default(),
+            made: FxHashMap::default(),
+            made_from: Vec::new(),
             default_chain: FxHashSet::default(),
             seen_terms: FxHashSet::default(),
             initial: true,

@@ -141,7 +141,13 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         higher_order: Vec::new(),
         shares: Vec::new(),
         cores: 0,
-        instgen: instgen::Options { batch: 2048, max_weight: 400, age_ratio: 1, cheapest_first: false },
+        instgen: instgen::Options {
+            batch: 2048,
+            max_weight: 400,
+            age_ratio: 1,
+            cheapest_first: false,
+            dismatching: false,
+        },
     };
     let mut file = None;
     let mut strategies = "default".to_string();
