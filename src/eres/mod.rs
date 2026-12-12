@@ -280,6 +280,8 @@ eres:q=PLAN queues of given clauses, in place of aN
 eres:seedN  the seed of rnd and rq (0)
 eres:rq     the queue of each pick is drawn at
             random, with the odds of its picks
+eres:actN   stop (give up) when N clauses have been
+            given, after the input clauses
 eres:fwN    in the weight w of the queues, function
             and predicate symbols weigh N (1)
 eres:vwN    variables weigh N in w (1)
@@ -360,6 +362,10 @@ pub struct Options {
     pub seed: u32,
     /// The queue of each pick is drawn at random (`Plan::random`).
     pub rq: bool,
+    /// Stop when this many clauses have been given (0: never), after the
+    /// input clauses: a bound on the search that does not depend on the
+    /// speed of the machine.
+    pub act: u32,
     /// The input clauses (but the definitions of a higher-order problem)
     /// wait in the queues, instead of being given before any other, as in
     /// Vampire and E.
@@ -415,6 +421,7 @@ impl Default for Options {
             plan: None,
             seed: 0,
             rq: false,
+            act: 0,
             wait: false,
             weights: Weights::default(),
             sos: Sos::Off,
@@ -457,6 +464,7 @@ impl Options {
             ("wait", None) => self.wait = true,
             ("seed", Some(n)) => self.seed = n,
             ("rq", None) => self.rq = true,
+            ("act", Some(n)) => self.act = n,
             ("sos", None) => self.sos = Sos::On,
             ("sost", None) => self.sos = Sos::Total,
             ("fsr", None) => self.fsr = true,

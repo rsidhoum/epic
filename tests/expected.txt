@@ -206,6 +206,12 @@ cd.p                         Unsatisfiable        --strategies eres:seed7:q=1age
 planning.p                   Unsatisfiable        --strategies eres:wait:rq:seed5
 cd.p                         Unsatisfiable        --strategies unit:seed3:q=1rnd/3w
 group.p                      Unsatisfiable        --strategies unit:rq:seed1
+# a bound on the clauses (facts) given: the search gives up when it is
+# reached; lrs.p takes 28 given clauses with eres, 22 facts with unit
+lrs.p                        GaveUp               --strategies eres:act27
+lrs.p                        Unsatisfiable        --strategies eres:act28
+lrs.p                        GaveUp               --strategies unit:act21
+lrs.p                        Unsatisfiable        --strategies unit:act22
 # set of support in unit: with unit:neg it chains backward from the goal;
 # plain unit never uses the goal before the last step
 goal.p                       Theorem              --strategies unit:neg:sos

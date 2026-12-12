@@ -76,8 +76,12 @@ impl Units {
         1 + facts.chain(eqs).map(|f| self.facts[f as usize].depth).max().unwrap_or(0)
     }
 
-    /// The recipe of the next given fact.
+    /// The recipe of the next given fact; none once `act` facts have
+    /// been given.
     pub(super) fn pick(&mut self) -> Option<u32> {
+        if self.opts.act != 0 && self.stats.given >= self.opts.act as usize {
+            return None;
+        }
         let taken = &mut self.taken;
         self.queues.pick(|r| !std::mem::replace(&mut taken[r as usize], true))
     }
@@ -91,6 +95,13 @@ mod tests {
     fn options(settings: &str) -> Option<Options> {
         let mut o = Options::default();
         settings.split(':').all(|s| o.set(s)).then_some(o)
+    }
+
+    #[test]
+    fn limits_are_read() {
+        assert_eq!(options("neg").unwrap().act, 0);
+        assert_eq!(options("neg:act30").unwrap().act, 30);
+        assert!(options("act").is_none());
     }
 
     #[test]

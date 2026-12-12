@@ -176,6 +176,8 @@ unit:fwN    the weight w of the queues, as eres:fwN;
 unit:seedN  the seed of rnd and rq, as eres:seedN
 unit:rq     the queue of each pick is drawn, as
             eres:rq
+unit:actN   stop (give up) when N facts have been
+            given, after the input facts
 unit:neg    derive negative facts too
 unit:sos    set of support, as eres:sos, for the
             unit-resulting steps (not superposition);
@@ -201,6 +203,9 @@ pub struct Options {
     pub seed: u32,
     /// The queue of each pick is drawn at random (`Plan::random`).
     pub rq: bool,
+    /// Stop when this many facts have been given (0: never), after the
+    /// input facts.
+    pub act: u32,
     /// The parameters of the weight `w` of the queues.
     pub weights: Weights,
     /// Set of support: only the unit-resulting steps that use a fact or
@@ -219,6 +224,7 @@ impl Default for Options {
             plan: None,
             seed: 0,
             rq: false,
+            act: 0,
             weights: Weights::default(),
             sos: false,
         }
@@ -246,6 +252,7 @@ impl Options {
             ("sos", None) => self.sos = true,
             ("seed", Some(n)) => self.seed = n,
             ("rq", None) => self.rq = true,
+            ("act", Some(n)) => self.act = n,
             ("w", Some(n)) => self.max_weight = n,
             ("r", Some(n)) if self.plan.is_none() => self.ratio = Some(n as usize),
             ("v", Some(n)) => self.max_vars = n,

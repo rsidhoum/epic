@@ -81,12 +81,15 @@ impl Eres {
     }
 
     /// The next given clause: the input clauses left first, then the
-    /// queues in turn.
+    /// queues in turn; none once `act` clauses have been given.
     pub(super) fn pick(&mut self) -> Option<u32> {
         while let Some(c) = self.inputs_left.pop_front() {
             if !self.clauses[c as usize].active {
                 return Some(c);
             }
+        }
+        if self.opts.act != 0 && self.stats.given >= self.opts.act as usize {
+            return None;
         }
         let clauses = &self.clauses;
         self.queues.pick(|c| !clauses[c as usize].active)
@@ -132,6 +135,13 @@ mod tests {
         let p = options("seed3:a2").unwrap().plan();
         assert_eq!(p, Plan { seed: 3, ..Plan::eres(2, false) });
         assert!(options("seed").is_none());
+    }
+
+    #[test]
+    fn limits_are_read() {
+        assert_eq!(options("nosel").unwrap().act, 0);
+        assert_eq!(options("act30:nosel").unwrap().act, 30);
+        assert!(options("act").is_none());
     }
 
     #[test]
