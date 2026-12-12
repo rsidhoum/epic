@@ -23,6 +23,7 @@ mod queues;
 mod refutation;
 mod rewrite;
 mod run;
+mod sine;
 mod store;
 mod strategy;
 mod subsume;

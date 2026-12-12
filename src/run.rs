@@ -125,7 +125,8 @@ impl Run<'_> {
         let statistics = format!(
             "% search: {statistics}\n\
              % stats: rounds {} instances {} core {} types {} atoms {} clauses {} terms {} checked {}\n\
-             % time(ms): total {} sat {} certify {}",
+             % time(ms): total {} sat {} certify {}\n\
+             % inputs: kept {} of {}",
             r.stats.rounds,
             r.instances(),
             proof.as_ref().map_or(0, |p| p.core.len()),
@@ -137,6 +138,8 @@ impl Run<'_> {
             self.start.elapsed().as_millis(),
             r.stats.sat_ms,
             r.stats.certify_ms,
+            r.stats.kept,
+            self.problem.inputs.len(),
         );
         Answer { outcome, proof, statistics }
     }

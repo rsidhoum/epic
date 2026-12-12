@@ -1,6 +1,7 @@
 //! A problem, loaded and translated.
 
 use crate::hol::{self, DEFINITIONS, EXTENSIONALITY, Head, Sorts, TEMPLATES};
+use crate::sine::{self, Symbols, UNREACHED};
 use crate::store::Store;
 use crate::tptp::{self, Loader, Role, Statement};
 use crate::translate::{self, Input, Lifted};
@@ -15,13 +16,16 @@ pub struct Problem {
     pub inputs: Vec<Input>,
     /// The types of the symbols of a higher-order problem.
     pub sorts: Option<Sorts>,
+    /// The symbols of the statements, for the axiom selection.
+    symbols: Symbols,
 }
 
 /// What a strategy uses of a problem.
 pub struct Using<'a> {
     /// Equality is native: its axioms are left out.
     pub native: bool,
-    /// Per input formula, is it left out?
+    /// Per input formula, is it left out (native equality, settings,
+    /// axiom selection)?
     pub left_out: Vec<bool>,
     /// Per input formula, is it the goal: the negated conjecture, or a
     /// negated conjecture clause?
@@ -29,6 +33,13 @@ pub struct Using<'a> {
     /// In a higher-order problem, the types of its symbols; per input
     /// formula, what it defines.
     pub higher: Option<(&'a Sorts, Vec<Option<Head>>)>,
+}
+
+impl Using<'_> {
+    /// The number of input formulas used.
+    pub fn kept(&self) -> usize {
+        self.left_out.iter().filter(|&&x| !x).count()
+    }
 }
 
 /// Why a problem cannot be read: the SZS status and a message.
@@ -71,7 +82,8 @@ impl Problem {
         }
         let inputs = translate::translate(st, &statements, sorts.as_ref())
             .map_err(|message| Rejected { status: "Inappropriate", message })?;
-        Ok(Problem { name, statements, inputs, sorts })
+        let symbols = Symbols::new(&statements);
+        Ok(Problem { name, statements, inputs, sorts, symbols })
     }
 
     pub fn has_conjecture(&self) -> bool {
@@ -80,19 +92,30 @@ impl Problem {
 
     /// What a strategy uses of the problem: equality natively (unless
     /// `axioms`); of a higher-order problem the lambda templates if
-    /// `lambdas`, and no extensionality if `noext`.
-    pub fn using(&self, st: &Store, axioms: bool, lambdas: bool, noext: bool) -> Using<'_> {
+    /// `lambdas`, and no extensionality if `noext`; only the axioms that
+    /// the selection `sine` takes, if any.
+    pub fn using(
+        &self,
+        st: &Store,
+        axioms: bool,
+        lambdas: bool,
+        noext: bool,
+        sine: Option<sine::Settings>,
+    ) -> Using<'_> {
         let eq = |s: &Statement| &*s.file == tptp::EQUALITY_AXIOMS;
         // equality stays a predicate if the problem has none, or if it has
         // epsilon terms, which equality does not see through
         let native = !axioms && !st.per_occurrence && self.statements.iter().any(eq);
-        let left_out = |s: &Statement| {
+        let selected = sine.map(|s| self.symbols.levels(&s));
+        let left_out = |k: usize| {
+            let s = &self.statements[k];
             // (the inequality of distinct objects is no theorem)
             native && eq(s) && !s.name.starts_with("epic_equality_distinct")
                 || !lambdas && &*s.file == TEMPLATES
                 || noext && &*s.file == EXTENSIONALITY
+                || selected.as_ref().is_some_and(|l| l.get(k) == Some(&UNREACHED))
         };
-        let all = |i: &Input| i.sources.iter().all(|&k| left_out(&self.statements[k]));
+        let all = |i: &Input| i.sources.iter().all(|&k| left_out(k));
         let higher = self.sorts.as_ref().map(|sorts| {
             let definition = |i: &Input| {
                 let s = &self.statements[i.sources[0]];
@@ -113,7 +136,8 @@ impl Problem {
         let (mut statements, mut inputs) = (self.statements.clone(), self.inputs.clone());
         statements.extend(defined.iter().map(|d| d.0.clone()));
         inputs.extend(defined.iter().map(|d| d.1.clone()));
-        Some(Problem { name: self.name.clone(), statements, inputs, sorts: None })
+        let symbols = self.symbols.clone();
+        Some(Problem { name: self.name.clone(), statements, inputs, sorts: None, symbols })
     }
 
     /// The formulas with their epsilon terms of universal force read as

@@ -206,3 +206,13 @@ goal.p                       Theorem              --strategies unit:neg:sos
 goal.p                       GaveUp               --strategies unit:sos
 cd.p                         Unsatisfiable        --strategies unit:neg:sos
 nonunit.p                    GaveUp               --strategies unit:neg:sos
+# axiom selection: the left-out axioms are missed, which only gives up
+sine.p                       Theorem              --strategies eres:sine
+sine.p                       GaveUp               --strategies eres:sd1
+sine.p                       Theorem              --strategies eres:sine:sd2
+sine-tolerance.p             GaveUp               --strategies fifo:sine,cost:sine,unit:sine,eres:sine
+sine-tolerance.p             Theorem              --strategies eres:sine30
+sine-tolerance.p             Theorem              --strategies fifo:sine30
+sine-tolerance.p             Theorem              --strategies unit:sine:sg4
+equality.p                   Theorem              --strategies eres:axioms:sine
+ho-choice.p                  Theorem              --strategies fifo:lam:sine

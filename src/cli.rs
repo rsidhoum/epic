@@ -28,7 +28,16 @@ Strategies:
                           unit        unit-resulting epsilon resolution
                           eres        epsilon resolution
                         with settings, as unit:neg:w48 or eres:nosel:
-{settings}                        in higher-order problems also:
+{settings}                          NAME:sine   keep only the axioms reached from
+                                      the conjecture through rare
+                                      symbols (SInE)
+                          NAME:sineN  the same; a symbol at most N/10
+                                      times as common as the rarest of
+                                      an axiom reaches it (sine15)
+                          NAME:sdN    the same, in at most N rounds
+                          NAME:sgN    the same; a symbol in at most N
+                                      axioms reaches all of them
+                        in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality
                           eres:pattern

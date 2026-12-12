@@ -7,6 +7,7 @@ use crate::hol::Lambda;
 use crate::instgen::{self, InstGen};
 use crate::problem::Problem;
 use crate::refutation::{Config, Pair, Refutation};
+use crate::sine;
 use crate::store::Store;
 use crate::unit::{self, Units};
 use std::fmt;
@@ -83,6 +84,9 @@ pub struct Strategy {
     lambdas: bool,
     /// Leave its extensionality axioms out (`noext`).
     noext: bool,
+    /// Leave out the axioms that the selection does not take (`sine`,
+    /// `sine15`, `sd2`, `sg5`).
+    sine: Option<sine::Settings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +120,7 @@ impl Strategy {
             _ => return None,
         };
         let (mut lambdas, mut noext) = (false, false);
+        let (mut selection, mut select) = (sine::Settings::default(), false);
         // each search reads its own settings
         for s in settings.into_iter().flat_map(|s| s.split(':')) {
             let known = match s {
@@ -125,6 +130,10 @@ impl Strategy {
                 }
                 "noext" => {
                     noext = true;
+                    true
+                }
+                _ if selection.set(s) => {
+                    select = true;
                     true
                 }
                 _ => match &mut kind {
@@ -137,7 +146,8 @@ impl Strategy {
                 return None;
             }
         }
-        Some(Strategy { name: name.to_string(), kind, lambdas, noext })
+        let sine = select.then_some(selection);
+        Some(Strategy { name: name.to_string(), kind, lambdas, noext, sine })
     }
 
     /// Start the strategy; `None` if it does not apply to the problem.
@@ -150,22 +160,25 @@ impl Strategy {
     ) -> Option<Box<dyn Search<'a> + 'a>> {
         match self.kind {
             Kind::InstGen(s) => {
-                let r = Refutation::new(st, problem, config);
-                let using = problem.using(r.st, s.axioms, self.lambdas, self.noext);
+                let mut r = Refutation::new(st, problem, config);
+                let using = problem.using(r.st, s.axioms, self.lambdas, self.noext, self.sine);
+                r.stats.kept = using.kept();
                 let options = instgen::Options { cheapest_first: s.cheapest_first, ..options };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
             Kind::Unit(o) => {
                 let lifted = problem.lift(st)?;
-                let r = Refutation::new(st, problem, config);
-                let using = problem.using(r.st, o.axioms, self.lambdas, self.noext);
+                let mut r = Refutation::new(st, problem, config);
+                let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.sine);
+                r.stats.kept = using.kept();
                 let units = Units::new(r.st, &lifted, r.bot, o, &using);
                 Some(Box::new(Saturation::new(r, units)))
             }
             Kind::Eres(o) => {
                 let lifted = problem.lift(st)?;
-                let r = Refutation::new(st, problem, config);
-                let using = problem.using(r.st, o.axioms, self.lambdas, self.noext);
+                let mut r = Refutation::new(st, problem, config);
+                let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.sine);
+                r.stats.kept = using.kept();
                 let eres = Eres::new(r.st, &lifted, r.bot, o, &using);
                 Some(Box::new(Saturation::new(r, eres)))
             }

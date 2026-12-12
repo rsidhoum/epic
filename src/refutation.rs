@@ -87,6 +87,9 @@ pub struct Proof {
 
 #[derive(Default)]
 pub struct Stats {
+    /// The input formulas the search uses (some are left out by the axiom
+    /// selection, or by native equality).
+    pub kept: usize,
     pub rounds: usize,
     pub sat_ms: u128,
     pub certify_ms: u128,
