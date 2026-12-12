@@ -332,7 +332,7 @@ impl<'r> Run<'r> {
         }
         if let (Some((_, _, st)), Some(proof), true) = (winner, &answer.proof, self.args.proof) {
             let problem = self.problem.with(&proof.defined);
-            proof::print(st, problem.as_ref().unwrap_or(self.problem), proof);
+            proof::print(st, problem.as_ref().unwrap_or(self.problem), proof, self.args.proof_graph);
         }
         if let (Some((_, _, st)), Some(model), true) = (winner, &answer.model, self.args.proof) {
             proof::print_model(st, self.problem, model.structure());

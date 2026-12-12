@@ -522,8 +522,9 @@ impl<'a> Printer<'a> {
     }
 }
 
-/// Print the proof between the SZS output lines.
-pub fn print(st: &Store, problem: &Problem, proof: &Proof) {
+/// Print the proof between the SZS output lines; with `graph`, then also
+/// as a DOT graph.
+pub fn print(st: &Store, problem: &Problem, proof: &Proof, graph: bool) {
     let Problem { name, statements: stmts, inputs, .. } = problem;
     // names the problem does not use
     let mut syms = symbol_names(st);
@@ -601,6 +602,49 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof) {
         ),
     }
     println!("% SZS output end Proof for {}", name);
+    if graph {
+        print_graph(&p.recs, &order, &names);
+    }
+}
+
+/// The records of a proof as a DOT graph: a node for each, with its name
+/// and how it was made (the role of a formula of the problem), and an edge
+/// from each of its parents.
+fn print_graph(recs: &[Rec], order: &[usize], names: &[String]) {
+    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    println!("digraph proof {{");
+    println!("  node [shape=box];");
+    for &r in order {
+        let rec = &recs[r];
+        let how = match &rec.source {
+            Source::Fixed(s) if s.starts_with("file(") => rec.role,
+            Source::Fixed(s) => introduced(s),
+            Source::Inference(rule, _) => rule,
+        };
+        let name = quote(&names[r]);
+        println!("  \"{name}\" [label=\"{name}\\n{}\"];", quote(how));
+        for &q in &rec.parents {
+            println!("  \"{}\" -> \"{name}\";", quote(&names[q]));
+        }
+    }
+    println!("}}");
+}
+
+/// What a source `introduced(what,..)` introduces: `tautology`,
+/// `definition`, `theory(equality)`.
+fn introduced(source: &str) -> &str {
+    let rest = source.strip_prefix("introduced(").unwrap_or(source);
+    let mut depth = 0;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return &rest[..i],
+            ')' => depth -= 1,
+            ',' if depth == 0 => return &rest[..i],
+            _ => {}
+        }
+    }
+    rest
 }
 
 /// The names of the symbols of the store, but the epsilon symbols.

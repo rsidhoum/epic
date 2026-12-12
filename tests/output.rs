@@ -1,5 +1,5 @@
 //! What εpic prints beside the status: the answers to questions and
-//! existential conjectures.
+//! existential conjectures, the proof as a graph.
 
 use std::path::Path;
 use std::process::Command;
@@ -51,4 +51,24 @@ fn answers() {
     let out = run(&["--answers", "--no-certify", "-s", "eres", "-v"], "question.p");
     assert_eq!(answer(&out), None, "{out}");
     assert!(out.contains("% no answer: the proof is not checked"), "{out}");
+}
+
+/// With --proof-graph, the proof is also printed as a DOT graph, after
+/// it: the last record, `$false`, has an edge from each of its parents.
+#[test]
+fn graph() {
+    let out = run(&["--proof-graph"], "drinker.p");
+    let end = out.find("% SZS output end Proof").expect("no proof");
+    let last = out[..end].lines().rfind(|l| l.contains(",$false,")).expect("no $false");
+    let name = last.strip_prefix("fof(").and_then(|r| r.split(',').next()).unwrap();
+    let open = last.rfind('[').unwrap();
+    let parents: Vec<&str> = last[open + 1..last.rfind(']').unwrap()].split(',').collect();
+    assert!(parents.len() > 1, "{last}");
+    let graph = &out[end..];
+    assert!(graph.contains("\ndigraph proof {\n"), "{out}");
+    for p in parents {
+        assert!(graph.contains(&format!("\n  \"{p}\" -> \"{name}\";\n")), "{p} -> {name}:\n{out}");
+    }
+    // not without the option
+    assert!(!run(&[], "drinker.p").contains("digraph"));
 }

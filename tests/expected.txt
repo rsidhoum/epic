@@ -592,3 +592,5 @@ cax.p                        Theorem
 drinker.p                    Theorem              --cax
 cax-core.p                   ContradictoryAxioms  --strategies fifo --cax
 cax-core.p                   Theorem              --strategies fifo
+# --proof-graph: the proof, then the same as a DOT graph (tests/output.rs)
+drinker.p                    Theorem              --proof-graph

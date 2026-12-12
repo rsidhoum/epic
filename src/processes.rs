@@ -185,6 +185,7 @@ fn spawn(
         (args.verbose, "-v"),
         (args.answers, "--answers"),
         (args.cax, "--cax"),
+        (args.proof_graph, "--proof-graph"),
     ];
     c.args(flags.iter().filter(|f| f.0).map(|f| f.1));
     if args.trace {

@@ -20,6 +20,9 @@ or THF without type variables.
       --tptp-root DIR   where include() files are looked up (also $TPTP)
       --no-proof        do not print the proof or the model
       --no-certify      do not check the proof
+      --proof-graph     after the proof, print it also as a graph in the
+                        DOT language: a node for each formula, an edge
+                        from each of its parents
       --answers         print the values of the variables of an
                         existential conjecture that a proof gives, checked
                         by reverse unit propagation; also read a statement
@@ -204,6 +207,8 @@ pub struct Args {
     pub root: Option<PathBuf>,
     pub proof: bool,
     pub certify: bool,
+    /// Print the proof also as a DOT graph.
+    pub proof_graph: bool,
     pub verbose: bool,
     pub trace: bool,
     pub print_tptp: bool,
@@ -275,6 +280,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         root: None,
         proof: true,
         certify: true,
+        proof_graph: false,
         verbose: false,
         trace: false,
         print_tptp: false,
@@ -323,6 +329,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--tptp-root" => a.root = Some(PathBuf::from(value()?)),
             "--no-proof" => a.proof = false,
             "--no-certify" => a.certify = false,
+            "--proof-graph" => a.proof_graph = true,
             "-v" | "--verbose" => a.verbose = true,
             "--trace" => a.trace = true,
             "--print-tptp" => a.print_tptp = true,
