@@ -34,11 +34,13 @@
 //! then in every nine picks the oldest clause once (`aN`: N times), the
 //! lightest negative clause four times, the lightest other clause four
 //! times; with `depth`, the oldest clause is the one fewest inference steps
-//! from the input, the lightest of those, as Vampire's age is.
-//! Forward subsumption against the active clauses (`subsume`). Unit
-//! deletion by the active unit clauses (a literal whose complement is an
-//! instance of one goes, and the unit counts as a premise). On problems
-//! with equality, superposition and rewriting (`equality`).
+//! from the input, the lightest of those, as Vampire's age is. Those are
+//! queues of a plan, which `q=` replaces (`crate::queues`); with `wait`,
+//! the input clauses wait in the queues too. Forward subsumption against
+//! the active clauses (`subsume`). Unit deletion by the active unit clauses
+//! (a literal whose complement is an instance of one goes, and the unit
+//! counts as a premise). On problems with equality, superposition and
+//! rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -179,6 +181,9 @@ eres:q=PLAN queues of given clauses, in place of aN
             by .; -: largest first), maybe @neg or
             @-neg: only clauses without a positive
             literal, or only the others
+eres:wait   the input clauses wait in the queues as
+            derived ones do, instead of being given
+            first
 eres:axioms equality by its axioms
 ";
 
@@ -207,6 +212,10 @@ pub struct Options {
     pub depth: bool,
     /// The queues of given clauses, if set: in place of `age` and `depth`.
     pub plan: Option<Plan>,
+    /// The input clauses (but the definitions of a higher-order problem)
+    /// wait in the queues, instead of being given before any other, as in
+    /// Vampire and E.
+    pub wait: bool,
 }
 
 impl Default for Options {
@@ -220,6 +229,7 @@ impl Default for Options {
             age: None,
             depth: false,
             plan: None,
+            wait: false,
         }
     }
 }
@@ -239,6 +249,7 @@ impl Options {
             ("depth", None) if self.plan.is_none() => self.depth = true,
             ("pattern", None) => self.pattern = true,
             ("axioms", None) => self.axioms = true,
+            ("wait", None) => self.wait = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -474,6 +485,9 @@ impl Eres {
         }
         // the definitions first
         me.inputs_left.make_contiguous().sort_by_key(|&c| !me.clauses[c as usize].definition);
+        if opts.wait {
+            me.wait_inputs();
+        }
         me
     }
 

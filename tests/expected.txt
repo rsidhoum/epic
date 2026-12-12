@@ -118,3 +118,9 @@ cd.p                         Unsatisfiable        --strategies unit:q=4w/1age
 cd.p                         Unsatisfiable        --strategies unit:neg:q=1w@-neg
 group.p                      Unsatisfiable        --strategies unit:q=1age
 queues.p                     Unsatisfiable        --strategies unit:neg:q=2w@neg/2w@-neg/1age
+# the input clauses wait in the queues: the goal, negative, is left out
+queues.p                     Unsatisfiable        --strategies eres:wait
+queues.p                     Unsatisfiable        --strategies eres:q=1w@-neg
+queues.p                     GaveUp               --strategies eres:wait:q=1w@-neg
+group.p                      Unsatisfiable        --strategies eres:wait
+ho-induction.p               Theorem              --strategies eres:pattern:wait

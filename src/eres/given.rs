@@ -18,8 +18,21 @@ impl Eres {
         }
     }
 
-    /// The next given clause: the input clauses first, then the queues in
-    /// turn.
+    /// With `wait`: the input clauses other than definitions go to the
+    /// queues, in the order of their numbers, and wait as derived clauses
+    /// do.
+    pub(super) fn wait_inputs(&mut self) {
+        for c in std::mem::take(&mut self.inputs_left) {
+            if self.clauses[c as usize].definition {
+                self.inputs_left.push_back(c);
+            } else {
+                self.enqueue(c, 0);
+            }
+        }
+    }
+
+    /// The next given clause: the input clauses left first, then the
+    /// queues in turn.
     pub(super) fn pick(&mut self) -> Option<u32> {
         while let Some(c) = self.inputs_left.pop_front() {
             if !self.clauses[c as usize].active {
