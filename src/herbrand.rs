@@ -100,32 +100,9 @@ pub struct Herbrand<'a> {
 }
 
 impl<'a> Herbrand<'a> {
-    /// The search, if the problem is first-order, without equality, without
-    /// epsilon terms of its own, without function symbols with arguments,
-    /// and its lifted inputs have no term but variables and closed terms.
+    /// The search, if it applies to the problem (see `universe`).
     pub fn new(st: &'a mut Store, problem: &'a Problem, config: &'a Config, opts: Options) -> Option<Self> {
-        if problem.sorts.is_some() || st.per_occurrence || tptp::uses_equality(&problem.statements) {
-            return None;
-        }
-        if st.syms.iter().any(|s| s.kind == SymKind::Func && s.arity > 0) {
-            return None;
-        }
-        let lifted = problem.lift(st)?;
-        let mut hu = Vec::new();
-        let mut seen = FxHashSet::default();
-        for l in &lifted {
-            for a in atoms_of(st, l.lifted) {
-                for &t in st.atoms[a as usize].args.iter() {
-                    if st.is_var(t).is_some() {
-                        continue;
-                    }
-                    if !st.is_ground(t) {
-                        return None;
-                    }
-                    crate::rewrite::subterms(st, t, &mut hu, &mut seen);
-                }
-            }
-        }
+        let mut hu = universe(st, problem)?;
         let mut r = Refutation::new(st, problem, config);
         if hu.is_empty() {
             hu.push(r.bot);
@@ -233,8 +210,39 @@ impl<'a> Search<'a> for Herbrand<'a> {
     }
 }
 
+/// HU, the closed terms of the lifted inputs (subterms included; none if
+/// they have no closed term), if the search applies to the problem: it is
+/// first-order, without equality, without epsilon terms of its own,
+/// without function symbols with arguments, and its lifted inputs have no
+/// term but variables and closed terms.
+pub fn universe(st: &mut Store, problem: &Problem) -> Option<Vec<TermId>> {
+    if problem.sorts.is_some() || st.per_occurrence || tptp::uses_equality(&problem.statements) {
+        return None;
+    }
+    if st.syms.iter().any(|s| s.kind == SymKind::Func && s.arity > 0) {
+        return None;
+    }
+    let lifted = problem.lift(st)?;
+    let mut hu = Vec::new();
+    let mut seen = FxHashSet::default();
+    for l in &lifted {
+        for a in atoms_of(st, l.lifted) {
+            for &t in st.atoms[a as usize].args.iter() {
+                if st.is_var(t).is_some() {
+                    continue;
+                }
+                if !st.is_ground(t) {
+                    return None;
+                }
+                crate::rewrite::subterms(st, t, &mut hu, &mut seen);
+            }
+        }
+    }
+    Some(hu)
+}
+
 /// The largest table of a structure.
-const MAX_TABLE: usize = 10_000_000;
+pub(crate) const MAX_TABLE: usize = 10_000_000;
 
 /// The structure that the last SAT model gives on the domain `hu`: each
 /// term is its own element (`terms`), a constant is its element, and a

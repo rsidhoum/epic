@@ -50,7 +50,12 @@
 //! schema to the active terms that no instance looks after, and tracks the
 //! activity of every term (normally only roots of blocks, nested terms of
 //! instances and targets of critical instances are tracked); only when that
-//! changes nothing is the search saturated.
+//! changes nothing is the search saturated. A saturation proves nothing;
+//! with `model`, on a problem where `herbrand` applies, two structures on
+//! the closed terms of the lifted inputs are then tried: the last model of
+//! the SAT solver (`herbrand::structure`), and the one that the selected
+//! literals give, as in Inst-Gen (`selected_structure`). The answer is
+//! satisfiable if `model::check` accepts one of them.
 
 mod conflict;
 mod equality;
@@ -60,12 +65,14 @@ mod schema;
 mod shape;
 mod subsume;
 
+use crate::herbrand;
 use crate::index::fingerprint::Index;
 use crate::index::pdtree::PDTree;
+use crate::model::{self, Checked, Structure};
 use crate::problem::{Problem, Using};
 use crate::queues::{Class, Crit, Plan, Queues};
 use crate::refutation::{Pair, Refutation};
-use crate::store::{AtomId, FId, FNode, SymId, TermId};
+use crate::store::{AtomId, FId, FNode, Store, SymId, TermId};
 use crate::strategy::{Outcome, Search, Step};
 use crate::unify::Unifier;
 use conflict::{Lit, Pending};
@@ -120,6 +127,9 @@ pub struct Options {
     /// An instance that is a tautology, or that an instance with fewer
     /// literals subsumes, is not added (see `subsume`).
     pub subsumption: bool,
+    /// Once saturated, check the structures that the last model gives
+    /// (see the head of the module).
+    pub model: bool,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
@@ -188,6 +198,13 @@ fifo:gt=G, cost:gt=G
             cmax, cmin (the constant most, or least,
             frequent in the conjecture), max, min
             (in the problem), as E's --satcheck
+fifo:model, cost:model
+            once no conflict is left, without
+            function symbols: the last SAT model,
+            then the one of the selected literals,
+            as a structure on the closed terms, is
+            a model of the problem if it passes the
+            check by evaluation
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
@@ -221,6 +238,8 @@ pub struct Settings {
     pub soft: bool,
     /// See `Options::subsumption`.
     pub subsumption: bool,
+    /// See `Options::model`.
+    pub model: bool,
 }
 
 impl Settings {
@@ -247,6 +266,7 @@ impl Settings {
             ("dism", None) => self.dismatching = true,
             ("soft", None) => self.soft = true,
             ("subs", None) => self.subsumption = true,
+            ("model", None) => self.model = true,
             ("act", Some(n)) if n > 0 => self.activity = n,
             ("learn", Some(n)) if n > 0 => self.learn = n,
             ("lf", Some(n)) if n > 0 => self.learn_factor = n,
@@ -267,6 +287,7 @@ impl Settings {
             (self.dismatching, "dism"),
             (self.soft, "soft"),
             (self.subsumption, "subs"),
+            (self.model, "model"),
         ];
         let mut out: Vec<String> = flags.iter().filter(|f| f.0).map(|f| f.1.to_string()).collect();
         let numbers = [
@@ -310,10 +331,13 @@ struct Stats {
     /// New instances left out as tautologies, or as subsumed.
     tautologies: usize,
     subsumed: usize,
+    /// With `model`: the structures checked.
+    structures: usize,
 }
 
 pub struct InstGen<'a> {
     r: Refutation<'a>,
+    problem: &'a Problem,
     opts: Options,
     /// Native equality.
     eq: Option<Equality>,
@@ -394,6 +418,24 @@ pub struct InstGen<'a> {
     /// With the simplification of new instances: the instances by their
     /// clauses.
     subsumers: Option<Subsumers>,
+    /// With `model`: the model, once checked.
+    model: Option<Checked>,
+}
+
+/// Are the closed terms `tuple` an instance of the arguments `pattern`?
+/// A term of the pattern that is no variable must be the term itself.
+fn instance_of(st: &Store, pattern: &[TermId], tuple: &[TermId]) -> bool {
+    let mut bound: Vec<(u32, TermId)> = Vec::new();
+    pattern.iter().zip(tuple).all(|(&p, &t)| match st.is_var(p) {
+        Some(v) => match bound.iter().find(|b| b.0 == v) {
+            Some(b) => b.1 == t,
+            None => {
+                bound.push((v, t));
+                true
+            }
+        },
+        None => p == t,
+    })
 }
 
 /// The rank of the worst literal of a justification (see `Criteria`).
@@ -445,6 +487,10 @@ impl<'a> Search<'a> for InstGen<'a> {
         &mut self.r
     }
 
+    fn model(&mut self) -> Option<Checked> {
+        self.model.take()
+    }
+
     fn statistics(&self) -> String {
         format!(
             "schemas {} instances {} conflicts {} {:?}",
@@ -462,9 +508,10 @@ impl<'a> Search<'a> for InstGen<'a> {
 
 impl<'a> InstGen<'a> {
     /// `lambdas`: the lambda terms of the problem are witnesses.
-    pub fn new(r: Refutation<'a>, opts: Options, using: Using, problem: &Problem, lambdas: bool) -> Self {
+    pub fn new(r: Refutation<'a>, opts: Options, using: Using, problem: &'a Problem, lambdas: bool) -> Self {
         let mut me = InstGen {
             r,
+            problem,
             opts,
             eq: None,
             left_out: Vec::new(),
@@ -506,6 +553,7 @@ impl<'a> InstGen<'a> {
             learn_sat: (0, 0),
             hints: Vec::new(),
             subsumers: opts.subsumption.then(Subsumers::default),
+            model: None,
         };
         me.left_out = using.left_out;
         let forms: Vec<(FId, bool)> = (me.left_out.iter().zip(&using.goal).enumerate())
@@ -694,11 +742,70 @@ impl<'a> InstGen<'a> {
         let more = self.superposition(batch);
         if added > 0 || more || self.r.config.expired() || self.widen() {
             Step::Continue
+        } else if self.opts.model {
+            self.check_model()
         } else {
             // no conflict left proves nothing: the weight bound and the
             // selection make this search incomplete
             Step::Stopped
         }
+    }
+
+    /// Once saturated, with `model`: the answer satisfiable if a
+    /// structure on the closed terms of the lifted inputs passes the
+    /// check, else the search stops. Two are tried: the last model of the
+    /// SAT solver, where an atom outside it is false, then the one of the
+    /// selected literals.
+    fn check_model(&mut self) -> Step {
+        let Some(mut hu) = herbrand::universe(self.r.st, self.problem) else { return Step::Stopped };
+        if hu.is_empty() {
+            hu.push(self.r.bot);
+        }
+        let Some(m) = herbrand::structure(&self.r, &hu) else { return Step::Stopped };
+        let selected = self.selected_structure(&hu, &m);
+        for m in std::iter::once(m).chain(selected) {
+            self.stats.structures += 1;
+            if let Ok(checked) = model::check(self.r.st, self.problem, m) {
+                self.model = Some(checked);
+                return Step::Done(Outcome::Satisfiable);
+            }
+        }
+        Step::Stopped
+    }
+
+    /// The structure `m` where the predicates are those that the literals
+    /// selected in the last round give on the domain `hu`, as in Inst-Gen:
+    /// an atom has the value of the most specific selected literal of
+    /// which it is an instance (the one with the most closed arguments),
+    /// and is false if there is none. `None` if a table is too large.
+    fn selected_structure(&self, hu: &[TermId], m: &Structure) -> Option<Structure> {
+        let st = &*self.r.st;
+        let round = self.r.stats.rounds;
+        // per predicate: the arguments, the value and the closed arguments
+        type Selected<'s> = (&'s [TermId], bool, usize);
+        let mut by_pred: FxHashMap<SymId, Vec<Selected>> = FxHashMap::default();
+        for l in self.lits.iter().filter(|l| l.stamp == round) {
+            let info = &st.atoms[l.atom as usize];
+            let closed = info.args.iter().filter(|&&t| st.is_ground(t)).count();
+            by_pred.entry(info.pred).or_default().push((&info.args, l.val, closed));
+        }
+        let n = hu.len();
+        let mut out = Structure { preds: FxHashMap::default(), ..m.clone() };
+        for (p, lits) in by_pred {
+            let arity = st.syms[p as usize].arity;
+            if st.syms[p as usize].name == "=" {
+                continue;
+            }
+            let size = out.table_size(arity).filter(|&s| s <= herbrand::MAX_TABLE)?;
+            let mut table = vec![false; size];
+            for (i, slot) in table.iter_mut().enumerate() {
+                let tuple: Vec<TermId> = (0..arity).map(|j| hu[i / n.pow(j) % n]).collect();
+                let best = lits.iter().filter(|l| instance_of(st, l.0, &tuple)).max_by_key(|l| l.2);
+                *slot = best.is_some_and(|l| l.1);
+            }
+            out.preds.insert(p, table);
+        }
+        Some(out)
     }
 
     /// Without conflicts, look at more epsilon terms; false if there are

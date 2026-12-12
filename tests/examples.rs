@@ -55,7 +55,9 @@ fn examples_have_the_expected_status() {
 }
 
 /// The searches for models never find one for a theorem of
-/// `tests/expected.txt`, 1 s each (`cargo test --release -- --ignored`).
+/// `tests/expected.txt`, 1 s each (`cargo test --release -- --ignored`):
+/// fmb and herbrand, then instance generation with `model` (apart: it
+/// proves most of them at once).
 #[test]
 #[ignore]
 fn no_model_for_theorems() {
@@ -74,15 +76,17 @@ fn no_model_for_theorems() {
     files.sort_unstable();
     files.dedup();
     let mut failures = Vec::new();
-    for file in &files {
-        let out = Command::new(env!("CARGO_BIN_EXE_epic"))
-            .args(["-t", "1", "--no-proof", "--strategies", "fmb,herbrand"])
-            .arg(root.join("examples").join(file))
-            .output()
-            .expect("cannot run epic");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if stdout.contains("SZS status Satisfiable") || stdout.contains("SZS status CounterSatisfiable") {
-            failures.push(file.to_string());
+    for strategies in ["fmb,herbrand", "fifo:model,cost:model"] {
+        for file in &files {
+            let out = Command::new(env!("CARGO_BIN_EXE_epic"))
+                .args(["-t", "1", "--no-proof", "--strategies", strategies])
+                .arg(root.join("examples").join(file))
+                .output()
+                .expect("cannot run epic");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.contains("SZS status Satisfiable") || stdout.contains("SZS status CounterSatisfiable") {
+                failures.push(format!("{file} ({strategies})"));
+            }
         }
     }
     assert!(files.len() > 50, "{} files", files.len());

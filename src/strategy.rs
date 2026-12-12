@@ -303,6 +303,7 @@ impl Strategy {
                     grounding: s.grounding,
                     soft: s.soft,
                     subsumption: s.subsumption,
+                    model: s.model,
                 };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
@@ -563,6 +564,8 @@ mod tests {
             "cost:r0:w2000:q=1age/2w@goal",
             "fifo:gt=new",
             "fifo:gt=min",
+            "fifo:model",
+            "cost:model:dism",
             "unit:seed7:rq",
             "unit:act2000:lrs",
             "unit:lrs20:deepen",

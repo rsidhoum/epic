@@ -299,6 +299,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             grounding: instgen::Grounding::First,
             soft: false,
             subsumption: false,
+            model: false,
         },
     };
     let mut file = None;

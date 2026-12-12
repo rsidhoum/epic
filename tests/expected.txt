@@ -566,6 +566,14 @@ fmb-alternate.p              Satisfiable          --strategies models
 epr-countersat-eq.p          CounterSatisfiable   --strategies models
 ho-choice.p                  GaveUp               --strategies models
 drinker.p                    Theorem              --strategies default,models
+# fifo:model, cost:model: once instance generation is saturated, on a
+# problem without function symbols, the last SAT model, then the model of
+# the selected literals, as a structure on the closed terms, checked by
+# evaluation (fifo alone gives up)
+epr-sat.p                    Satisfiable          --strategies fifo:model
+epr-sat.p                    GaveUp               --strategies fifo
+herbrand-fof.p               CounterSatisfiable   --strategies cost:model
+epr-countersat.p             CounterSatisfiable   --strategies fifo:model
 # --answers: a statement of role question is read as a conjecture;
 # without the option, the role is not supported, as before
 question.p                   Theorem              --strategies eres --answers
