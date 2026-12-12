@@ -64,7 +64,7 @@ use crate::subsume::{clause_mask, features, match_atom, match_term};
 use crate::translate::Lifted;
 use crate::under::{MAX_SIZE, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
-use crate::weights::{Weigher, Weights};
+use crate::weights::{Weigher, Weights, goal_symbols};
 use abstraction::Abstraction;
 use beta::Beta;
 use equality::{Equality, Simplified};
@@ -185,13 +185,14 @@ eres:q=PLAN queues of given clauses, in place of aN
             by .; -: largest first), maybe @C or
             @-C: only the clauses of class C, or
             only the others. Criteria: age w sym
-            (symbols, whatever fw..ml) depth lits
+            (symbols, whatever fw..nwc) depth lits
             plits (positive literals) vars maxlit
-            (heaviest literal), or a class: 0 in
-            it, 1 out. Classes: neg pos (no
-            positive, no negative literal) unit
-            ground horn goal (descends from the
-            negated conjecture)
+            (heaviest literal) far (symbols that no
+            goal clause has), or a class: 0 in it,
+            1 out. Classes: neg pos (no positive,
+            no negative literal) unit ground horn
+            goal (descends from the negated
+            conjecture)
 eres:fwN    in the weight w of the queues, function
             and predicate symbols weigh N (1)
 eres:vwN    variables weigh N in w (1)
@@ -199,6 +200,10 @@ eres:ewN    epsilon symbols weigh N in w (as fw)
 eres:pmN    positive literals weigh N/10 in w (10)
 eres:mlN    the heaviest literal weighs N/10 in w
             (10); wN still limits the symbols
+eres:cmN    symbols that no goal clause has weigh
+            N/10 in w (10)
+eres:nwcN   clauses that do not descend from the
+            goal weigh N/10 in w (10)
 eres:wait   the input clauses wait in the queues as
             derived ones do, instead of being given
             first
@@ -448,7 +453,7 @@ impl Eres {
             units: FxHashMap::default(),
             inputs_left: VecDeque::new(),
             queues: Queues::new(opts.plan()),
-            weigher: Weigher::new(opts.weights),
+            weigher: Weigher::new(opts.weights, None),
             opts,
             bot,
             u: Unifier::default(),
@@ -517,6 +522,8 @@ impl Eres {
                 }
             }
         }
+        let goal = me.clauses.iter().filter(|c| c.goal).map(|c| &c.lits[..]);
+        me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));
         // the definitions first
         me.inputs_left.make_contiguous().sort_by_key(|&c| !me.clauses[c as usize].definition);
         if opts.wait {

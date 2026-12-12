@@ -145,3 +145,11 @@ goal.p                       Theorem              --strategies unit:neg:q=1w@goa
 goal.p                       GaveUp               --strategies unit:q=1w@goal
 group.p                      Unsatisfiable        --strategies unit:q=1goal.w/1age
 ho-induction.p               Theorem              --strategies eres:pattern:wait:q=1age/4goal.w/4w
+# weights and criteria relative to the goal; far: the fewest symbols
+# that the goal does not have (plain unit times out on principia.p)
+goal.p                       Theorem              --strategies eres:nwc30
+goal.p                       Theorem              --strategies eres:cm20:q=1age/4far.w
+goal.p                       Theorem              --strategies eres:wait:nwc5:cm30
+goal.p                       Theorem              --strategies unit:neg:nwc30:cm20:q=2far.w/2w/1age
+principia.p                  Unsatisfiable        --strategies unit:q=4far.w/1age
+nonunit.p                    Unsatisfiable        --strategies eres:nwc30:cm30

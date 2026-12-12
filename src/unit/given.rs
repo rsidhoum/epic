@@ -2,7 +2,7 @@
 
 use super::equality::atom_weight;
 use super::{REFLEXIVITY, Recipe, SWAPPED, Units};
-use crate::queues::Features;
+use crate::queues::{Crit, Features};
 use crate::store::Store;
 use crate::under::vars_of;
 
@@ -17,17 +17,24 @@ impl Units {
             Recipe::Step { rule, res, start, .. } => {
                 let x = &self.rules[rule as usize];
                 let facts = &self.rprem[start as usize..start as usize + x.lits.len() - 1];
-                let (a, s) = x.lits[res as usize];
-                f.w = self.weigher.lit_under(st, &self.u, a, s, 0, key);
-                f.plits = s as u32;
-                f.vars = self.hvars.len() as u32;
-                f.depth = self.depth(rule, facts.iter().copied());
+                let l = x.lits[res as usize];
                 let goal = |&p: &u32| p != REFLEXIVITY && self.facts[(p & !SWAPPED) as usize].goal;
                 f.goal = x.goal || facts.iter().any(goal);
+                f.w = self.weigher.lit_under(st, &self.u, l, 0, f.goal, key);
+                if self.queues.uses(Crit::Far) {
+                    f.far = self.weigher.far_under(st, &self.u, l, 0);
+                }
+                f.plits = l.1 as u32;
+                f.vars = self.hvars.len() as u32;
+                f.depth = self.depth(rule, facts.iter().copied());
             }
             Recipe::Fact(g) => {
                 let x = &self.facts[g as usize];
-                f.w = self.weigher.clause(st, &[(x.atom, x.val)], key);
+                let l = [(x.atom, x.val)];
+                f.w = self.weigher.clause(st, &l, x.goal, key);
+                if self.queues.uses(Crit::Far) {
+                    f.far = self.weigher.far(st, &l);
+                }
                 (f.plits, f.vars, f.depth, f.goal) = (x.val as u32, x.nvars, x.depth, x.goal);
             }
             Recipe::Rule(r) => {
@@ -36,7 +43,10 @@ impl Units {
                 for &(a, _) in x.lits.iter() {
                     st.atoms[a as usize].args.iter().for_each(|&t| vars_of(st, t, &mut vars));
                 }
-                f.w = self.weigher.clause(st, &x.lits, key);
+                f.w = self.weigher.clause(st, &x.lits, x.goal, key);
+                if self.queues.uses(Crit::Far) {
+                    f.far = self.weigher.far(st, &x.lits);
+                }
                 f.lits = x.lits.len() as u32;
                 f.plits = x.lits.iter().filter(|l| l.1).count() as u32;
                 f.vars = vars.len() as u32;

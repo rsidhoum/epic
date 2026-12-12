@@ -69,6 +69,8 @@ pub enum Crit {
     Vars,
     /// The weight of the heaviest literal.
     MaxLit,
+    /// The occurrences of symbols that no goal clause has.
+    Far,
     /// 0 for the clauses of the class, 1 for the others: the class first.
     Is(Class),
 }
@@ -84,6 +86,7 @@ impl Crit {
             "plits" => Some(Crit::PLits),
             "vars" => Some(Crit::Vars),
             "maxlit" => Some(Crit::MaxLit),
+            "far" => Some(Crit::Far),
             _ => Class::named(name).map(Crit::Is),
         }
     }
@@ -202,8 +205,8 @@ impl Plan {
     }
 }
 
-/// What the queues know of a clause. `maxlit` may be left 0 when the plan
-/// does not use it (`Plan::uses`).
+/// What the queues know of a clause. `maxlit` and `far` may be left 0
+/// when the plan does not use them (`Plan::uses`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Features {
     /// Its number: clauses are numbered in the order they are made, and
@@ -219,6 +222,8 @@ pub struct Features {
     pub vars: u32,
     /// The weight of its heaviest literal.
     pub maxlit: u32,
+    /// Its occurrences of symbols foreign to the goal.
+    pub far: u32,
     /// It descends from the goal.
     pub goal: bool,
 }
@@ -234,6 +239,7 @@ impl Features {
             Crit::PLits => self.plits,
             Crit::Vars => self.vars,
             Crit::MaxLit => self.maxlit,
+            Crit::Far => self.far,
             Crit::Is(class) => !self.is(class) as u32,
         }
     }
@@ -478,11 +484,15 @@ mod tests {
 
     #[test]
     fn classes_and_shapes() {
-        let p = Plan::parse("1age/2unit.w/2horn.lits.w/1-depth.sym/1-ground.vars@-pos/1goal.w@-neg").unwrap();
+        let p =
+            Plan::parse("1age/2unit.w/2horn.lits.w/1-depth.sym/1-ground.vars@-pos/1goal.far.w@-neg").unwrap();
         assert_eq!(p.queues()[1].order(), [(Crit::Is(Class::Unit), false), (Crit::W, false)]);
         assert_eq!(p.queues()[4].order(), [(Crit::Is(Class::Ground), true), (Crit::Vars, false)]);
         assert_eq!(p.queues()[4].only, Some((Class::Pos, true)));
-        assert_eq!(p.queues()[5].order(), [(Crit::Is(Class::Goal), false), (Crit::W, false)]);
+        assert_eq!(
+            p.queues()[5].order(),
+            [(Crit::Is(Class::Goal), false), (Crit::Far, false), (Crit::W, false)]
+        );
         assert!(p.uses(Crit::Lits) && p.uses(Crit::Sym) && !p.uses(Crit::MaxLit));
         let f = |lits, plits, vars| Features { lits, plits, vars, ..Features::default() };
         let is =

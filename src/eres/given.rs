@@ -12,7 +12,8 @@ impl Eres {
             true => c.lits.iter().map(|l| lit_weight(st, l.0)).max().unwrap_or(0),
             false => 0,
         };
-        let w = self.weigher.clause(st, &c.lits, c.weight);
+        let w = self.weigher.clause(st, &c.lits, c.goal, c.weight);
+        let far = if self.queues.uses(Crit::Far) { self.weigher.far(st, &c.lits) } else { 0 };
         let f = Features {
             id,
             w: w.saturating_add(penalty),
@@ -22,6 +23,7 @@ impl Eres {
             plits: c.lits.iter().filter(|l| l.1).count() as u32,
             vars: c.nvars,
             maxlit,
+            far,
             goal: c.goal,
         };
         if !self.queues.push(&f) {
@@ -80,8 +82,10 @@ mod tests {
     #[test]
     fn weights_are_read() {
         let w = options("fw2:vw0:w30:ew3:pm15:ml20").unwrap();
-        assert_eq!(w.weights, Weights { fw: 2, vw: 0, ew: 3, pm: 15, ml: 20 });
+        assert_eq!(w.weights, Weights { fw: 2, vw: 0, ew: 3, pm: 15, ml: 20, ..Weights::default() });
         assert_eq!(w.max_weight, 30);
+        let w = options("nwc30:cm15").unwrap();
+        assert_eq!(w.weights, Weights { cm: 15, nwc: 30, ..Weights::default() });
         assert!(options("fw").is_none() && options("fx2").is_none());
     }
 }

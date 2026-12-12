@@ -45,7 +45,7 @@ use crate::strategy::{Saturate, Status};
 use crate::translate::Lifted;
 use crate::under::{MAX_SIZE, canon_under, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
-use crate::weights::{Weigher, Weights};
+use crate::weights::{Weigher, Weights, goal_symbols};
 use equality::Equality;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -170,7 +170,7 @@ unit:q=PLAN queues of facts, as eres:q=, in place of
             rN (default 4w/1age); @neg: only negative
             facts
 unit:fwN    the weight w of the queues, as eres:fwN;
-            also unit:vwN ewN pmN mlN
+            also unit:vwN ewN pmN mlN cmN nwcN
 unit:neg    derive negative facts too
 unit:axioms equality by its axioms
 ";
@@ -327,7 +327,7 @@ impl Units {
             recipes: Vec::new(),
             rprem: Vec::new(),
             queues: Queues::new(opts.plan()),
-            weigher: Weigher::new(opts.weights),
+            weigher: Weigher::new(opts.weights, None),
             taken: Vec::new(),
             seen: FxHashSet::default(),
             ghash: Vec::new(),
@@ -369,6 +369,10 @@ impl Units {
             }
         }
         me.drop_disagreement(st);
+        let rules = me.rules.iter().filter(|r| r.goal).map(|r| &r.lits[..]);
+        let facts: Vec<Lit> = me.facts.iter().filter(|f| f.goal).map(|f| (f.atom, f.val)).collect();
+        let goal = goal_symbols(st, rules.chain(facts.chunks(1)));
+        me.weigher = Weigher::new(opts.weights, goal);
         me
     }
 
