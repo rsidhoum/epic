@@ -4,6 +4,7 @@
 use crate::clausify::Lit;
 use crate::eres::{self, Eres};
 use crate::formulas::{self, Rewritten};
+use crate::herbrand::{self, Herbrand};
 use crate::hol::Lambda;
 use crate::instgen::{self, InstGen};
 use crate::order;
@@ -16,8 +17,8 @@ use crate::unit::{self, Units};
 use std::fmt;
 use std::time::{Duration, Instant};
 
-/// The time that `unit` and `eres` run before they give way.
-const SLICE: Duration = Duration::from_millis(20);
+/// The time that `unit`, `eres` and `herbrand` run before they give way.
+pub(crate) const SLICE: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -115,6 +116,7 @@ enum Kind {
     InstGen(instgen::Settings),
     Unit(unit::Options),
     Eres(eres::Options),
+    Herbrand(herbrand::Options),
 }
 
 /// A setting of a strategy string as its name and its number: `w48` is
@@ -147,6 +149,7 @@ impl Strategy {
             "cost" => Kind::InstGen(instgen::Settings { cheapest_first: true, ..Default::default() }),
             "unit" => Kind::Unit(unit::Options::default()),
             "eres" => Kind::Eres(eres::Options::default()),
+            "herbrand" => Kind::Herbrand(herbrand::Options::default()),
             _ => return None,
         };
         let (mut lambdas, mut noext, mut flat_weights) = (false, false, false);
@@ -175,11 +178,20 @@ impl Strategy {
                     Kind::InstGen(o) => o.set(s),
                     Kind::Unit(o) => o.set(s),
                     Kind::Eres(o) => o.set(s),
+                    Kind::Herbrand(o) => o.set(s),
                 },
             };
             if !known {
                 return None;
             }
+        }
+        // a search for models takes every input as it is
+        let whole = !lambdas
+            && !noext
+            && selection == sine::Selection::default()
+            && formulas == formulas::Settings::default();
+        if matches!(kind, Kind::Herbrand(_)) && !whole {
+            return None;
         }
         Some(Strategy {
             name: name.to_string(),
@@ -219,6 +231,7 @@ impl Strategy {
             Kind::InstGen(s) => s.settings(),
             Kind::Unit(o) => ("unit", o.settings()),
             Kind::Eres(o) => ("eres", o.settings()),
+            Kind::Herbrand(o) => ("herbrand", o.settings()),
         };
         let common = [(self.lambdas, "lam"), (self.noext, "noext"), (self.flat_weights, "nodw")];
         let common = common.iter().filter(|c| c.0).map(|c| c.1.to_string()).chain(self.order.settings());
@@ -299,6 +312,13 @@ impl Strategy {
                     Box::new(move |st: &mut Store, old: &Eres| old.deeper(st, &lifted, &using, end)) as _
                 });
                 Some(Box::new(Saturation::new(r, eres, again)))
+            }
+            Kind::Herbrand(o) => {
+                let mut search = Herbrand::new(st, problem, config, o)?;
+                let r = search.refutation();
+                let using = problem.using(r.st, false, false, false, self.selection);
+                self.count(problem, &using, &mut r.stats);
+                Some(Box::new(search))
             }
         }
     }
@@ -579,6 +599,9 @@ mod tests {
             "eres:nm2:pe:fsr",
             "eres:split",
             "eres:nosel:split:nm4:prep",
+            "herbrand",
+            "herbrand:i50",
+            "herbrand:nodw@2",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -645,11 +668,20 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
+    /// The searches for models take every input: no selection, no
+    /// settings of higher-order problems.
+    #[test]
+    fn model_searches_take_every_input() {
+        for bad in ["herbrand:updr", "herbrand:sine", "herbrand:lam", "herbrand:noext", "herbrand:gtg"] {
+            assert_eq!(Strategy::parse(bad), None, "{bad}");
+        }
+    }
+
     /// Every setting that the usage text describes is in the test above.
     #[test]
     fn the_test_has_every_setting() {
         let all = every_setting();
-        let text = [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS].concat();
+        let text = [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS, herbrand::SETTINGS].concat();
         for line in text.lines().filter(|l| !l.starts_with(' ')) {
             let head = line.split([' ', ',']).next().unwrap();
             let (base, setting) = head.split_once(':').unwrap();

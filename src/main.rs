@@ -15,6 +15,7 @@ mod eres;
 mod euf;
 mod features;
 mod formulas;
+mod herbrand;
 mod hol;
 mod index;
 mod instgen;

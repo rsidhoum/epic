@@ -530,3 +530,11 @@ principia.p                  Unsatisfiable        --strategies eres@0.2,eres:hea
 # weights that saturate in the order on terms: the search ends with a
 # status, the process is not killed by a stack overflow
 saturated-weights.p          Timeout              -t 1
+# herbrand: without function symbols, every critical formula over the
+# closed terms of the lifted inputs; invalid-alternation.p has the
+# non-closed term eps0(X), and herbrand does not apply
+epr.p                        Unsatisfiable        --strategies herbrand
+drinker.p                    Theorem              --strategies herbrand
+epr-sat.p                    GaveUp               --strategies herbrand
+herbrand-fof.p               GaveUp               --strategies herbrand
+invalid-alternation.p        GaveUp               --strategies herbrand

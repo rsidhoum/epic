@@ -1,7 +1,7 @@
 //! The command line.
 
 use crate::strategy::Strategy;
-use crate::{eres, instgen, schedule, unit};
+use crate::{eres, herbrand, instgen, schedule, unit};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -44,6 +44,9 @@ Strategies:
                                       in order, or cheapest first
                           unit        unit-resulting epsilon resolution
                           eres        epsilon resolution
+                          herbrand    function-free problems: every
+                                      critical formula over the
+                                      constants
                         with settings, as unit:neg:w48 or eres:nosel:
 {settings}                          NAME:sine   keep only the axioms reached from
                                       the conjecture through rare
@@ -225,7 +228,7 @@ pub enum Command {
 
 /// The usage text; each search describes its own settings.
 pub fn usage() -> String {
-    let settings: String = [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS]
+    let settings: String = [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS, herbrand::SETTINGS]
         .concat()
         .lines()
         .map(|line| format!("{:26}{line}\n", ""))
