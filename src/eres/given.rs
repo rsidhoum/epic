@@ -22,6 +22,7 @@ impl Eres {
             plits: c.lits.iter().filter(|l| l.1).count() as u32,
             vars: c.nvars,
             maxlit,
+            goal: c.goal,
         };
         if !self.queues.push(&f) {
             self.stats.unqueued += 1;

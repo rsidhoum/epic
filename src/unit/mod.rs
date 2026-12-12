@@ -72,6 +72,9 @@ struct Rule {
     eqs: Box<[Premise]>,
     /// The only literal that can be the result of a step, if just one.
     only: Option<u32>,
+    /// It descends from the goal: its input is a goal, or it was
+    /// rewritten by an equation that descends from the goal.
+    goal: bool,
     dead: bool,
 }
 
@@ -101,6 +104,9 @@ struct Fact {
     /// Inference steps from the input on the longest path of its
     /// derivation.
     depth: u32,
+    /// It descends from the goal: its input is a goal, or its rule or one
+    /// of its premises descends from the goal.
+    goal: bool,
     active: bool,
     dead: bool,
 }
@@ -236,6 +242,8 @@ impl Options {
 pub struct Units {
     rules: Vec<Rule>,
     gvars: Vec<Vec<(u32, TermId)>>,
+    /// Per input formula: is it a goal (`Using::goal`)?
+    goals: Vec<bool>,
     /// Rule literals by predicate and sign: (rule, position).
     by_lit: FxHashMap<(SymId, bool), Vec<(u32, u32)>>,
     facts: Vec<Fact>,
@@ -310,6 +318,7 @@ impl Units {
         let mut me = Units {
             rules: Vec::new(),
             gvars: Vec::new(),
+            goals: using.goal.clone(),
             by_lit: FxHashMap::default(),
             facts: Vec::new(),
             fact_of: FxHashMap::default(),
@@ -368,7 +377,8 @@ impl Units {
         let nvars = self.gvars[input as usize].len() as u32;
         let base = (r, (0..nvars).map(|i| st.var(i)).collect());
         let lits = lits.into_boxed_slice();
-        self.rules.push(Rule { input, lits, nvars, base, eqs: Box::new([]), only: None, dead: false });
+        let goal = self.goals[input as usize];
+        self.rules.push(Rule { input, lits, nvars, base, eqs: Box::new([]), only: None, goal, dead: false });
         self.stats.rules += 1;
         if self.eq.is_some() {
             self.rules_left.push_back(r);
@@ -414,6 +424,7 @@ impl Units {
             just: Some(Box::new([])),
             size: 0,
             depth: 0,
+            goal: self.goals[input as usize],
             active: false,
             dead: false,
         });
@@ -565,6 +576,8 @@ impl Units {
         }
         let id = self.facts.len() as u32;
         let depth = 1 + prem.iter().map(|p| self.facts[p.0 as usize].depth).max().unwrap_or(0);
+        let goal = rule.as_ref().is_some_and(|r| self.rules[r.0 as usize].goal)
+            || prem.iter().any(|p| self.facts[p.0 as usize].goal);
         self.facts.push(Fact {
             atom: lit.0,
             val: lit.1,
@@ -575,6 +588,7 @@ impl Units {
             just: None,
             size,
             depth,
+            goal,
             active: false,
             dead: false,
         });

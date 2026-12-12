@@ -30,6 +30,8 @@ pub enum Class {
     Ground,
     /// With at most one positive literal.
     Horn,
+    /// Descends from the goal: from the negated conjecture.
+    Goal,
 }
 
 impl Class {
@@ -40,6 +42,7 @@ impl Class {
             "unit" => Some(Class::Unit),
             "ground" => Some(Class::Ground),
             "horn" => Some(Class::Horn),
+            "goal" => Some(Class::Goal),
             _ => None,
         }
     }
@@ -216,6 +219,8 @@ pub struct Features {
     pub vars: u32,
     /// The weight of its heaviest literal.
     pub maxlit: u32,
+    /// It descends from the goal.
+    pub goal: bool,
 }
 
 impl Features {
@@ -240,6 +245,7 @@ impl Features {
             Class::Unit => self.lits == 1,
             Class::Ground => self.vars == 0,
             Class::Horn => self.plits <= 1,
+            Class::Goal => self.goal,
         }
     }
 }
@@ -472,10 +478,11 @@ mod tests {
 
     #[test]
     fn classes_and_shapes() {
-        let p = Plan::parse("1age/2unit.w/2horn.lits.w/1-depth.sym/1-ground.vars@-pos").unwrap();
+        let p = Plan::parse("1age/2unit.w/2horn.lits.w/1-depth.sym/1-ground.vars@-pos/1goal.w@-neg").unwrap();
         assert_eq!(p.queues()[1].order(), [(Crit::Is(Class::Unit), false), (Crit::W, false)]);
         assert_eq!(p.queues()[4].order(), [(Crit::Is(Class::Ground), true), (Crit::Vars, false)]);
         assert_eq!(p.queues()[4].only, Some((Class::Pos, true)));
+        assert_eq!(p.queues()[5].order(), [(Crit::Is(Class::Goal), false), (Crit::W, false)]);
         assert!(p.uses(Crit::Lits) && p.uses(Crit::Sym) && !p.uses(Crit::MaxLit));
         let f = |lits, plits, vars| Features { lits, plits, vars, ..Features::default() };
         let is =
@@ -484,6 +491,7 @@ mod tests {
         assert_eq!(is(f(1, 1, 2)), [false, true, true, false, true]);
         assert_eq!(is(f(3, 2, 1)), [false, false, false, false, false]);
         assert_eq!(is(f(2, 2, 0)), [false, true, false, true, false]);
+        assert!(Features { goal: true, ..f(1, 1, 1) }.is(Class::Goal) && !f(1, 1, 1).is(Class::Goal));
         // units first, the lightest of them; then the others by weight
         let spec = [QueueSpec::new(1, &[(Crit::Is(Class::Unit), false), (Crit::W, false)], None)];
         let mut q = Queues::new(Plan::new(&spec));

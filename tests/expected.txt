@@ -135,3 +135,13 @@ queues.p                     Unsatisfiable        --strategies eres:fw2:vw1:pm15
 group.p                      Unsatisfiable        --strategies eres:fw2:vw0:ew3:q=1age/4w/4sym
 cd.p                         Unsatisfiable        --strategies unit:fw2:vw1:ew3
 group.p                      Unsatisfiable        --strategies unit:pm5:ml30
+# the mark of what descends from the goal: @goal takes only that
+goal.p                       Theorem              --strategies eres
+goal.p                       Theorem              --strategies unit
+goal.p                       Theorem              --strategies eres:nosel:q=1w@goal
+goal.p                       GaveUp               --strategies eres:nosel:q=1w@-goal
+goal.p                       Theorem              --strategies eres:wait:q=1age/4goal.w
+goal.p                       Theorem              --strategies unit:neg:q=1w@goal
+goal.p                       GaveUp               --strategies unit:q=1w@goal
+group.p                      Unsatisfiable        --strategies unit:q=1goal.w/1age
+ho-induction.p               Theorem              --strategies eres:pattern:wait:q=1age/4goal.w/4w

@@ -109,6 +109,9 @@ struct Clause {
     guesses: u32,
     /// Inference steps from the input on the longest path of its derivation.
     depth: u32,
+    /// It descends from the goal: it is a clause of a goal input, or one
+    /// of its premises descends from the goal.
+    goal: bool,
     origin: Origin,
     /// The epsilon terms it stands at, outer first, each with the variable
     /// it replaces (outer variables free in it), as `chain` takes them.
@@ -187,7 +190,8 @@ eres:q=PLAN queues of given clauses, in place of aN
             (heaviest literal), or a class: 0 in
             it, 1 out. Classes: neg pos (no
             positive, no negative literal) unit
-            ground horn
+            ground horn goal (descends from the
+            negated conjecture)
 eres:fwN    in the weight w of the queues, function
             and predicate symbols weigh N (1)
 eres:vwN    variables weigh N in w (1)
@@ -481,6 +485,9 @@ impl Eres {
                             me.refuted = Some(Default::default()); // the input is false: the SAT solver sees it
                         } else {
                             let id = me.input_clause(st, i as u32, c);
+                            if let Some(id) = id {
+                                me.clauses[id as usize].goal = using.goal[i];
+                            }
                             let head = using.higher.as_ref().and_then(|h| h.1[i].as_ref());
                             if let (Some(id), Some(head)) = (id, head) {
                                 me.define(st, id, head);
@@ -503,6 +510,7 @@ impl Eres {
                         }
                         let own = me.gvars[i].clone().into_boxed_slice();
                         let id = me.push(st, c.lits, c.nvars, Origin::Input, own, c.vmap, Some(Box::new([])));
+                        me.clauses[id as usize].goal = using.goal[i];
                         me.inputs_left.push_back(id);
                         me.stats.input_clauses += 1;
                     }
@@ -571,6 +579,7 @@ impl Eres {
             definition: false,
             guesses: 0,
             depth: 0,
+            goal: false,
             origin,
             own,
             ids,
@@ -858,6 +867,7 @@ impl Eres {
         let guesses = pv.iter().map(|p| self.clauses[p.0 as usize].guesses).max().unwrap_or(0);
         let guesses = guesses + self.guess as u32;
         let depth = pv.iter().map(|p| self.clauses[p.0 as usize].depth).max().unwrap_or(0) + 1;
+        let goal = pv.iter().any(|p| self.clauses[p.0 as usize].goal);
         let id = self.push(
             st,
             lits,
@@ -869,6 +879,7 @@ impl Eres {
         );
         self.clauses[id as usize].guesses = guesses;
         self.clauses[id as usize].depth = depth;
+        self.clauses[id as usize].goal = goal;
         self.enqueue(st, id, GUESS_COST * guesses);
         self.stats.kept += 1;
     }

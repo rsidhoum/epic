@@ -23,6 +23,9 @@ pub struct Using<'a> {
     pub native: bool,
     /// Per input formula, is it left out?
     pub left_out: Vec<bool>,
+    /// Per input formula, is it the goal: the negated conjecture, or a
+    /// negated conjecture clause?
+    pub goal: Vec<bool>,
     /// In a higher-order problem, the types of its symbols; per input
     /// formula, what it defines.
     pub higher: Option<(&'a Sorts, Vec<Option<Head>>)>,
@@ -97,7 +100,9 @@ impl Problem {
             };
             (sorts, self.inputs.iter().map(definition).collect())
         });
-        Using { native, left_out: self.inputs.iter().map(all).collect(), higher }
+        let goal = |i: &Input| matches!(i.role, Role::Conjecture | Role::NegatedConjecture);
+        let goal = self.inputs.iter().map(goal).collect();
+        Using { native, left_out: self.inputs.iter().map(all).collect(), goal, higher }
     }
 
     /// The problem with the definitions of some lambda terms, if any.

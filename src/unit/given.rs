@@ -22,11 +22,13 @@ impl Units {
                 f.plits = s as u32;
                 f.vars = self.hvars.len() as u32;
                 f.depth = self.depth(rule, facts.iter().copied());
+                let goal = |&p: &u32| p != REFLEXIVITY && self.facts[(p & !SWAPPED) as usize].goal;
+                f.goal = x.goal || facts.iter().any(goal);
             }
             Recipe::Fact(g) => {
                 let x = &self.facts[g as usize];
                 f.w = self.weigher.clause(st, &[(x.atom, x.val)], key);
-                (f.plits, f.vars, f.depth) = (x.val as u32, x.nvars, x.depth);
+                (f.plits, f.vars, f.depth, f.goal) = (x.val as u32, x.nvars, x.depth, x.goal);
             }
             Recipe::Rule(r) => {
                 let x = &self.rules[r as usize];
@@ -40,6 +42,7 @@ impl Units {
                 f.vars = vars.len() as u32;
                 f.maxlit = x.lits.iter().map(|l| atom_weight(st, l.0)).max().unwrap_or(0);
                 f.depth = self.depth(r, std::iter::empty());
+                f.goal = x.goal;
             }
         }
         self.recipes.push(recipe);

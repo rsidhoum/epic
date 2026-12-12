@@ -480,6 +480,7 @@ impl Units {
         }
         let r = self.rules.len() as u32;
         let input = self.rules[base.0 as usize].input;
+        let goal = self.rules[base.0 as usize].goal || eqs.iter().any(|e| self.facts[e.0 as usize].goal);
         self.rules.push(Rule {
             input,
             lits,
@@ -487,6 +488,7 @@ impl Units {
             base,
             eqs: eqs.into_boxed_slice(),
             only: None,
+            goal,
             dead: false,
         });
         self.stats.new_rules += 1;
