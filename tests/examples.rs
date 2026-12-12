@@ -1,6 +1,7 @@
 //! Runs the prover on every problem of `examples/` and compares the SZS
 //! status with `tests/expected.txt` (further columns there are options). A
-//! proof must be a TSTP derivation whose refutation the RUP checker accepted.
+//! proof must be a TSTP derivation whose refutation the RUP checker
+//! accepted; a model must have been checked by evaluation.
 
 use std::path::Path;
 use std::process::Command;
@@ -38,10 +39,49 @@ fn examples_have_the_expected_status() {
             && let Err(e) = check_derivation(&stdout)
         {
             failures.push(format!("{}: {}", file, e));
+        } else if (got == "Satisfiable" || got == "CounterSatisfiable")
+            && !stdout.contains("checked by evaluation")
+        {
+            failures.push(format!("{}: model not checked", file));
         }
     }
     assert!(count > 0, "no examples listed");
     assert!(failures.is_empty(), "{} of {} examples failed:\n{}", failures.len(), count, failures.join("\n"));
+}
+
+/// The searches for models never find one for a theorem of
+/// `tests/expected.txt`, 1 s each (`cargo test --release -- --ignored`).
+#[test]
+#[ignore]
+fn no_model_for_theorems() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let table = std::fs::read_to_string(root.join("tests/expected.txt")).unwrap();
+    let mut files: Vec<&str> = table
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut cols = l.split_whitespace();
+            let (file, want) = (cols.next()?, cols.next()?);
+            (want == "Theorem" || want == "Unsatisfiable").then_some(file)
+        })
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    let mut failures = Vec::new();
+    for file in &files {
+        let out = Command::new(env!("CARGO_BIN_EXE_epic"))
+            .args(["-t", "1", "--no-proof", "--strategies", "herbrand"])
+            .arg(root.join("examples").join(file))
+            .output()
+            .expect("cannot run epic");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.contains("SZS status Satisfiable") || stdout.contains("SZS status CounterSatisfiable") {
+            failures.push(file.to_string());
+        }
+    }
+    assert!(files.len() > 50, "{} files", files.len());
+    assert!(failures.is_empty(), "a model for a theorem: {}", failures.join(", "));
 }
 
 /// The clauses that a proof derived, saved with `--save-hints`, are read

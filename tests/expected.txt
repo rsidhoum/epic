@@ -532,9 +532,13 @@ principia.p                  Unsatisfiable        --strategies eres@0.2,eres:hea
 saturated-weights.p          Timeout              -t 1
 # herbrand: without function symbols, every critical formula over the
 # closed terms of the lifted inputs; invalid-alternation.p has the
-# non-closed term eps0(X), and herbrand does not apply
+# non-closed term eps0(X), and herbrand does not apply. When nothing
+# refutes, the SAT model gives a structure on those terms, which is
+# checked by evaluation
 epr.p                        Unsatisfiable        --strategies herbrand
 drinker.p                    Theorem              --strategies herbrand
-epr-sat.p                    GaveUp               --strategies herbrand
-herbrand-fof.p               GaveUp               --strategies herbrand
+epr-sat.p                    Satisfiable          --strategies herbrand
+epr-countersat.p             CounterSatisfiable   --strategies herbrand
+herbrand-fof.p               CounterSatisfiable   --strategies herbrand
+unconstrained.p              CounterSatisfiable   --strategies herbrand
 invalid-alternation.p        GaveUp               --strategies herbrand

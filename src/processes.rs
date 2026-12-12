@@ -2,9 +2,9 @@
 //! that the memory of one cannot end the others. A child is εpic itself,
 //! given one strategy with `-s` and its time with `-t`; it writes to a
 //! pipe. The strategies run in turn, as a schedule (`run::Turns`), at most
-//! `--cores` at a time. The first child that ends with a proof, checked
-//! in the child as in any run, has its output printed, and the others are
-//! killed.
+//! `--cores` at a time. The first child that ends with a proof or a model,
+//! checked in the child as in any run, has its output printed, and the
+//! others are killed.
 
 use crate::cli::Args;
 use crate::run::{self, Turn, Turns};
@@ -120,7 +120,8 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
         let status = text.lines().find_map(|l| l.strip_prefix("% SZS status ")?.split_whitespace().next());
         let code = exit.and_then(|e| e.code());
         match (status, code) {
-            (Some("Theorem" | "Unsatisfiable"), Some(0)) | (Some(_), Some(3)) => {
+            (Some("Theorem" | "Unsatisfiable" | "Satisfiable" | "CounterSatisfiable"), Some(0))
+            | (Some(_), Some(3)) => {
                 kill(&mut running);
                 print_answer(args, &r, &text);
                 return code.map_or(1, |c| c as u8);

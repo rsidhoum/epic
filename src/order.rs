@@ -671,10 +671,10 @@ impl Settings {
             .collect();
         st.def_weights.clear();
         if definitions {
-            let base = |name: &str, n: u32| st.sym_id(name, n, false).map_or(1, |f| w[f as usize]);
+            let base = |name: &str, n: u32| st.find_sym(name, n, false).map_or(1, |f| w[f as usize]);
             let defined = tptp::definition_weights(&problem.statements, &base);
             for (&(ref name, n), &x) in &defined {
-                if let Some(f) = st.sym_id(name, n, false) {
+                if let Some(f) = st.find_sym(name, n, false) {
                     w[f as usize] = x;
                 }
             }

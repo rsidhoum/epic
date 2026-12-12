@@ -19,6 +19,7 @@ mod herbrand;
 mod hol;
 mod index;
 mod instgen;
+mod model;
 mod order;
 mod problem;
 mod processes;

@@ -186,7 +186,7 @@ impl Store {
     }
 
     /// The symbol of this name, arity and kind, if it was made.
-    pub fn sym_id(&self, name: &str, arity: u32, pred: bool) -> Option<SymId> {
+    pub fn find_sym(&self, name: &str, arity: u32, pred: bool) -> Option<SymId> {
         self.sym_map.get(&(name.to_string(), arity, pred)).copied()
     }
 

@@ -15,16 +15,22 @@
 //! bring (nested ones, at the values of the outer variables): their
 //! number is bounded by the nesting of quantifiers. With them, every input
 //! holds at every tuple of HU. Then it asks the SAT solver: an
-//! unsatisfiable answer is a refutation, checked as any other. A
-//! satisfiable one once nothing is left to add proves nothing here: the
-//! search stops.
+//! unsatisfiable answer is a refutation, checked as any other.
+//!
+//! A satisfiable answer once nothing is left to add gives a structure:
+//! the domain is HU, each term its own element, and a predicate holds
+//! where its atom is true in the SAT model. Since every input holds at
+//! every tuple of HU, this is a Herbrand model of the Skolemized inputs:
+//! the statements hold in it, and `model::check` accepts it. Then the
+//! answer is satisfiable (or counter-satisfiable), on that check alone.
 
+use crate::model::{self, Checked, Structure};
 use crate::problem::Problem;
 use crate::refutation::{Config, Refutation};
-use crate::store::{AtomId, FId, FNode, Store, SymKind, TermId};
+use crate::store::{AtomId, FId, FNode, Store, SymKind, TermId, TermNode};
 use crate::strategy::{Outcome, SLICE, Search, Step, setting};
 use crate::tptp;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Instant;
 
 pub const SETTINGS: &str = "\
@@ -78,6 +84,7 @@ struct Stats {
 
 pub struct Herbrand<'a> {
     r: Refutation<'a>,
+    problem: &'a Problem,
     /// HU: the closed terms of the lifted inputs.
     hu: Vec<TermId>,
     /// The closed epsilon terms of universal force met so far, in order.
@@ -88,6 +95,8 @@ pub struct Herbrand<'a> {
     next: (usize, usize),
     opts: Options,
     stats: Stats,
+    /// The model, once checked.
+    model: Option<Checked>,
 }
 
 impl<'a> Herbrand<'a> {
@@ -124,15 +133,37 @@ impl<'a> Herbrand<'a> {
         let atoms = r.add_inputs();
         let mut me = Herbrand {
             r,
+            problem,
             hu,
             gamma: Vec::new(),
             seen: FxHashSet::default(),
             next: (0, 0),
             opts,
             stats: Stats::default(),
+            model: None,
         };
         me.note(&atoms);
         Some(me)
+    }
+
+    /// Once nothing is left to add and the SAT problem is satisfiable: the
+    /// answer, if its model passes the check.
+    fn found(&mut self) -> Step {
+        if model::applies(self.problem, self.r.st).is_err() {
+            return Step::Stopped;
+        }
+        self.r.read_model();
+        let Some(m) = structure(&self.r, &self.hu) else { return Step::Stopped };
+        match model::check(self.r.st, self.problem, m) {
+            Ok(checked) => {
+                self.model = Some(checked);
+                Step::Done(Outcome::Satisfiable)
+            }
+            Err(e) => {
+                eprintln!("% herbrand: {e}");
+                Step::Stopped
+            }
+        }
     }
 
     /// Take note of the closed epsilon terms of universal force in the
@@ -185,8 +216,12 @@ impl<'a> Search<'a> for Herbrand<'a> {
             // the budget is spent: no model, no refutation
             Some(true) if full => Step::Stopped,
             Some(true) if self.next.0 < self.gamma.len() => Step::Continue,
-            Some(true) => Step::Stopped,
+            Some(true) => self.found(),
         }
+    }
+
+    fn model(&mut self) -> Option<Checked> {
+        self.model.take()
     }
 
     fn refutation(&mut self) -> &mut Refutation<'a> {
@@ -196,6 +231,38 @@ impl<'a> Search<'a> for Herbrand<'a> {
     fn statistics(&self) -> String {
         format!("{:?} domain {}", self.stats, self.hu.len())
     }
+}
+
+/// The largest table of a structure.
+const MAX_TABLE: usize = 10_000_000;
+
+/// The structure that the last SAT model gives on the domain `hu`: each
+/// term is its own element, a constant is its element, and a predicate
+/// holds where its atom is true; `None` if a table would be too large.
+pub fn structure(r: &Refutation, hu: &[TermId]) -> Option<Structure> {
+    let st = &*r.st;
+    let index: FxHashMap<TermId, u32> = hu.iter().enumerate().map(|(i, &t)| (t, i as u32)).collect();
+    let mut m = Structure { n: hu.len() as u32, ..Structure::default() };
+    for (i, &t) in hu.iter().enumerate() {
+        if let TermNode::App(f, args) = &st.terms[t as usize].node
+            && args.is_empty()
+            && st.syms[*f as usize].kind == SymKind::Func
+        {
+            m.funcs.insert(*f, vec![i as u32]);
+        }
+    }
+    for (a, info) in st.atoms.iter().enumerate() {
+        if st.syms[info.pred as usize].name == "=" || !r.atom_value(a as AtomId) {
+            continue;
+        }
+        let Some(args) = info.args.iter().map(|t| index.get(t).copied()).collect::<Option<Vec<u32>>>() else {
+            continue;
+        };
+        let size = m.table_size(st.syms[info.pred as usize].arity).filter(|&s| s <= MAX_TABLE)?;
+        let at = m.index(&args);
+        m.preds.entry(info.pred).or_insert_with(|| vec![false; size])[at] = true;
+    }
+    Some(m)
 }
 
 /// The atoms of a formula, each once.

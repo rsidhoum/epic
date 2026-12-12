@@ -46,7 +46,8 @@ Strategies:
                           eres        epsilon resolution
                           herbrand    function-free problems: every
                                       critical formula over the
-                                      constants
+                                      constants; a model if none
+                                      refutes
                         with settings, as unit:neg:w48 or eres:nosel:
 {settings}                          NAME:sine   keep only the axioms reached from
                                       the conjecture through rare

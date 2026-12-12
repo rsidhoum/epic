@@ -2,6 +2,7 @@
 
 use crate::clausify::Lit;
 use crate::cli::Args;
+use crate::model::Checked;
 use crate::problem::Problem;
 use crate::proof;
 use crate::refutation::{Config, Proof};
@@ -61,6 +62,8 @@ struct Answer {
     statistics: String,
     /// With `--save-hints`, the clauses that the proof derived.
     hints: Vec<Vec<Lit>>,
+    /// The model of a satisfiable answer.
+    model: Option<Checked>,
 }
 
 impl<'r> Run<'r> {
@@ -86,8 +89,13 @@ impl<'r> Run<'r> {
             }
         });
         // every strategy stopped without an answer
-        let gave_up =
-            Answer { outcome: Outcome::GaveUp, proof: None, statistics: String::new(), hints: Vec::new() };
+        let gave_up = Answer {
+            outcome: Outcome::GaveUp,
+            proof: None,
+            statistics: String::new(),
+            hints: Vec::new(),
+            model: None,
+        };
         self.report(None, &gave_up).unwrap_or(1)
     }
 
@@ -159,8 +167,13 @@ impl<'r> Run<'r> {
                     .expect("cannot start a thread");
             }
         });
-        let gave_up =
-            Answer { outcome: Outcome::GaveUp, proof: None, statistics: String::new(), hints: Vec::new() };
+        let gave_up = Answer {
+            outcome: Outcome::GaveUp,
+            proof: None,
+            statistics: String::new(),
+            hints: Vec::new(),
+            model: None,
+        };
         self.report(None, &gave_up).unwrap_or(1)
     }
 
@@ -227,6 +240,14 @@ impl<'r> Run<'r> {
     }
 
     fn answer<'a>(&self, search: &mut (dyn Search<'a> + 'a), outcome: Outcome) -> Answer {
+        let model = if outcome == Outcome::Satisfiable { search.model() } else { None };
+        // no claim without the model
+        let outcome = if outcome == Outcome::Satisfiable && model.is_none() {
+            eprintln!("% a search answers satisfiable without a model (a bug)");
+            Outcome::GaveUp
+        } else {
+            outcome
+        };
         let statistics = search.statistics();
         let saved = outcome == Outcome::Proved && self.args.save_hints.is_some();
         let hints = if saved { search.hints() } else { Vec::new() };
@@ -262,7 +283,7 @@ impl<'r> Run<'r> {
             },
             r.stats.order.as_ref().map_or(String::new(), |o| format!("\n% order: {o}")),
         );
-        Answer { outcome, proof, statistics, hints }
+        Answer { outcome, proof, statistics, hints, model }
     }
 
     /// Prints the answer (of a strategy, with its store) and returns the
@@ -278,12 +299,17 @@ impl<'r> Run<'r> {
         let status = match answer.outcome {
             Outcome::Proved if self.problem.has_conjecture() => "Theorem",
             Outcome::Proved => "Unsatisfiable",
+            Outcome::Satisfiable if self.problem.has_conjecture() => "CounterSatisfiable",
+            Outcome::Satisfiable => "Satisfiable",
             Outcome::GaveUp => "GaveUp",
             Outcome::Timeout => "Timeout",
         };
         println!("% SZS status {status} for {}", self.problem.name);
         if answer.outcome == Outcome::GaveUp {
             println!("% Every strategy stopped without an answer.");
+        }
+        if let Some(model) = &answer.model {
+            println!("{}", model.claim(self.problem.has_conjecture()));
         }
         if let (Some((_, _, st)), Some(proof), true) = (winner, &answer.proof, self.args.proof) {
             let problem = self.problem.with(&proof.defined);
@@ -310,7 +336,7 @@ impl<'r> Run<'r> {
             println!("{}", answer.statistics);
         }
         let _ = out.flush();
-        Some(if answer.outcome == Outcome::Proved { 0 } else { 1 })
+        Some(if matches!(answer.outcome, Outcome::Proved | Outcome::Satisfiable) { 0 } else { 1 })
     }
 }
 

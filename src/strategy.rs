@@ -7,6 +7,7 @@ use crate::formulas::{self, Rewritten};
 use crate::herbrand::{self, Herbrand};
 use crate::hol::Lambda;
 use crate::instgen::{self, InstGen};
+use crate::model::Checked;
 use crate::order;
 use crate::problem::{Problem, Using};
 use crate::refutation::{Config, Pair, Refutation, Stats};
@@ -23,6 +24,8 @@ pub(crate) const SLICE: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Proved,
+    /// A finite model, checked (`Search::model`).
+    Satisfiable,
     /// Every strategy stopped without an answer.
     GaveUp,
     Timeout,
@@ -47,6 +50,11 @@ pub trait Search<'a> {
     /// run may take as hints (`--save-hints`).
     fn hints(&self) -> Vec<Vec<Lit>> {
         Vec::new()
+    }
+    /// Once it has answered `Satisfiable`: the model, which only
+    /// `model::check` makes.
+    fn model(&mut self) -> Option<Checked> {
+        None
     }
 }
 
