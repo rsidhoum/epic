@@ -170,7 +170,12 @@ fn spawn(
     if let Some(root) = &args.root {
         c.arg("--tptp-root").arg(root);
     }
-    let flags = [(!args.proof, "--no-proof"), (!args.certify, "--no-certify"), (args.verbose, "-v")];
+    let flags = [
+        (!args.proof, "--no-proof"),
+        (!args.certify, "--no-certify"),
+        (args.verbose, "-v"),
+        (args.answers, "--answers"),
+    ];
     c.args(flags.iter().filter(|f| f.0).map(|f| f.1));
     if args.trace {
         c.arg("--trace");

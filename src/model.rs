@@ -437,7 +437,7 @@ mod tests {
     use std::sync::Arc;
 
     fn example(file: &Path) -> Option<(Store, Problem)> {
-        let (statements, sorts) = crate::problem::load(file, None).ok()?;
+        let (statements, sorts) = crate::problem::load(file, None, false).ok()?;
         let mut st = Store::new();
         let problem = Problem::new("example".into(), statements, sorts, &mut st).ok()?;
         Some((st, problem))

@@ -365,11 +365,14 @@ pub struct Loader {
     pub statements: Vec<Statement>,
     /// The statements of a higher-order problem.
     pub thf: Vec<ThfStatement>,
+    /// Read the first-order statements of role `question` as conjectures
+    /// (`--answers`); else they are not supported.
+    pub questions: bool,
 }
 
 impl Loader {
     pub fn new(root: Option<PathBuf>) -> Self {
-        Loader { root, seen: HashSet::new(), statements: Vec::new(), thf: Vec::new() }
+        Loader { root, seen: HashSet::new(), statements: Vec::new(), thf: Vec::new(), questions: false }
     }
 
     fn resolve(&self, from: &Path, inc: &str) -> Option<PathBuf> {
@@ -459,8 +462,10 @@ impl Loader {
                 self.thf.push(ThfStatement { name, role_name, body, text, file: file.clone() });
                 continue;
             }
-            let Some(role) = Role::parse(&role_name) else {
-                return p.lex.err(&format!("unsupported role '{}'", role_name));
+            let role = match Role::parse(&role_name) {
+                Some(role) => role,
+                None if self.questions && role_name == "question" => Role::Conjecture,
+                None => return p.lex.err(&format!("unsupported role '{}'", role_name)),
             };
             let cnf = kind == "cnf";
             self.statements.push(Statement {

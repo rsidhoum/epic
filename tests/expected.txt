@@ -566,3 +566,7 @@ fmb-alternate.p              Satisfiable          --strategies models
 epr-countersat-eq.p          CounterSatisfiable   --strategies models
 ho-choice.p                  GaveUp               --strategies models
 drinker.p                    Theorem              --strategies default,models
+# --answers: a statement of role question is read as a conjecture;
+# without the option, the role is not supported, as before
+question.p                   Theorem              --strategies eres --answers
+question.p                   Inappropriate        --strategies eres

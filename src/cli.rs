@@ -20,6 +20,9 @@ or THF without type variables.
       --tptp-root DIR   where include() files are looked up (also $TPTP)
       --no-proof        do not print the proof or the model
       --no-certify      do not check the proof
+      --answers         read the statements of role question as
+                        conjectures (else, as without the option, they are
+                        not supported)
   -v, --verbose         print statistics, and first the features of the
                         problem and its class
       --trace           print every critical formula as it is added (stderr)
@@ -199,6 +202,8 @@ pub struct Args {
     pub trace: bool,
     pub print_tptp: bool,
     pub print_strategies: bool,
+    /// Read questions as conjectures.
+    pub answers: bool,
     /// Shuffle the input with this seed.
     pub shuffle: Option<u64>,
     /// The file of hints.
@@ -266,6 +271,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         trace: false,
         print_tptp: false,
         print_strategies: false,
+        answers: false,
         shuffle: None,
         hints: None,
         save_hints: None,
@@ -311,6 +317,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--trace" => a.trace = true,
             "--print-tptp" => a.print_tptp = true,
             "--print-strategies" => a.print_strategies = true,
+            "--answers" => a.answers = true,
             "--shuffle" => a.shuffle = Some(parse_value(&arg, &value()?)?),
             "--hints" => a.hints = Some(PathBuf::from(value()?)),
             "--save-hints" => a.save_hints = Some(PathBuf::from(value()?)),

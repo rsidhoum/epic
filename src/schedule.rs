@@ -133,7 +133,7 @@ mod tests {
         let rules = builtin();
         let mut count = 0;
         for file in files.iter().filter(|f| f.extension().is_some_and(|e| e == "p")) {
-            let Ok((statements, sorts)) = crate::problem::load(file, None) else { continue };
+            let Ok((statements, sorts)) = crate::problem::load(file, None, false) else { continue };
             let class = Features::new(&statements, sorts.is_some()).class();
             let before: &[&str] = if sorts.is_some() {
                 &HIGHER_ORDER

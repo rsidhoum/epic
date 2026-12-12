@@ -83,9 +83,16 @@ fn rejected(message: String) -> Rejected {
 }
 
 /// The formulas of a problem file and those it includes; a higher-order
-/// problem is translated, and has the types of its symbols.
-pub fn load(file: &Path, root: Option<PathBuf>) -> Result<(Vec<Statement>, Option<Sorts>), Rejected> {
+/// problem is translated, and has the types of its symbols. With
+/// `questions`, a first-order statement of role `question` is read as a
+/// conjecture.
+pub fn load(
+    file: &Path,
+    root: Option<PathBuf>,
+    questions: bool,
+) -> Result<(Vec<Statement>, Option<Sorts>), Rejected> {
     let mut loader = Loader::new(root);
+    loader.questions = questions;
     loader.load(file, None).map_err(rejected)?;
     if loader.thf.is_empty() {
         return Ok((loader.statements, None));
@@ -101,7 +108,7 @@ pub fn load(file: &Path, root: Option<PathBuf>) -> Result<(Vec<Statement>, Optio
 /// as an axiom whatever its role, since a hint is a formula that the
 /// search may derive, not one to refute.
 pub fn load_hints(file: &Path, root: Option<PathBuf>) -> Result<Vec<Statement>, String> {
-    let (hints, sorts) = load(file, root).map_err(|e| e.message)?;
+    let (hints, sorts) = load(file, root, false).map_err(|e| e.message)?;
     if sorts.is_some() {
         return Err("hints in thf are not supported".into());
     }

@@ -389,6 +389,7 @@ impl<'a> Printer<'a> {
             "theorem" => "theorem",
             "corollary" => "corollary",
             "conjecture" => "conjecture",
+            "question" => "question",
             "negated_conjecture" => "negated_conjecture",
             _ => "plain",
         };

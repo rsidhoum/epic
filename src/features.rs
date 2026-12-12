@@ -338,7 +338,7 @@ mod tests {
 
     fn features(example: &str) -> Features {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(example);
-        let (statements, sorts) = crate::problem::load(&file, None).ok().unwrap();
+        let (statements, sorts) = crate::problem::load(&file, None, false).ok().unwrap();
         Features::new(&statements, sorts.is_some())
     }
 

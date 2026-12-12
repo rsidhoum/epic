@@ -82,7 +82,7 @@ fn prove(mut args: Args) -> ExitCode {
     if limited {
         run::watchdog(name.clone(), Duration::from_secs_f64(args.time));
     }
-    let (mut statements, sorts) = match problem::load(&args.file, args.root.clone()) {
+    let (mut statements, sorts) = match problem::load(&args.file, args.root.clone(), args.answers) {
         Ok(s) => s,
         Err(e) => return reject(&name, e),
     };
