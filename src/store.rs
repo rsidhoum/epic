@@ -173,6 +173,22 @@ impl Store {
         id
     }
 
+    /// Every symbol weighs 1 in the order on terms, also those that an
+    /// input equation defines (`def_weights`), and the terms made so far
+    /// weigh what that gives. For one strategy, on its own copy of the
+    /// store: its definitions are then not rewritten away.
+    pub fn flat_weights(&mut self) {
+        self.def_weights.clear();
+        self.syms.iter_mut().for_each(|s| s.weight = 1);
+        // the arguments of a term were made before it
+        for t in 0..self.terms.len() {
+            if let TermNode::App(_, args) = &self.terms[t].node {
+                let kbo = args.iter().fold(1u32, |k, &a| k.saturating_add(self.terms[a as usize].kbo));
+                self.terms[t].kbo = kbo;
+            }
+        }
+    }
+
     /// The epsilon type of a symbol, if it is an epsilon symbol.
     pub fn eps_type_of_sym(&self, s: SymId) -> Option<u32> {
         match self.syms[s as usize].kind {

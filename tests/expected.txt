@@ -410,3 +410,10 @@ features.p                   Theorem              --schedule examples/schedule.t
 # --print-strategies prints the strategies of the schedule and stops: no
 # status
 goal.p                       <none>               --print-strategies --schedule examples/schedule.txt -s eres:sost:q=1age/4w,default
+# every symbol weighs 1 in the order on terms (nodw): a definition is
+# oriented from its larger side; principia.p then takes many more steps
+weights.p                    Unsatisfiable        --strategies eres
+weights.p                    Unsatisfiable        --strategies eres:nodw
+weights.p                    Unsatisfiable        --strategies unit:nodw
+weights.p                    Unsatisfiable        --strategies fifo:nodw
+principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:nodw

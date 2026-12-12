@@ -89,6 +89,9 @@ pub struct Strategy {
     lambdas: bool,
     /// Leave its extensionality axioms out (`noext`).
     noext: bool,
+    /// Every symbol weighs 1 in the order on terms, also those that an
+    /// input equation defines (`nodw`).
+    flat_weights: bool,
     /// Leave out the axioms that the selection does not take (`sine`,
     /// `sine15`, `sd2`, `sg5`); without a conjecture, guess the goal
     /// (`gtg`, `gtgp2`, `gtgs3`); leave out the unused definitions
@@ -126,7 +129,7 @@ impl Strategy {
             "eres" => Kind::Eres(eres::Options::default()),
             _ => return None,
         };
-        let (mut lambdas, mut noext) = (false, false);
+        let (mut lambdas, mut noext, mut flat_weights) = (false, false, false);
         let mut selection = sine::Selection::default();
         // each search reads its own settings
         for s in settings.into_iter().flat_map(|s| s.split(':')) {
@@ -137,6 +140,10 @@ impl Strategy {
                 }
                 "noext" => {
                     noext = true;
+                    true
+                }
+                "nodw" => {
+                    flat_weights = true;
                     true
                 }
                 _ if selection.set(s) => true,
@@ -150,7 +157,7 @@ impl Strategy {
                 return None;
             }
         }
-        Some(Strategy { name: name.to_string(), kind, lambdas, noext, selection })
+        Some(Strategy { name: name.to_string(), kind, lambdas, noext, flat_weights, selection })
     }
 
     /// The strategy as a string, its settings in a fixed order, the default
@@ -161,7 +168,7 @@ impl Strategy {
             Kind::Unit(o) => ("unit", o.settings()),
             Kind::Eres(o) => ("eres", o.settings()),
         };
-        let common = [(self.lambdas, "lam"), (self.noext, "noext")];
+        let common = [(self.lambdas, "lam"), (self.noext, "noext"), (self.flat_weights, "nodw")];
         let common = common.iter().filter(|c| c.0).map(|c| c.1.to_string());
         let all = common.chain(self.selection.settings()).chain(settings);
         std::iter::once(name.to_string()).chain(all).collect::<Vec<_>>().join(":")
@@ -182,6 +189,9 @@ impl Strategy {
         config: &'a Config,
         options: instgen::Options,
     ) -> Option<Box<dyn Search<'a> + 'a>> {
+        if self.flat_weights {
+            st.flat_weights();
+        }
         match self.kind {
             Kind::InstGen(s) => {
                 let mut r = Refutation::new(st, problem, config);
@@ -413,6 +423,9 @@ mod tests {
             "eres:pe5:prep",
             "eres:urr:flr:nores",
             "fifo:sg4:lam",
+            "eres:nodw",
+            "unit:neg:nodw",
+            "cost:nodw:axioms",
         ]
         .iter()
         .map(|s| s.to_string())

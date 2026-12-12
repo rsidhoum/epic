@@ -58,6 +58,10 @@ Strategies:
                                       symbol in at most N formulas
                           NAME:updr   leave out the definitions of
                                       predicates used nowhere else
+                          NAME:nodw   every symbol weighs 1 in the order
+                                      on terms, also one that an input
+                                      equation defines, which then is
+                                      not rewritten away
                         in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality
