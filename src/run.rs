@@ -6,10 +6,11 @@ use crate::problem::Problem;
 use crate::proof;
 use crate::refutation::{Config, Proof};
 use crate::store::Store;
-use crate::strategy::{Outcome, Search, Step};
+use crate::strategy::{Outcome, Search, Step, Strategy};
 use std::io::Write;
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The stack of a thread: terms and formulas are walked recursively.
@@ -111,7 +112,8 @@ impl Run<'_> {
                     members.remove(i);
                 }
                 Step::Done(outcome) => {
-                    self.finish(m.number, &mut *m.search, outcome);
+                    let strategy = &self.args.strategies[m.number];
+                    self.finish(m.number, strategy, &mut *m.search, outcome);
                     return; // another strategy reports
                 }
             }
@@ -124,16 +126,16 @@ impl Run<'_> {
     }
 
     /// Runs a schedule: each of the threads takes the next strategy of the
-    /// list, on its own copy of the store, and runs it alone until it
-    /// stops or its time is over; then it takes the next one. A strategy
-    /// without a time runs until the end.
+    /// list (`Turns`), on its own copy of the store, and runs it alone
+    /// until it stops or its time is over; then it takes the next one. A
+    /// strategy without a time runs until the end.
     fn run_in_turn(&self, st: Store) -> u8 {
-        let next = AtomicUsize::new(0);
+        let turns = Turns::new(&self.args.strategies, self.args.repeat);
         std::thread::scope(|scope| {
             for _ in 0..self.args.cores {
                 std::thread::Builder::new()
                     .stack_size(STACK)
-                    .spawn_scoped(scope, || self.take_turns(&st, &next))
+                    .spawn_scoped(scope, || self.take_turns(&st, &turns))
                     .expect("cannot start a thread");
             }
         });
@@ -142,12 +144,10 @@ impl Run<'_> {
         self.report(None, &gave_up).unwrap_or(1)
     }
 
-    /// Runs the strategies of the schedule that `next` gives, one after the
-    /// other, until one has an answer.
-    fn take_turns(&self, st: &Store, next: &AtomicUsize) {
-        loop {
-            let number = next.fetch_add(1, Ordering::SeqCst);
-            let Some(strategy) = self.args.strategies.get(number) else { return };
+    /// Runs the strategies that `turns` gives, one after the other, until
+    /// one has an answer.
+    fn take_turns(&self, st: &Store, turns: &Turns) {
+        while let Some((number, strategy)) = turns.wait() {
             // the time of the strategy counts from here, its start included
             let end = strategy.time().map(|t| Instant::now() + t);
             let deadline = match (self.config.deadline, end) {
@@ -157,18 +157,25 @@ impl Run<'_> {
             let config = Config { deadline, ..self.config.clone() };
             let mut st = st.clone();
             let Some(mut search) = strategy.start(&mut st, self.problem, &config, self.args.instgen) else {
+                turns.stopped(number, false);
                 continue;
             };
             loop {
                 match search.step() {
                     Step::Continue => {}
-                    Step::Stopped => break,
+                    Step::Stopped => {
+                        turns.stopped(number, false);
+                        break;
+                    }
                     // its time is over, not that of the run
-                    Step::Done(Outcome::Timeout) if !self.config.expired() => break,
+                    Step::Done(Outcome::Timeout) if !self.config.expired() => {
+                        turns.stopped(number, true);
+                        break;
+                    }
                     Step::Done(outcome) => {
                         // the proof is made in the time of the run
                         search.refutation().config = self.config;
-                        self.finish(number, &mut *search, outcome);
+                        self.finish(number, &strategy, &mut *search, outcome);
                         return; // another strategy reports
                     }
                 }
@@ -178,14 +185,20 @@ impl Run<'_> {
 
     /// Reports the answer of a search and ends the process, unless another
     /// strategy reports.
-    fn finish<'a>(&self, number: usize, search: &mut (dyn Search<'a> + 'a), outcome: Outcome) {
+    fn finish<'a>(
+        &self,
+        number: usize,
+        strategy: &Strategy,
+        search: &mut (dyn Search<'a> + 'a),
+        outcome: Outcome,
+    ) {
         if outcome == Outcome::Proved {
             PROVED.store(true, Ordering::SeqCst);
         }
         let answer = self.answer(search, outcome);
         // end the process at once: freeing the searches can take longer
         // than the margin left before the time limit
-        if let Some(code) = self.report(Some((number, search.refutation().st)), &answer) {
+        if let Some(code) = self.report(Some((number, strategy, search.refutation().st)), &answer) {
             process::exit(code.into());
         }
     }
@@ -226,7 +239,7 @@ impl Run<'_> {
 
     /// Prints the answer (of a strategy, with its store) and returns the
     /// exit code, unless someone else reports one.
-    fn report(&self, winner: Option<(usize, &Store)>, answer: &Answer) -> Option<u8> {
+    fn report(&self, winner: Option<(usize, &Strategy, &Store)>, answer: &Answer) -> Option<u8> {
         let mut out = std::io::stdout().lock();
         if answer.outcome != Outcome::Proved && PROVED.load(Ordering::SeqCst) {
             return None;
@@ -244,27 +257,25 @@ impl Run<'_> {
         if answer.outcome == Outcome::GaveUp {
             println!("% Every strategy stopped without an answer.");
         }
-        if let (Some((_, st)), Some(proof), true) = (winner, &answer.proof, self.args.proof) {
+        if let (Some((_, _, st)), Some(proof), true) = (winner, &answer.proof, self.args.proof) {
             let problem = self.problem.with(&proof.defined);
             proof::print(st, problem.as_ref().unwrap_or(self.problem), proof);
         }
-        if let (Some((k, st)), Some(file), Outcome::Proved) = (winner, &self.args.save_hints, answer.outcome)
+        if let (Some((_, strategy, st)), Some(file), Outcome::Proved) =
+            (winner, &self.args.save_hints, answer.outcome)
         {
-            let head = format!(
-                "% the clauses derived by {} for its proof of {}\n",
-                self.args.strategies[k], self.problem.name
-            );
+            let head =
+                format!("% the clauses derived by {strategy} for its proof of {}\n", self.problem.name);
             if let Err(e) = std::fs::write(file, head + &hints_file(st, &answer.hints)) {
                 eprintln!("epic: --save-hints {}: {e}", file.display());
             }
         }
-        if let (Some((k, _)), true) = (winner, self.args.verbose) {
+        if let (Some((k, strategy, _)), true) = (winner, self.args.verbose) {
             let Args { strategies, cores, .. } = self.args;
             let s = if *cores > 1 { "s" } else { "" };
             let how = if self.timed() { "in turn" } else { "side by side" };
             println!(
-                "% strategy: {}, {} of {} run {how} on {cores} thread{s}",
-                strategies[k],
+                "% strategy: {strategy}, {} of {} run {how} on {cores} thread{s}",
                 k + 1,
                 strategies.len()
             );
@@ -285,4 +296,89 @@ fn hints_file(st: &Store, clauses: &[Vec<Lit>]) -> String {
         out += &format!("cnf(hint{}, axiom, ({})).\n", i + 1, lits.join(" | "));
     }
     out
+}
+
+/// The order of a schedule: the strategies of the list, one after the
+/// other; with `--repeat`, once all of them have stopped, again those that
+/// used all their time, with twice the time of the round before.
+struct Turns<'a> {
+    list: &'a [Strategy],
+    repeat: bool,
+    state: Mutex<TurnState>,
+    changed: Condvar,
+}
+
+struct TurnState {
+    round: u32,
+    /// The next strategy of the round.
+    next: usize,
+    /// Those started and not yet stopped.
+    running: usize,
+    /// Those that may run again: they have a time, and have used it all.
+    again: Vec<bool>,
+}
+
+/// What a schedule has to run now.
+enum Turn {
+    /// The number of a strategy in the list, and the strategy with its
+    /// time in this round.
+    Run(usize, Box<Strategy>),
+    /// Nothing until a running strategy stops.
+    Wait,
+    End,
+}
+
+impl<'a> Turns<'a> {
+    fn new(list: &'a [Strategy], repeat: bool) -> Self {
+        let again = list.iter().map(|s| s.time().is_some()).collect();
+        let state = TurnState { round: 0, next: 0, running: 0, again };
+        Turns { list, repeat, state: Mutex::new(state), changed: Condvar::new() }
+    }
+
+    /// The next strategy to run, once there is one; `None` at the end.
+    fn wait(&self) -> Option<(usize, Strategy)> {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            match self.take(&mut s) {
+                Turn::Run(k, strategy) => return Some((k, *strategy)),
+                Turn::Wait => s = self.changed.wait(s).unwrap(),
+                Turn::End => return None,
+            }
+        }
+    }
+
+    fn take(&self, s: &mut TurnState) -> Turn {
+        loop {
+            if let Some(k) = (s.next..self.list.len()).find(|&k| s.round == 0 || s.again[k]) {
+                s.next = k + 1;
+                s.running += 1;
+                let strategy = &self.list[k];
+                let twice = 1u32.checked_shl(s.round).unwrap_or(u32::MAX);
+                let strategy = match strategy.time() {
+                    Some(t) if s.round > 0 => strategy.with_time(Some(t.saturating_mul(twice))),
+                    _ => strategy.clone(),
+                };
+                return Turn::Run(k, Box::new(strategy));
+            }
+            s.next = self.list.len();
+            if s.running > 0 {
+                return Turn::Wait;
+            }
+            if !self.repeat || !s.again.contains(&true) {
+                return Turn::End;
+            }
+            s.round += 1;
+            s.next = 0;
+        }
+    }
+
+    /// Strategy `k` has stopped; `again` if it used all its time, so that
+    /// more time could help.
+    fn stopped(&self, k: usize, again: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.running -= 1;
+        s.again[k] &= again;
+        drop(s);
+        self.changed.notify_all();
+    }
 }

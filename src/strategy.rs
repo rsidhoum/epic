@@ -177,6 +177,19 @@ impl Strategy {
         self.time
     }
 
+    /// The same strategy with another time, or none; its name says it.
+    pub fn with_time(&self, time: Option<Duration>) -> Strategy {
+        let body = match self.time {
+            Some(_) => self.name.rsplit_once('@').map_or(&*self.name, |(body, _)| body),
+            None => &self.name,
+        };
+        let name = match time {
+            Some(t) => format!("{body}@{}", t.as_secs_f64()),
+            None => body.to_string(),
+        };
+        Strategy { name, time, ..self.clone() }
+    }
+
     /// The strategy as a string, its settings in a fixed order, the default
     /// ones left out: `parse` reads it as the same strategy.
     pub fn canonical(&self) -> String {
@@ -487,7 +500,14 @@ mod tests {
         for bad in ["eres@", "eres@0", "eres@1.2.3", "eres@x", "eres@1e3", "eres@99999999999999999999999"] {
             assert_eq!(time(bad), None, "{bad}");
         }
+        let s = Strategy::parse("eres:q=1age/4w@neg@0.25").unwrap();
+        let twice = s.with_time(Some(Duration::from_millis(500)));
+        assert_eq!((twice.to_string(), twice.time()), ("eres:q=1age/4w@neg@0.5".into(), Some(500 * MS)));
+        assert_eq!(twice.with_time(None).to_string(), "eres:q=1age/4w@neg");
+        assert_eq!(Strategy::parse("eres").unwrap().with_time(Some(2 * MS)).to_string(), "eres@0.002");
     }
+
+    const MS: Duration = Duration::from_millis(1);
 
     /// Every setting that the usage text describes is in the test above.
     #[test]

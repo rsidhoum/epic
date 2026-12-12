@@ -421,3 +421,8 @@ principia.p                  Unsatisfiable        --strategies eres:head:depth:a
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1
 principia.p                  Unsatisfiable        --strategies eres@0.3,unit:neg@0.2,eres:head:depth:a7 --cores 1
+# --repeat: once every strategy of the schedule has stopped, those that
+# used all their time run again with twice the time (eres:sos gives up and
+# is not repeated)
+principia.p                  GaveUp               --strategies eres:sos@0.1,eres:head:depth:a7@0.001 --cores 1
+principia.p                  Unsatisfiable        --strategies eres:sos@0.1,eres:head:depth:a7@0.001 --cores 1 --repeat

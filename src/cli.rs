@@ -99,6 +99,9 @@ Strategies:
                         the next one of the list when its own stops (one
                         without a time runs until the end); --shares is
                         then not used
+      --repeat          once every strategy of a schedule has stopped,
+                        run again those that used all their time, with
+                        twice the time of the round before
 
 Instance generation:
       --batch N         most instances added per round (2048), unless the
@@ -134,6 +137,8 @@ pub struct Args {
     pub shares: Vec<f64>,
     /// Threads, at most one per strategy.
     pub cores: usize,
+    /// Run a schedule again, with doubled times, while time is left.
+    pub repeat: bool,
     pub instgen: instgen::Options,
 }
 
@@ -173,6 +178,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         schedule: Vec::new(),
         shares: Vec::new(),
         cores: 0,
+        repeat: false,
         instgen: instgen::Options {
             batch: 2048,
             max_weight: 400,
@@ -212,6 +218,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "-s" | "--strategies" => strategies = value()?,
             "--schedule" => table = Some(value()?),
             "--cores" => a.cores = parse_value(&arg, &value()?)?,
+            "--repeat" => a.repeat = true,
             "--shares" => {
                 a.shares = value()?.split(',').map(|x| parse_value(&arg, x)).collect::<Result<_, _>>()?
             }
