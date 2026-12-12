@@ -177,6 +177,13 @@ fn spawn(
     if let Some(seed) = args.shuffle {
         c.arg("--shuffle").arg(seed.to_string());
     }
+    if let Some(file) = &args.hints {
+        c.arg("--hints").arg(file);
+    }
+    // the child that proves writes the file
+    if let Some(file) = &args.save_hints {
+        c.arg("--save-hints").arg(file);
+    }
     let o = &args.instgen;
     c.arg("--batch").arg(o.batch.to_string());
     c.arg("--max-weight").arg(o.max_weight.to_string());
