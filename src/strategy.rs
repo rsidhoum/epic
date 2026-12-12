@@ -569,6 +569,8 @@ mod tests {
             "eres:sos@0.5",
             "fifo@2",
             "unit:neg:q=2far.w/2w@neg/1age@-goal@1.25",
+            "fifo:simp",
+            "eres:nodw:simp:sine",
         ]
         .iter()
         .map(|s| s.to_string())

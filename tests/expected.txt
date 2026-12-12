@@ -476,6 +476,9 @@ auto-order.p                 Unsatisfiable        --strategies eres:ord=auto
 kbo-weights.p                Unsatisfiable        --strategies eres:ord=auto
 epr.p                        Unsatisfiable        --strategies eres:ord=auto
 group.p                      Unsatisfiable        --strategies fifo:ord=auto:lpo
+# formulas rewritten before the search (simp): the links of each input
+# are checked when they are made, and are part of the proof
+simplify.p                   Theorem              --strategies fifo:simp,cost:simp,eres:simp,unit:simp
 # a strategy with a time (NAME@SECONDS) stops after it, and the next one of
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1

@@ -1,5 +1,6 @@
 //! Rewriting of the input formulas before the search, by settings common to
-//! every search.
+//! every search: `simp` drops `$true` and `$false` and merges nested
+//! connectives (`simplify`).
 //!
 //! A strategy with such a setting rewrites each statement F into a formula
 //! M, in its own store. The search reads the translation of M in place of
@@ -41,24 +42,153 @@ const CHECK_CONFLICTS: usize = 10_000;
 
 /// The settings that rewrite the input formulas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Settings {}
+pub struct Settings {
+    /// Drop `$true` and `$false`, double negations and quantifiers without
+    /// their variable, and merge nested conjunctions and disjunctions
+    /// (`simp`).
+    pub simp: bool,
+}
 
 impl Settings {
     /// Read a setting of a strategy string; false if it is none of these.
-    pub fn set(&mut self, _s: &str) -> bool {
-        false
+    pub fn set(&mut self, s: &str) -> bool {
+        match s {
+            "simp" => self.simp = true,
+            _ => return false,
+        }
+        true
     }
 
     /// The settings that `set` reads to make these.
     pub fn settings(&self) -> Vec<String> {
-        Vec::new()
+        let all = [(self.simp, "simp")];
+        all.iter().filter(|s| s.0).map(|s| s.1.to_string()).collect()
     }
 
     /// Per statement, its formula rewritten, or `None` if no rewrite
     /// changes it. The statements are closed, with one variable per
     /// quantifier, each with a name of its own (`Apart`).
     fn apply(&self, statements: &[Statement]) -> Vec<Option<PForm>> {
-        vec![None; statements.len()]
+        let rewrite = |s: &Statement| {
+            let (mut f, mut changed) = (s.form.clone(), false);
+            if self.simp {
+                f = simplify(f, &mut changed);
+            }
+            changed.then_some(f)
+        };
+        statements.iter().map(rewrite).collect()
+    }
+}
+
+/// `f` without `$true` and `$false` (unless it is one of them), double
+/// negations and quantifiers without their variable, with nested
+/// conjunctions and disjunctions merged; `changed` is set if this changes
+/// anything. The operands of an equivalence stay as they are: their
+/// quantifiers have both forces, and a quantifier whose body changes needs
+/// a link of one force.
+fn simplify(f: PForm, changed: &mut bool) -> PForm {
+    match f {
+        PForm::Not(a) => {
+            let a = simplify(*a, changed);
+            negation(a, changed)
+        }
+        PForm::And(xs) => junction(xs, true, changed),
+        PForm::Or(xs) => junction(xs, false, changed),
+        PForm::Imp(a, b) => match (simplify(*a, changed), simplify(*b, changed)) {
+            (PForm::False, _) | (_, PForm::True) => {
+                *changed = true;
+                PForm::True
+            }
+            (PForm::True, b) => {
+                *changed = true;
+                b
+            }
+            (a, PForm::False) => {
+                *changed = true;
+                negation(a, changed)
+            }
+            (a, b) => PForm::Imp(Box::new(a), Box::new(b)),
+        },
+        PForm::Iff(a, b) => match (*a, *b) {
+            (PForm::True, x) | (x, PForm::True) => {
+                *changed = true;
+                x
+            }
+            (PForm::False, x) | (x, PForm::False) => {
+                *changed = true;
+                negation(x, changed)
+            }
+            (a, b) => PForm::Iff(Box::new(a), Box::new(b)),
+        },
+        PForm::Forall(vs, body) => quantified(false, vs, simplify(*body, changed), changed),
+        PForm::Exists(vs, body) => quantified(true, vs, simplify(*body, changed), changed),
+        f => f,
+    }
+}
+
+/// `~a`, simplified.
+fn negation(a: PForm, changed: &mut bool) -> PForm {
+    match a {
+        PForm::True => {
+            *changed = true;
+            PForm::False
+        }
+        PForm::False => {
+            *changed = true;
+            PForm::True
+        }
+        PForm::Not(b) => {
+            *changed = true;
+            *b
+        }
+        a => PForm::Not(Box::new(a)),
+    }
+}
+
+/// The conjunction (`and`) or disjunction of `xs`, simplified.
+fn junction(xs: Vec<PForm>, and: bool, changed: &mut bool) -> PForm {
+    let (unit, zero) = if and { (PForm::True, PForm::False) } else { (PForm::False, PForm::True) };
+    let mut out = Vec::with_capacity(xs.len());
+    for x in xs {
+        match (simplify(x, changed), and) {
+            (PForm::True, true) | (PForm::False, false) => *changed = true,
+            (PForm::False, true) | (PForm::True, false) => {
+                *changed = true;
+                return zero;
+            }
+            (PForm::And(ys), true) | (PForm::Or(ys), false) => {
+                *changed = true;
+                out.extend(ys);
+            }
+            (y, _) => out.push(y),
+        }
+    }
+    match out.len() {
+        0 => {
+            *changed = true;
+            unit
+        }
+        1 => {
+            *changed = true;
+            out.pop().expect("one operand")
+        }
+        _ if and => PForm::And(out),
+        _ => PForm::Or(out),
+    }
+}
+
+/// The quantifier on `vars` over `body`, without the variables that do not
+/// occur in it (a quantifier without its variable translates to its body).
+fn quantified(exists: bool, vars: Vec<String>, body: PForm, changed: &mut bool) -> PForm {
+    let mut free = Vec::new();
+    free_vars(&body, &mut Vec::new(), &mut free);
+    let n = vars.len();
+    let vars: Vec<String> = vars.into_iter().filter(|v| free.contains(v)).collect();
+    *changed |= vars.len() < n;
+    match (vars.is_empty(), exists) {
+        (true, _) => body,
+        (false, true) => PForm::Exists(vars, Box::new(body)),
+        (false, false) => PForm::Forall(vars, Box::new(body)),
     }
 }
 
@@ -746,6 +876,42 @@ mod tests {
         // a quantifier of M that comes from none of F
         let r = rewritten(&mut st, &problem, &[(1, "! [Y] : q")]);
         assert_eq!(r.counts, Counts { changed: 1, fallback: 1, links: 0 });
+    }
+
+    /// The rewritings of `simp`, as written by `show_formula`.
+    #[test]
+    fn simplification_drops_constants_and_merges_connectives() {
+        let simp = |src: &str| {
+            let mut changed = false;
+            let f = simplify(formula(src), &mut changed);
+            (crate::tptp::show_formula(&f), changed)
+        };
+        let same = |src: &str| {
+            let (out, changed) = simp(src);
+            assert!(!changed, "{src} gives {out}");
+        };
+        let gives = |src: &str, want: &str| {
+            let want = crate::tptp::show_formula(&formula(want));
+            assert_eq!(simp(src), (want, true), "{src}");
+        };
+        gives("! [X] : ((p(X) & $true) | $false)", "! [X] : p(X)");
+        gives("~ ~ p", "p");
+        gives("~ $true | q", "q");
+        gives("p & (q & (r & s))", "p & q & r & s");
+        gives("p | (q | $true)", "$true");
+        gives("p & $false", "$false");
+        gives("$false => p", "$true");
+        gives("p => $false", "~ p");
+        gives("~ p => $false", "p");
+        gives("$true => p", "p");
+        gives("p <=> $true", "p");
+        gives("$false <=> ~ p", "p");
+        gives("! [X] : ? [Y] : p(X)", "! [X] : p(X)");
+        gives("! [X] : (p(X) | ~ $true)", "! [X] : p(X)");
+        // nothing changes inside an operand of an equivalence
+        same("(! [X] : (p(X) | $false)) <=> q");
+        same("p & (q | r) & ~ s");
+        same("! [X] : (p(X) => q(X))");
     }
 
     /// Without a change, the search reads the input formulas.
