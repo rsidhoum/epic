@@ -66,6 +66,8 @@ Strategies:
                           NAME:simp   drop $true, $false and double
                                       negations, merge nested & and |,
                                       before the search
+                          NAME:ms     move quantifiers inward
+                                      (miniscoping) before the search
                           NAME:nodw   every symbol weighs 1 in the order
                                       on terms, also one that an input
                                       equation defines, which then is

@@ -1,6 +1,6 @@
 //! Rewriting of the input formulas before the search, by settings common to
 //! every search: `simp` drops `$true` and `$false` and merges nested
-//! connectives (`simplify`).
+//! connectives (`simplify`), `ms` moves quantifiers inward (`miniscope`).
 //!
 //! A strategy with such a setting rewrites each statement F into a formula
 //! M, in its own store. The search reads the translation of M in place of
@@ -47,6 +47,8 @@ pub struct Settings {
     /// their variable, and merge nested conjunctions and disjunctions
     /// (`simp`).
     pub simp: bool,
+    /// Move quantifiers inward (`ms`).
+    pub ms: bool,
 }
 
 impl Settings {
@@ -54,6 +56,7 @@ impl Settings {
     pub fn set(&mut self, s: &str) -> bool {
         match s {
             "simp" => self.simp = true,
+            "ms" => self.ms = true,
             _ => return false,
         }
         true
@@ -61,7 +64,7 @@ impl Settings {
 
     /// The settings that `set` reads to make these.
     pub fn settings(&self) -> Vec<String> {
-        let all = [(self.simp, "simp")];
+        let all = [(self.simp, "simp"), (self.ms, "ms")];
         all.iter().filter(|s| s.0).map(|s| s.1.to_string()).collect()
     }
 
@@ -73,6 +76,9 @@ impl Settings {
             let (mut f, mut changed) = (s.form.clone(), false);
             if self.simp {
                 f = simplify(f, &mut changed);
+            }
+            if self.ms {
+                f = miniscope(f, &mut changed);
             }
             changed.then_some(f)
         };
@@ -189,6 +195,129 @@ fn quantified(exists: bool, vars: Vec<String>, body: PForm, changed: &mut bool) 
         (true, _) => body,
         (false, true) => PForm::Exists(vars, Box::new(body)),
         (false, false) => PForm::Forall(vars, Box::new(body)),
+    }
+}
+
+/// `f` with its quantifiers moved inward, from the inside out (`push`);
+/// `changed` is set if one moves. The operands of an equivalence stay as
+/// they are, and no quantifier moves past another.
+fn miniscope(f: PForm, changed: &mut bool) -> PForm {
+    let mut inward = |exists: bool, vars: Vec<String>, body: PForm| {
+        let mut f = miniscope(body, changed);
+        for x in vars.into_iter().rev() {
+            f = match push(exists, &x, f) {
+                Ok(g) => {
+                    *changed = true;
+                    g
+                }
+                Err(g) => quantifier(exists, x, g),
+            };
+        }
+        f
+    };
+    match f {
+        PForm::Not(a) => PForm::Not(Box::new(miniscope(*a, changed))),
+        PForm::And(xs) => PForm::And(xs.into_iter().map(|x| miniscope(x, changed)).collect()),
+        PForm::Or(xs) => PForm::Or(xs.into_iter().map(|x| miniscope(x, changed)).collect()),
+        PForm::Imp(a, b) => {
+            let a = miniscope(*a, changed);
+            PForm::Imp(Box::new(a), Box::new(miniscope(*b, changed)))
+        }
+        PForm::Forall(vs, body) => inward(false, vs, *body),
+        PForm::Exists(vs, body) => inward(true, vs, *body),
+        f => f,
+    }
+}
+
+/// The quantifier on `x` (`exists`, or for all) over `a`, where the
+/// quantifiers of `a` are already moved inward, with the quantifier moved
+/// into `a`; `Err(a)` if it stays above it. It goes when `x` does not occur
+/// in `a`; for all distributes over a conjunction (and exists over a
+/// disjunction): a copy of it goes into each operand with `x`; over a
+/// disjunction, for all goes over the operands with `x` only (and exists
+/// over a conjunction); it goes through a negation as the other quantifier;
+/// over an implication with `x` on one side only, into that side, as the
+/// other quantifier if it is the antecedent.
+fn push(exists: bool, x: &str, a: PForm) -> Result<PForm, PForm> {
+    if !occurs(x, &a) {
+        return Ok(a);
+    }
+    match a {
+        PForm::And(xs) => junction_push(exists, x, xs, true),
+        PForm::Or(xs) => junction_push(exists, x, xs, false),
+        // only if it goes further in: alone it changes the epsilon term
+        PForm::Not(b) => match push(!exists, x, *b) {
+            Ok(c) => Ok(PForm::Not(Box::new(c))),
+            Err(b) => Err(PForm::Not(Box::new(b))),
+        },
+        PForm::Imp(b, c) => match (occurs(x, &b), occurs(x, &c)) {
+            (false, _) => Ok(PForm::Imp(b, Box::new(inside(exists, x, *c)))),
+            (_, false) => Ok(PForm::Imp(Box::new(inside(!exists, x, *b)), c)),
+            _ => Err(PForm::Imp(b, c)),
+        },
+        a => Err(a),
+    }
+}
+
+/// The quantifier on `x` over `a`, moved as far in as it goes.
+fn inside(exists: bool, x: &str, a: PForm) -> PForm {
+    push(exists, x, a).unwrap_or_else(|a| quantifier(exists, x.to_string(), a))
+}
+
+/// `push` over the conjunction (`and`) or disjunction of `xs`.
+fn junction_push(exists: bool, x: &str, xs: Vec<PForm>, and: bool) -> Result<PForm, PForm> {
+    let rebuild = |ys| if and { PForm::And(ys) } else { PForm::Or(ys) };
+    if and != exists {
+        // a copy in each operand with x
+        let ys = xs.into_iter().map(|y| if occurs(x, &y) { inside(exists, x, y) } else { y });
+        return Ok(rebuild(ys.collect()));
+    }
+    let with = xs.iter().filter(|y| occurs(x, y)).count();
+    if with == xs.len() {
+        return Err(rebuild(xs));
+    }
+    // one quantifier over the operands with x, in the place of the first
+    let (mut group, mut ys) = (Vec::new(), Vec::new());
+    let mut place = None;
+    for y in xs {
+        if occurs(x, &y) {
+            place.get_or_insert(ys.len());
+            group.push(y);
+        } else {
+            ys.push(y);
+        }
+    }
+    let group = match group.len() {
+        1 => inside(exists, x, group.pop().expect("one operand")),
+        _ => quantifier(exists, x.to_string(), rebuild(group)),
+    };
+    ys.insert(place.expect("an operand with x"), group);
+    Ok(rebuild(ys))
+}
+
+/// The quantifier on `x` over `body`.
+fn quantifier(exists: bool, x: String, body: PForm) -> PForm {
+    if exists { PForm::Exists(vec![x], Box::new(body)) } else { PForm::Forall(vec![x], Box::new(body)) }
+}
+
+/// Does the variable `x` occur in `f`? (Names are apart: an occurrence is
+/// free.)
+fn occurs(x: &str, f: &PForm) -> bool {
+    fn term(x: &str, t: &PTerm) -> bool {
+        match t {
+            PTerm::Var(y) => x == y,
+            PTerm::App(_, args) => args.iter().any(|a| term(x, a)),
+            PTerm::Eps(_, body) => occurs(x, body),
+        }
+    }
+    match f {
+        PForm::True | PForm::False => false,
+        PForm::Atom(_, args) => args.iter().any(|a| term(x, a)),
+        PForm::Eq(a, b) => term(x, a) || term(x, b),
+        PForm::Not(a) => occurs(x, a),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().any(|y| occurs(x, y)),
+        PForm::Imp(a, b) | PForm::Iff(a, b) => occurs(x, a) || occurs(x, b),
+        PForm::Forall(_, b) | PForm::Exists(_, b) => occurs(x, b),
     }
 }
 
@@ -912,6 +1041,42 @@ mod tests {
         same("(! [X] : (p(X) | $false)) <=> q");
         same("p & (q | r) & ~ s");
         same("! [X] : (p(X) => q(X))");
+    }
+
+    /// The formulas that `miniscope` gives, before the copies get names of
+    /// their own; their walks are tested above.
+    #[test]
+    fn miniscoping_moves_quantifiers_inward() {
+        let gives = |src: &str, want: &str| {
+            let mut changed = false;
+            let f = miniscope(formula(src), &mut changed);
+            let want = crate::tptp::show_formula(&formula(want));
+            assert_eq!((crate::tptp::show_formula(&f), changed), (want, true), "{src}");
+        };
+        gives("! [Y] : ? [X] : (p(X) | q(Y))", "(? [X] : p(X)) | (! [Y] : q(Y))");
+        gives("? [X] : ! [Z] : (r(X,Z) | q)", "(? [X] : ! [Z] : r(X,Z)) | q");
+        gives("? [X] : ! [Y] : (p(X) => p(Y))", "(! [X] : p(X)) => (! [Y] : p(Y))");
+        gives("! [X] : (a(X) & ! [Y] : (b(X) | c(Y)))", "(! [X] : a(X)) & ((! [X] : b(X)) | (! [Y] : c(Y)))");
+        gives(
+            "! [A] : (p(A) & q(A) & ? [Y] : ! [Z] : ? [W] : (r(Y,Z,W) | s))",
+            "(! [A] : p(A)) & (! [A] : q(A)) & ((? [Y] : ! [Z] : ? [W] : r(Y,Z,W)) | s)",
+        );
+        // exists over a conjunction, through a negation
+        gives("? [X] : (p(X) & q(X) & r)", "(? [X] : (p(X) & q(X))) & r");
+        gives("! [X] : ~ (p(X) & r)", "~ ((? [X] : p(X)) & r)");
+        gives("! [X] : p", "p");
+        let same = |src: &str| {
+            let mut changed = false;
+            let f = miniscope(formula(src), &mut changed);
+            assert!(!changed, "{src} gives {}", crate::tptp::show_formula(&f));
+        };
+        // no quantifier moves past another, nor into an equivalence, nor
+        // through a negation alone
+        same("! [X] : ? [Y] : r(X,Y)");
+        same("! [X] : (p(X) <=> q)");
+        same("! [X] : ~ p(X)");
+        same("! [X] : (p(X) => q(X))");
+        same("! [X] : (p(X) | q(X))");
     }
 
     /// Without a change, the search reads the input formulas.

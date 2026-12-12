@@ -570,6 +570,8 @@ mod tests {
             "fifo@2",
             "unit:neg:q=2far.w/2w@neg/1age@-goal@1.25",
             "fifo:simp",
+            "eres:ms",
+            "unit:neg:simp:ms",
             "eres:nodw:simp:sine",
         ]
         .iter()
