@@ -1,0 +1,161 @@
+# How `eres` and `unit` choose what to give
+
+`eres` (epsilon resolution) and `unit` (its unit-resulting fragment) are
+given-clause searches. The clauses they keep (facts, in `unit`) wait; one
+at a time, a waiting clause is *given*: it becomes active and makes its
+inferences with the active clauses. Which clause is given next decides
+most of what the search finds in its time. This page lists the settings
+that decide it. All of them are off by default, and none changes what a
+proof is: every proof is still a list of critical formulas checked by
+the RUP checker. A setting that drops clauses only makes a strategy give
+up sooner; it never makes it claim anything else.
+
+Settings follow the name of the search, separated by colons:
+`epic -s eres:wait:q=1age/4w FILE`. `epic --help` lists them all.
+
+## Input clauses
+
+`eres` and `unit` give the clauses of the input first, before any
+derived one. With `eres:wait`, the input clauses wait in the queues as
+derived ones do (the definitions of a higher-order problem are still
+given first), as in Vampire and E.
+
+## Queues
+
+The waiting clauses are in *queues*, and a *plan* says which queue gives
+the next clause. `q=PLAN` sets it:
+
+```
+eres:q=1age/4w@neg/4w@-neg      the default of eres
+unit:q=4w/1age                  the default of unit
+```
+
+A plan is at most six queues joined by `/`. Each queue is the number of
+picks it makes in a round, its order, and maybe a class: `4w@neg` makes
+four picks in a row, the lightest clause first, among the clauses
+without a positive literal; `@-neg` takes the others. In a round the
+first queue makes its picks, then the second, and so on; a queue with
+nothing left passes its turn to the next. With `rq`, the queue of each
+pick is drawn at random with the odds of its picks (`seedN` sets the
+seed). The older settings are plans too: `eres:aN` is
+`Nage/...w@neg/...w@-neg` out of nine picks, `eres:depth` replaces `age`
+by `depth.w`, and `unit:rN` is `Nw/1age`.
+
+The order of a queue is one to three criteria joined by `.`, compared in
+turn, the smallest first (`-` before a criterion: the largest first);
+ties go to the oldest clause.
+
+| Criterion | |
+|---|---|
+| `age` | the order in which clauses were kept |
+| `w` | the weight, with the parameters below |
+| `sym` | the number of symbols, whatever the parameters |
+| `depth` | inference steps from the input, on the longest path |
+| `lits`, `plits` | literals, positive literals |
+| `vars` | distinct variables |
+| `maxlit` | the weight of the heaviest literal |
+| `far` | occurrences of symbols that no goal clause has |
+| `rnd` | a random order, fixed by `seedN` |
+| `level` | the level of the axiom selection (below) |
+| a class | 0 in the class, 1 out: the class first |
+
+| Class | |
+|---|---|
+| `neg`, `pos` | no positive literal, no negative literal |
+| `unit`, `ground`, `horn` | one literal, no variable, at most one positive literal |
+| `goal` | descends from the negated conjecture |
+| `hint` | subsumes a hint not met yet (`eres` only, below) |
+| `lvK` | of level at most K |
+
+A clause that no queue takes is never given (`-v` counts them as
+`unqueued`).
+
+## Weights
+
+The weight `w` of a clause counts its symbols, each with a weight that
+the strategy may set:
+
+| Setting | |
+|---|---|
+| `fwN` | function and predicate symbols weigh N (1) |
+| `vwN` | variables weigh N (1) |
+| `ewN` | epsilon symbols weigh N (as `fw`) |
+| `pmN` | positive literals weigh N/10 (10) |
+| `mlN` | the heaviest literal weighs N/10 (10) |
+| `cmN` | symbols that no goal clause has weigh N/10 (10) |
+| `nwcN` | clauses that do not descend from the goal weigh N/10 (10) |
+
+`wN` is the heaviest clause kept (fact, in `unit`), in symbols whatever
+the parameters.
+
+## The goal
+
+A clause *descends from the goal* when it is a clause of the negated
+conjecture, or one of its premises descends from it. The class `goal`,
+the criterion `far` and the weights `cmN` and `nwcN` use this mark. Of a
+problem without conjecture, the setting `gtg` (see `--help`) guesses
+which formulas are the goal.
+
+With a *set of support* (`sos`), an inference needs a premise that
+descends from the goal: the axioms never infer with each other.
+`eres:sost` also lets the axioms infer on all their literals, so that
+the goal reaches the literals that the selection hides. `unit:sos`
+restricts the unit-resulting steps alike; with `unit:neg`, so that the
+goal is used before the last step. A problem without goal gives up at
+once. The set of support is not complete.
+
+## Levels of the axiom selection
+
+The axiom selection (`sine`, see `--help`) reaches the formulas in
+rounds: the goal is at level 0, the formulas that share a rare symbol
+with it at level 1, and so on. Every clause has the level of its input,
+even when the selection leaves nothing out; an input that no round
+reaches is one level beyond the last, and a derived clause has the least
+level of its premises. The criterion `level` and the classes `lvK` use
+it: `eres:q=1age/2w@lv0/2w@-lv0` gives the clauses of the goal level and
+the others in turn. With `lvage`, an input clause is as deep as its
+level, so that a queue by `depth` takes first what is near the goal.
+
+## Limits
+
+These settings bound the search. Each may lose the clause that a proof
+needs; the search then gives up.
+
+| Setting | |
+|---|---|
+| `actN` | stop after N given clauses: a bound that does not depend on the machine |
+| `lrs`, `lrsN` | limited resource strategy: a new clause that the queues cannot give before the time limit (or `actN`), as the rate of the picks so far says, is dropped; `lrsN` takes N/10 of that estimate |
+| `eres:keepN` | when more than N clauses wait, the derived ones that the next N/2 picks would not take are deleted: a bound on the memory |
+
+## Hints
+
+`--hints FILE` reads formulas (FOF or CNF) that the search may aim at,
+as E's watch list: a lemma list for a hard problem, or the steps of the
+proof of a neighbour problem. They are never inputs. In `eres`, a clause
+that subsumes a hint not met yet is in the class `hint`; once a given
+clause subsumes a hint, it is met. So `eres:q=1age/4hint.w/4w` gives
+first the clauses on the way to the hints:
+
+```
+epic --hints examples/hints/lrs.p -s eres:q=1age/4hint.w examples/lrs.p
+```
+
+## Examples
+
+```
+eres:wait:q=1age/4goal.w/4w      inputs wait; the goal's descendants first
+eres:nwc30                       clauses outside the goal weigh three times
+eres:sost                        set of support, axioms on all literals
+unit:neg:sos                     unit chaining backward from the goal
+unit:q=4far.w/1age               facts with few symbols foreign to the goal
+eres:wait:lvage:depth            what is near the goal, by the selection
+eres:q=1age/2w@lv0/2w@-lv0       the goal level and the others in turn
+eres:act2000:lrs                 at most 2000 given clauses; what they cannot
+                                 reach is dropped early
+eres:keep200000                  at most 200 000 waiting clauses
+eres:seed7:q=1age/4rnd           a random order, the same for seed 7
+```
+
+`-v` prints the counters of the search: `given`, `kept`, and those of
+the settings (`unqueued`, `unsupported`, `limited`, `pruned`, `hinted`,
+`hints_met`).
