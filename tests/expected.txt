@@ -407,3 +407,6 @@ features.p                   Theorem              -v
 goal.p                       GaveUp               --schedule examples/schedule.txt
 goal.p                       Theorem              --schedule examples/schedule.txt -s eres:sost,default
 features.p                   Theorem              --schedule examples/schedule.txt -v
+# --print-strategies prints the strategies of the schedule and stops: no
+# status
+goal.p                       <none>               --print-strategies --schedule examples/schedule.txt -s eres:sost:q=1age/4w,default

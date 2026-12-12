@@ -96,6 +96,12 @@ fn prove(mut args: Args) -> ExitCode {
     if args.verbose {
         println!("% features: {features}\n% schedule: rule {rule}");
     }
+    if args.print_strategies {
+        for s in &args.strategies {
+            println!("{}", s.canonical());
+        }
+        return ExitCode::SUCCESS;
+    }
     let mut st = Store::new();
     st.def_weights = tptp::definition_weights(&statements);
     let mut problem = match Problem::new(name.clone(), statements, sorts, &mut st) {

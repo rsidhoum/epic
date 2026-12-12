@@ -320,6 +320,36 @@ impl Options {
         let plan = self.plan.unwrap_or(Plan::unit(self.ratio.unwrap_or(4)));
         Plan { seed: self.seed, random: self.rq, ..plan }
     }
+
+    /// The settings that `set` reads to make these options, the default
+    /// ones left out.
+    pub fn settings(&self) -> Vec<String> {
+        let d = Options::default();
+        let mut out = Vec::new();
+        if self.max_weight != d.max_weight {
+            out.push(format!("w{}", self.max_weight));
+        }
+        if self.max_vars != d.max_vars {
+            out.push(format!("v{}", self.max_vars));
+        }
+        out.extend(self.ratio.map(|n| format!("r{n}")));
+        let flags = [
+            (self.negative, "neg"),
+            (self.sos, "sos"),
+            (self.axioms, "axioms"),
+            (self.lvage, "lvage"),
+            (self.rq, "rq"),
+            (self.deepen, "deepen"),
+            (self.pure, "pure"),
+        ];
+        out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
+        let numbers = [(self.seed, "seed"), (self.act, "act")];
+        out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
+        out.extend(crate::eres::lrs_setting(self.lrs));
+        out.extend(self.plan.map(|plan| format!("q={plan}")));
+        out.extend(self.weights.settings());
+        out
+    }
 }
 
 pub struct Units {

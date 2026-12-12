@@ -661,6 +661,70 @@ impl Options {
         let plan = self.plan.unwrap_or(Plan::eres(self.age.unwrap_or(1), self.depth));
         Plan { seed: self.seed, random: self.rq, ..plan }
     }
+
+    /// The settings that `set` reads to make these options, the default
+    /// ones left out.
+    pub fn settings(&self) -> Vec<String> {
+        let d = Options::default();
+        let mut out = Vec::new();
+        if self.max_weight != d.max_weight {
+            out.push(format!("w{}", self.max_weight));
+        }
+        match (self.selection, self.reversed) {
+            (n, false) if n == d.selection => {}
+            (20, false) => out.push("nosel".to_string()),
+            (n, reversed) => out.push(format!("s{}{n}", if reversed { "-" } else { "" })),
+        }
+        if self.select_max != d.select_max {
+            out.push(format!("smax{}", self.select_max));
+        }
+        if self.select_pos != d.select_pos {
+            out.push(format!("spos{}", self.select_pos));
+        }
+        let flags = [
+            (self.head, "head"),
+            (self.after, "after"),
+            (self.depth, "depth"),
+            (self.wait, "wait"),
+            (self.sos == Sos::On, "sos"),
+            (self.sos == Sos::Total, "sost"),
+            (self.axioms, "axioms"),
+            (self.pattern, "pattern"),
+            (self.fsr, "fsr"),
+            (self.cond, "cond"),
+            (self.bs, "bs"),
+            (self.bsr, "bsr"),
+            (self.orphans, "orphans"),
+            (self.lvage, "lvage"),
+            (self.rq, "rq"),
+            (self.deepen, "deepen"),
+            (self.pure, "pure"),
+            (self.bce, "bce"),
+            (self.semf, "semf"),
+            (self.prep, "prep"),
+            (self.urr, "urr"),
+            (self.flr, "flr"),
+            (self.nores, "nores"),
+        ];
+        out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
+        let numbers = [(self.seed, "seed"), (self.act, "act"), (self.keep, "keep")];
+        out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
+        out.extend(lrs_setting(self.lrs));
+        out.extend(self.pe.map(|n| if n == 0 { "pe".to_string() } else { format!("pe{n}") }));
+        out.extend(self.age.map(|n| format!("a{n}")));
+        out.extend(self.plan.map(|plan| format!("q={plan}")));
+        out.extend(self.weights.settings());
+        out
+    }
+}
+
+/// `lrs` or `lrsN` as `set` reads it, if `lrs` is on.
+pub fn lrs_setting(lrs: u32) -> Option<String> {
+    match lrs {
+        0 => None,
+        10 => Some("lrs".to_string()),
+        n => Some(format!("lrs{n}")),
+    }
 }
 
 /// An inference queued by `given`.

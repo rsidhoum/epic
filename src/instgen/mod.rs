@@ -243,6 +243,30 @@ impl Settings {
         }
         true
     }
+
+    /// The name of the strategy, `fifo` or `cost`, and the settings that
+    /// `set` reads to make these.
+    pub fn settings(&self) -> (&'static str, Vec<String>) {
+        let name = if self.cheapest_first { "cost" } else { "fifo" };
+        let flags = [
+            (self.axioms, "axioms"),
+            (self.dismatching, "dism"),
+            (self.soft, "soft"),
+            (self.subsumption, "subs"),
+        ];
+        let mut out: Vec<String> = flags.iter().filter(|f| f.0).map(|f| f.1.to_string()).collect();
+        let numbers =
+            [(self.activity, "act"), (self.learn, "learn"), (self.learn_factor, "lf"), (self.batch, "batch")];
+        out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
+        if !self.selection.is_empty() {
+            out.push(format!("sel={}", self.selection));
+        }
+        if self.grounding != Grounding::First {
+            out.push(format!("gt={}", self.grounding));
+        }
+        out.extend(self.plan.map(|plan| format!("q={plan}")));
+        (name, out)
+    }
 }
 
 #[derive(Default, Debug)]

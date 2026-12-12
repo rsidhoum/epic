@@ -155,6 +155,17 @@ pub struct Criteria {
     list: [i8; 8],
 }
 
+/// The list as `Criteria::parse` reads it.
+impl std::fmt::Display for Criteria {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        for &c in self.list.iter().take_while(|&&c| c != 0) {
+            let sign = if c > 0 { '+' } else { '-' };
+            write!(f, "{sign}{}", CRITERIA[c.unsigned_abs() as usize - 1])?;
+        }
+        Ok(())
+    }
+}
+
 impl Criteria {
     /// Reads a list as `+sign-num_var`; `None` if it is empty, too long,
     /// or has an unknown criterion.

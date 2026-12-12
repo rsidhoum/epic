@@ -13,6 +13,7 @@
 use rustc_hash::FxHashSet;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::fmt;
 use std::time::{Duration, Instant};
 
 /// The most queues in a plan.
@@ -57,6 +58,22 @@ impl Class {
                 }
                 _ => None,
             },
+        }
+    }
+}
+
+/// The name that `Class::named` reads.
+impl fmt::Display for Class {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Class::Neg => f.write_str("neg"),
+            Class::Pos => f.write_str("pos"),
+            Class::Unit => f.write_str("unit"),
+            Class::Ground => f.write_str("ground"),
+            Class::Horn => f.write_str("horn"),
+            Class::Goal => f.write_str("goal"),
+            Class::Hint => f.write_str("hint"),
+            Class::Level(k) => write!(f, "lv{k}"),
         }
     }
 }
@@ -109,6 +126,27 @@ impl Crit {
             "rnd" => Some(Crit::Rnd),
             _ => Class::named(name).map(Crit::Is),
         }
+    }
+}
+
+/// The name that `Crit::named` reads.
+impl fmt::Display for Crit {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let name = match self {
+            Crit::Age => "age",
+            Crit::W => "w",
+            Crit::Sym => "sym",
+            Crit::Depth => "depth",
+            Crit::Lits => "lits",
+            Crit::PLits => "plits",
+            Crit::Vars => "vars",
+            Crit::MaxLit => "maxlit",
+            Crit::Far => "far",
+            Crit::Level => "level",
+            Crit::Rnd => "rnd",
+            Crit::Is(class) => return class.fmt(f),
+        };
+        f.write_str(name)
     }
 }
 
@@ -255,6 +293,25 @@ impl Plan {
             part -= q.picks as u64;
         }
         unreachable!("a pick of a round is in one of its queues")
+    }
+}
+
+/// A plan as `Plan::parse` reads it.
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for (k, q) in self.queues().iter().enumerate() {
+            let sep = if k > 0 { "/" } else { "" };
+            let order: Vec<String> = q
+                .order()
+                .iter()
+                .map(|&(c, largest)| format!("{}{c}", if largest { "-" } else { "" }))
+                .collect();
+            write!(f, "{sep}{}{}", q.picks, order.join("."))?;
+            if let Some((class, others)) = q.only {
+                write!(f, "@{}{class}", if others { "-" } else { "" })?;
+            }
+        }
+        Ok(())
     }
 }
 

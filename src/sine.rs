@@ -55,6 +55,37 @@ impl Selection {
         }
         true
     }
+
+    /// The settings that `set` reads to make this selection.
+    pub fn settings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(s) = self.sine {
+            let default = Settings::default();
+            out.push(if s.tolerance == default.tolerance {
+                "sine".to_string()
+            } else {
+                format!("sine{}", s.tolerance)
+            });
+            if s.depth != default.depth {
+                out.push(format!("sd{}", s.depth));
+            }
+            if s.threshold != default.threshold {
+                out.push(format!("sg{}", s.threshold));
+            }
+        }
+        if let Some(g) = self.guess {
+            if g.last > 0 {
+                out.push(format!("gtgp{}", g.last));
+            }
+            if g.rare > 0 {
+                out.push(format!("gtgs{}", g.rare));
+            }
+        }
+        if self.unused {
+            out.push("updr".to_string());
+        }
+        out
+    }
 }
 
 /// How to guess the goal of a problem without conjecture: `gtg` (the last

@@ -19,6 +19,10 @@ or THF without type variables.
                         problem and its class
       --trace           print every critical formula as it is added (stderr)
       --print-tptp      print the problem, includes expanded, and stop
+      --print-strategies
+                        print the strategies that a run would use on the
+                        problem, one per line, their settings in a fixed
+                        order (as -s reads them), and stop
       --shuffle SEED    put the formulas, and the operands of &, | and <=> in
                         them, in an order drawn from SEED
       --hints FILE      formulas (fof or cnf) that the search may aim at, never
@@ -103,6 +107,7 @@ pub struct Args {
     pub verbose: bool,
     pub trace: bool,
     pub print_tptp: bool,
+    pub print_strategies: bool,
     /// Shuffle the input with this seed.
     pub shuffle: Option<u64>,
     /// The file of hints.
@@ -150,6 +155,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         verbose: false,
         trace: false,
         print_tptp: false,
+        print_strategies: false,
         shuffle: None,
         hints: None,
         save_hints: None,
@@ -189,6 +195,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "-v" | "--verbose" => a.verbose = true,
             "--trace" => a.trace = true,
             "--print-tptp" => a.print_tptp = true,
+            "--print-strategies" => a.print_strategies = true,
             "--shuffle" => a.shuffle = Some(parse_value(&arg, &value()?)?),
             "--hints" => a.hints = Some(PathBuf::from(value()?)),
             "--save-hints" => a.save_hints = Some(PathBuf::from(value()?)),

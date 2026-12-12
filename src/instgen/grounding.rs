@@ -27,6 +27,20 @@ pub enum Grounding {
     Min,
 }
 
+/// The name that `Grounding::parse` reads.
+impl std::fmt::Display for Grounding {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Grounding::First => "first",
+            Grounding::New => "new",
+            Grounding::ConjMax => "cmax",
+            Grounding::ConjMin => "cmin",
+            Grounding::Max => "max",
+            Grounding::Min => "min",
+        })
+    }
+}
+
 impl Grounding {
     /// Reads `first`, `new`, `cmax`, `cmin`, `max` or `min`.
     pub fn parse(s: &str) -> Option<Grounding> {

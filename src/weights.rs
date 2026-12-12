@@ -61,6 +61,22 @@ impl Weights {
         true
     }
 
+    /// The settings that `set` reads to make them, the default ones left
+    /// out.
+    pub fn settings(&self) -> Vec<String> {
+        let d = Weights::default();
+        let all = [
+            ("fw", self.fw, d.fw),
+            ("vw", self.vw, d.vw),
+            ("ew", self.ew, d.ew),
+            ("pm", self.pm, d.pm),
+            ("ml", self.ml, d.ml),
+            ("cm", self.cm, d.cm),
+            ("nwc", self.nwc, d.nwc),
+        ];
+        all.iter().filter(|&&(_, n, default)| n != default).map(|(name, n, _)| format!("{name}{n}")).collect()
+    }
+
     /// Do they give the number of symbols?
     fn neutral(&self) -> bool {
         Weights { ew: 0, ..*self } == Weights::default() && self.ew <= 1

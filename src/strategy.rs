@@ -153,6 +153,20 @@ impl Strategy {
         Some(Strategy { name: name.to_string(), kind, lambdas, noext, selection })
     }
 
+    /// The strategy as a string, its settings in a fixed order, the default
+    /// ones left out: `parse` reads it as the same strategy.
+    pub fn canonical(&self) -> String {
+        let (name, settings) = match self.kind {
+            Kind::InstGen(s) => s.settings(),
+            Kind::Unit(o) => ("unit", o.settings()),
+            Kind::Eres(o) => ("eres", o.settings()),
+        };
+        let common = [(self.lambdas, "lam"), (self.noext, "noext")];
+        let common = common.iter().filter(|c| c.0).map(|c| c.1.to_string());
+        let all = common.chain(self.selection.settings()).chain(settings);
+        std::iter::once(name.to_string()).chain(all).collect::<Vec<_>>().join(":")
+    }
+
     /// The figures of `--verbose` on the inputs a search uses.
     fn count(&self, problem: &Problem, using: &Using, stats: &mut Stats) {
         stats.kept = using.kept();
@@ -326,5 +340,133 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
 
     fn hints(&self) -> Vec<Vec<Lit>> {
         self.procedure.hints(self.r.st)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Strategies with every setting of every search.
+    fn every_setting() -> Vec<String> {
+        let mut all: Vec<String> = [
+            "fifo",
+            "cost",
+            "fifo:axioms",
+            "cost:axioms:lam:noext",
+            "unit:w48:v5:r8",
+            "unit:neg:sos:axioms",
+            "unit:q=4w/1age",
+            "unit:neg:q=2far.w/2w@neg/1age@-goal",
+            "unit:fw2:vw0:ew3:pm15:ml20:cm20:nwc30",
+            "eres:w500:a3",
+            "eres:a12",
+            "eres:nosel",
+            "eres:s-22:nosel",
+            "eres:smax3:spos1",
+            "eres:head:after:depth",
+            "eres:head:depth:a7",
+            "eres:q=1age/4w@neg/4w@-neg",
+            "eres:q=2depth.w/3-age@-neg/1w@neg",
+            "eres:q=1age/2unit.w/2horn.lits.w/1-depth.w",
+            "eres:q=1maxlit.vars/1-plits@-ground/1sym.far@pos/0w",
+            "eres:fw2:vw0:ew3:pm15:ml20:cm20:nwc30",
+            "eres:wait:sos",
+            "eres:sost:axioms:pattern",
+            "eres:fsr:cond:bs:bsr:orphans",
+            "eres:lam:noext",
+            "eres:sine",
+            "eres:sine15",
+            "eres:sd2",
+            "eres:sine20:sd3:sg5",
+            "eres:gtg",
+            "eres:gtgp2",
+            "eres:gtgs3:gtgp1",
+            "eres:updr",
+            "unit:sine:gtg:updr",
+            "fifo:dism:soft:subs",
+            "cost:axioms:dism:act500",
+            "fifo:act50",
+            "fifo:sel=+prop+sign+ground-num_var-num_symb",
+            "cost:sel=-sign:gt=cmax",
+            "fifo:q=4depth.w/1age",
+            "cost:q=1age/2w@goal",
+            "fifo:learn500:lf3:batch256",
+            "fifo:gt=new",
+            "fifo:gt=min",
+            "unit:seed7:rq",
+            "unit:act2000:lrs",
+            "unit:lrs20:deepen",
+            "unit:lvage:pure",
+            "unit:q=1age/4level.w@lv2",
+            "unit:q=1rnd/4w:seed3",
+            "eres:seed3:rq",
+            "eres:act2000:keep200000",
+            "eres:lrs",
+            "eres:lrs5:deepen",
+            "eres:wait:lvage",
+            "eres:q=1age/4hint.w/4w",
+            "eres:q=1level.w/1age@lv0/2lv12.w@-lv1",
+            "eres:q=1rnd/1w",
+            "eres:pure:bce:semf",
+            "eres:pe",
+            "eres:pe5:prep",
+            "eres:urr:flr:nores",
+            "fifo:sg4:lam",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for n in [0, 1, 2, 3, 4, 10, 11, 20, 21, 22, 1002, 1003, 1004, 1010, 1011] {
+            all.push(format!("eres:s{n}"));
+            all.push(format!("eres:s-{n}"));
+        }
+        all.extend(DEFAULT.iter().chain(&EQUALITY).chain(&HIGHER_ORDER).map(|s| s.to_string()));
+        all
+    }
+
+    #[test]
+    fn every_setting_survives_the_round_trip() {
+        for s in every_setting() {
+            let strategy = Strategy::parse(&s).unwrap_or_else(|| panic!("{s} is no strategy"));
+            let text = strategy.canonical();
+            let back = Strategy::parse(&text).unwrap_or_else(|| panic!("{s}: {text} is no strategy"));
+            assert_eq!(Strategy { name: s.clone(), ..back }, strategy, "{s} written {text}");
+            assert_eq!(back.canonical(), text);
+        }
+        // the lists keep their names, and defaults are left out
+        for s in DEFAULT.iter().chain(&EQUALITY).chain(&HIGHER_ORDER) {
+            assert_eq!(Strategy::parse(s).unwrap().canonical(), *s);
+        }
+        assert_eq!(Strategy::parse("eres:s22:w1000:a1:gtg").unwrap().canonical(), "eres:gtgp1:gtgs1:a1");
+    }
+
+    /// Every setting that the usage text describes is in the test above.
+    #[test]
+    fn the_test_has_every_setting() {
+        let all = every_setting();
+        let text = [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS].concat();
+        for line in text.lines().filter(|l| !l.starts_with(' ')) {
+            let head = line.split([' ', ',']).next().unwrap();
+            let (base, setting) = head.split_once(':').unwrap();
+            let used = |s: &&String| {
+                let mut parts = s.split(':');
+                parts.next() == Some(base)
+                    && parts.any(|x| {
+                        let number = |name: &str| {
+                            x.strip_prefix(name)
+                                .is_some_and(|n| n.trim_start_matches('-').parse::<u32>().is_ok())
+                        };
+                        match setting.strip_suffix('N') {
+                            _ if setting.contains('=') => {
+                                x.starts_with(&setting[..=setting.find('=').unwrap()])
+                            }
+                            Some(name) => number(name),
+                            None => x == setting,
+                        }
+                    })
+            };
+            assert!(all.iter().any(|s| used(&s)), "{head} is not tested");
+        }
     }
 }
