@@ -11,14 +11,61 @@
 //! - 1: a negative literal that no other negative literal is above (the
 //!   first such), as Vampire's "maximal" selection.
 //! - 0: every literal, which leaves resolution unrestricted.
+//! - 2, 3, 4, 10: the best negative literal, unless the maximal literals
+//!   are all better than it: then those, as Vampire's complete selections
+//!   by its literal comparators. Better is, criterion after criterion
+//!   (`quality`), then by `lex`: for 2, heavier; for 3, not a positive
+//!   equation, fewer variables as arguments, fewer distinct variables; for
+//!   4, not a positive equation, fewer variables as arguments, fewer
+//!   variable occurrences, heavier; for 10, a negative equation, heavier,
+//!   negative.
 
 use super::{Eres, lit_weight};
 use crate::clausify::Lit;
 use crate::order::{lit_gt, maximal};
-use crate::store::Store;
+use crate::store::{Store, TermId, TermNode};
+use crate::under::vars_of;
+use std::cmp::Ordering;
 
 /// The numbers of the selection functions of `eres:sN`.
-pub(super) const SELECTIONS: &[u32] = &[0, 1, 20, 21, 22];
+pub(super) const SELECTIONS: &[u32] = &[0, 1, 2, 3, 4, 10, 20, 21, 22];
+
+/// How many variable occurrences `t` has.
+fn var_occurrences(st: &Store, t: TermId) -> u32 {
+    if st.terms[t as usize].ground {
+        return 0;
+    }
+    match &st.terms[t as usize].node {
+        TermNode::Var(_) => 1,
+        TermNode::App(_, args) => args.iter().map(|&a| var_occurrences(st, a)).sum(),
+    }
+}
+
+/// The symbols of `t` in prefix order, a variable as `(false, v)` below
+/// every symbol `(true, f)`.
+fn prefix(st: &Store, t: TermId, out: &mut Vec<(bool, u32)>) {
+    match &st.terms[t as usize].node {
+        TermNode::Var(v) => out.push((false, *v)),
+        TermNode::App(f, args) => {
+            out.push((true, *f));
+            for &a in args.iter() {
+                prefix(st, a, out);
+            }
+        }
+    }
+}
+
+/// Vampire's last tie-break between literals: by predicate and sign
+/// (positive above), then symbol by symbol in prefix order.
+fn lex(st: &Store, x: Lit, y: Lit) -> Ordering {
+    let symbols = |l: Lit| {
+        let mut out = Vec::new();
+        st.atoms[l.0 as usize].args.iter().for_each(|&t| prefix(st, t, &mut out));
+        out
+    };
+    let (a, b) = (&st.atoms[x.0 as usize], &st.atoms[y.0 as usize]);
+    (a.pred, x.1).cmp(&(b.pred, y.1)).then_with(|| symbols(x).cmp(&symbols(y)))
+}
 
 impl Eres {
     /// The literals selected in a new clause by the selection function
@@ -49,11 +96,49 @@ impl Eres {
                 .iter()
                 .copied()
                 .find(|&i| negative.iter().all(|&j| !lit_gt(st, eq, lits[j], lits[i]))),
+            2 | 3 | 4 | 10 => self.complete_best(st, lits),
             20 => None,
             21 if (0..lits.len()).filter(|&i| maximal(st, eq, lits, i)).nth(1).is_none() => None,
             _ => heaviest(),
         };
         one.map(|i| i as u32).into_iter().collect()
+    }
+
+    /// What selection 2, 3, 4 or 10 looks at in a literal, criterion
+    /// after criterion: greater is better.
+    fn quality(&self, st: &Store, l: Lit) -> [u32; 4] {
+        let atom = &st.atoms[l.0 as usize];
+        let eq = Some(atom.pred) == self.eq_pred();
+        let fewest = |n: usize| u32::MAX - n as u32;
+        let is_var = |t: &&TermId| matches!(st.terms[**t as usize].node, TermNode::Var(_));
+        let top = fewest(atom.args.iter().filter(is_var).count());
+        let weight = lit_weight(st, l.0);
+        match self.opts.selection {
+            2 => [weight, 0, 0, 0],
+            3 => {
+                let mut vars = Vec::new();
+                atom.args.iter().for_each(|&t| vars_of(st, t, &mut vars));
+                [!(eq && l.1) as u32, top, fewest(vars.len()), 0]
+            }
+            4 => {
+                let occurrences: u32 = atom.args.iter().map(|&t| var_occurrences(st, t)).sum();
+                [!(eq && l.1) as u32, top, fewest(occurrences as usize), weight]
+            }
+            _ => [(eq && !l.1) as u32, weight, !l.1 as u32, 0],
+        }
+    }
+
+    /// The best literal of `lits` if it is negative; else the best negative
+    /// literal better than one of the maximal literals; else `None`, for
+    /// the maximal literals.
+    fn complete_best(&self, st: &Store, lits: &[Lit]) -> Option<usize> {
+        let quality: Vec<[u32; 4]> = lits.iter().map(|&l| self.quality(st, l)).collect();
+        let mut order: Vec<usize> = (0..lits.len()).collect();
+        order.sort_by(|&i, &j| quality[j].cmp(&quality[i]).then_with(|| lex(st, lits[j], lits[i])));
+        // the first negative literal not after the worst maximal one
+        let eq = self.eq_pred();
+        let last = order.iter().rposition(|&i| maximal(st, eq, lits, i))?;
+        order[..=last].iter().copied().find(|&i| !lits[i].1)
     }
 
     /// The literals clause `g` infers on: the selected ones, else the

@@ -84,6 +84,13 @@ selection.p                  Unsatisfiable        --strategies eres:s1
 selection.p                  Unsatisfiable        --strategies eres:s20
 selection.p                  Unsatisfiable        --strategies eres:s21
 selection.p                  Unsatisfiable        --strategies eres:s22
+selection-best.p             Unsatisfiable        --strategies eres:s2
+selection-best.p             Unsatisfiable        --strategies eres:s3
+selection-best.p             Unsatisfiable        --strategies eres:s4
+selection-best.p             Unsatisfiable        --strategies eres:s10
+eps-equality.p               Theorem              --strategies eres:s3
+eps-equality.p               Theorem              --strategies eres:s10
+principia.p                  Unsatisfiable        --strategies eres:s10
 cd.p                         Unsatisfiable        --strategies unit:neg:w48:r8
 counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres

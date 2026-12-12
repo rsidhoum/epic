@@ -183,11 +183,23 @@ eres:sN     literal selection N, numbered as in
             Vampire; a clause infers on its selected
             literals, else on its maximal ones:
             22 the heaviest negative literal (default)
-            21 the same if several literals are maximal
+            21 the same if several literals are
+               maximal
             20 none (as nosel)
             1  a negative literal maximal among the
                negative ones
             0  every literal
+            2, 3, 4, 10: the best negative literal,
+               or the maximal ones if all are better
+               than it; better is, until one differs:
+            2  heavier
+            3  not a positive equation, fewer
+               variables as arguments, fewer
+               distinct variables
+            4  not a positive equation, fewer
+               variables as arguments, fewer
+               variable occurrences, heavier
+            10 a negative equation, heavier, negative
 eres:head   a positive literal greater than the
             others is the only one resolved on
 eres:depth  the age picks take the shallowest
