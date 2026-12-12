@@ -62,14 +62,16 @@
 //! by `C` without it, from `C` and `D` at its values. With `orphans`, when
 //! an active clause is deleted so (or rewritten), the waiting clauses
 //! inferred from it are deleted too: what replaces it infers them again if
-//! need be. On problems with equality, superposition and rewriting
-//! (`equality`).
+//! need be. With `pure`, the input clauses with a predicate of one sign
+//! only are left out before the search (`crate::prune`). On problems with
+//! equality, superposition and rewriting (`equality`).
 
 mod abstraction;
 mod beta;
 mod equality;
 mod given;
 mod hints;
+mod prune;
 mod select;
 mod subsume;
 
@@ -196,6 +198,9 @@ struct Stats {
     /// Waiting clauses deleted with the active clause they were inferred
     /// from (`orphans`).
     pub orphans: usize,
+    /// Input clauses left out before the search: with a pure predicate
+    /// (`pure`).
+    pub pure: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -363,6 +368,9 @@ eres:orphans
             when bs, bsr or rewriting deletes an
             active clause, the waiting clauses
             inferred from it go too
+eres:pure   leave out the input clauses with a
+            predicate of one sign only in the
+            clauses left (not equality)
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,6 +460,9 @@ pub struct Options {
     /// Orphan deletion: when backward simplification deletes an active
     /// clause, the waiting clauses inferred from it go too.
     pub orphans: bool,
+    /// Leave out the input clauses with a pure predicate, one that occurs
+    /// with one sign only in the clauses left.
+    pub pure: bool,
 }
 
 /// The set of support of `eres`.
@@ -495,6 +506,7 @@ impl Default for Options {
             bs: false,
             bsr: false,
             orphans: false,
+            pure: false,
         }
     }
 }
@@ -542,6 +554,7 @@ impl Options {
             ("bs", None) => self.bs = true,
             ("bsr", None) => self.bsr = true,
             ("orphans", None) => self.orphans = true,
+            ("pure", None) => self.pure = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -816,6 +829,8 @@ impl Eres {
             stats: Stats::default(),
         };
         let levels = using.input_levels();
+        // per input clause: does it stay, whatever the settings?
+        let mut fixed = Vec::new();
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
             if using.left_out[i] {
@@ -864,8 +879,12 @@ impl Eres {
                     }
                 }
             }
+            fixed.resize(me.clauses.len(), using.own[i]);
         }
-        let goal = me.clauses.iter().filter(|c| c.goal).map(|c| &c.lits[..]);
+        if opts.pure {
+            me.prune(st, &fixed);
+        }
+        let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);
         me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));
         // the definitions first
         me.inputs_left.make_contiguous().sort_by_key(|&c| !me.clauses[c as usize].definition);

@@ -318,3 +318,10 @@ group.p                      Unsatisfiable        --strategies eres:w4:deepen
 group.p                      Unsatisfiable        --strategies unit:w4:deepen
 ho-induction.p               Theorem              --strategies eres:pattern:w4:deepen
 goal.p                       GaveUp               --strategies eres:sos:deepen
+# input clauses left out before the search: pure predicates
+pure.p                       Unsatisfiable        --strategies eres:pure
+pure.p                       Unsatisfiable        --strategies unit:pure
+pure.p                       Unsatisfiable        --strategies unit:neg:pure
+equality.p                   Theorem              --strategies eres:pure
+equality.p                   Theorem              --strategies eres:axioms:pure
+ho-choice.p                  Theorem              --strategies eres:lam:pure

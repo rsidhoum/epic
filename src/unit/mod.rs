@@ -26,12 +26,13 @@
 //! refutable), not in general. Facts are taken lightest first, with one
 //! oldest fact every `ratio` picks, or from the queues of a plan (`q=`,
 //! `crate::queues`); facts heavier than `max_weight` are dropped; a fact that an active fact subsumes is dropped, and an active
-//! fact that a new one subsumes is retired. With `lrs`, so is a step whose
-//! fact the queues will not give before the end of the search. With
-//! `deepen`, a search that runs out of facts after its limits dropped some
-//! starts again from the input with those limits doubled. On
-//! problems with equality, superposition from the equations among the
-//! facts, and rewriting (`equality`).
+//! fact that a new one subsumes is retired. With `pure`, the input clauses
+//! with a predicate of one sign only are left out before the search
+//! (`crate::prune`). With `lrs`, so is a step whose fact the queues will not
+//! give before the end of the search. With `deepen`, a search that runs out
+//! of facts after its limits dropped some starts again from the input with
+//! those limits doubled. On problems with equality, superposition from the
+//! equations among the facts, and rewriting (`equality`).
 
 mod equality;
 mod given;
@@ -40,6 +41,7 @@ use crate::clausify::{Lit, clause_form, distribute};
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
 use crate::problem::Using;
+use crate::prune;
 use crate::queues::{Class, Lrs, Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{Premise, closed_values};
@@ -157,6 +159,9 @@ struct Stats {
     /// Times the search started again from the input with larger limits
     /// (`deepen`): these statistics are those of the last start.
     pub deepened: usize,
+    /// Input clauses left out before the search: with a pure predicate
+    /// (`pure`).
+    pub pure: usize,
     /// Variants of active facts, dropped.
     pub variants: usize,
     /// Recipes built into facts, when picked.
@@ -206,6 +211,7 @@ unit:sos    set of support, as eres:sos, for the
             unit-resulting steps (not superposition);
             for unit:neg, else the goal is unused
 unit:axioms equality by its axioms
+unit:pure   as eres:pure, on the facts and rules
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +251,9 @@ pub struct Options {
     /// Input facts and rules are as deep as the level of their input in
     /// the axiom selection (Vampire's `sine_to_age`).
     pub lvage: bool,
+    /// Leave out the input clauses with a pure predicate, one that occurs
+    /// with one sign only in the clauses left.
+    pub pure: bool,
 }
 
 impl Default for Options {
@@ -264,6 +273,7 @@ impl Default for Options {
             weights: Weights::default(),
             sos: false,
             lvage: false,
+            pure: false,
         }
     }
 }
@@ -296,6 +306,7 @@ impl Options {
             ("lrs", None) => self.lrs = 10,
             ("lrs", Some(n)) if n > 0 => self.lrs = n,
             ("deepen", None) => self.deepen = true,
+            ("pure", None) => self.pure = true,
             ("w", Some(n)) => self.max_weight = n,
             ("r", Some(n)) if self.plan.is_none() => self.ratio = Some(n as usize),
             ("v", Some(n)) => self.max_vars = n,
@@ -409,6 +420,16 @@ impl Saturate for Units {
     }
 }
 
+/// The clauses of a lifted input formula, over its lifted variables as
+/// `0..k`; `None` if there are too many.
+fn input_clauses(st: &mut Store, l: &Lifted) -> Option<Vec<Vec<Lit>>> {
+    let map: FxHashMap<u32, TermId> =
+        l.gvars.iter().enumerate().map(|(k, &(v, _))| (v, st.var(k as u32))).collect();
+    let env = |v: u32| map.get(&v).copied();
+    let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
+    distribute(st, f, true, MAX_CLAUSES)
+}
+
 impl Units {
     pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, opts: Options, using: &Using) -> Self {
         let mut me = Units {
@@ -440,24 +461,23 @@ impl Units {
             proof: Vec::new(),
             stats: Stats::default(),
         };
+        let out = if opts.pure { me.prune(st, lifted, using) } else { FxHashSet::default() };
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
             let axiom = using.left_out[i];
             if axiom && !opts.negative {
                 continue;
             }
-            // the lifted variables, as 0..k
-            let map: FxHashMap<u32, TermId> =
-                l.gvars.iter().enumerate().map(|(k, &(v, _))| (v, st.var(k as u32))).collect();
-            let env = |v: u32| map.get(&v).copied();
-            let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
-            let Some(clauses) = distribute(st, f, true, MAX_CLAUSES) else { continue };
-            for c in clauses {
+            let Some(clauses) = input_clauses(st, l) else { continue };
+            for (k, c) in clauses.into_iter().enumerate() {
                 if tree_size(st, &c) > MAX_SIZE {
                     continue;
                 }
                 if axiom {
                     me.disagreement(st, i as u32, c);
+                    continue;
+                }
+                if out.contains(&(i, k)) {
                     continue;
                 }
                 match c.len() {
@@ -478,6 +498,23 @@ impl Units {
         }
         me.weigher = Weigher::new(opts.weights, goal);
         me
+    }
+
+    /// The input clauses to leave out, as the settings say: (input, place
+    /// in its clauses). Those of the inputs left out are not counted, nor
+    /// the equality axioms that `disagreement` takes.
+    fn prune(&mut self, st: &mut Store, lifted: &[Lifted], using: &Using) -> FxHashSet<(usize, usize)> {
+        let mut all = Vec::new();
+        for (i, l) in lifted.iter().enumerate().filter(|&(i, _)| !using.left_out[i]) {
+            let clauses = input_clauses(st, l).unwrap_or_default();
+            let kept = clauses.into_iter().enumerate().filter(|(_, c)| tree_size(st, c) <= MAX_SIZE);
+            all.extend(kept.map(|(k, c)| ((i, k), c)));
+        }
+        let clauses: Vec<&[Lit]> = all.iter().map(|x| &x.1[..]).collect();
+        let fixed: Vec<bool> = all.iter().map(|x| using.own[x.0.0]).collect();
+        let mut out = vec![false; all.len()];
+        self.stats.pure = prune::pure(st, &clauses, &fixed, &mut out);
+        all.iter().zip(out).filter(|x| x.1).map(|x| x.0.0).collect()
     }
 
     fn add_rule(&mut self, st: &mut Store, input: u32, lits: Vec<Lit>) {

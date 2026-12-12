@@ -19,6 +19,7 @@ mod instgen;
 mod order;
 mod problem;
 mod proof;
+mod prune;
 mod queues;
 mod refutation;
 mod rewrite;

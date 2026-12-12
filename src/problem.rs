@@ -44,6 +44,10 @@ pub struct Using<'a> {
     pub level: Vec<u32>,
     /// The formulas of `--hints`.
     pub hints: &'a [Statement],
+    /// Per input formula, is it one of εpic's own axioms (equality, the
+    /// encoding of a higher-order problem)? A search never leaves their
+    /// clauses out.
+    pub own: Vec<bool>,
 }
 
 impl Using<'_> {
@@ -176,7 +180,12 @@ impl Problem {
         let goal = self.goals(select.guess);
         let (left_out, level) =
             (self.inputs.iter().map(all).collect(), self.inputs.iter().map(reached).collect());
-        Using { native, left_out, goal, higher, level, hints: &self.hints }
+        let own_file = |k: usize| {
+            [tptp::EQUALITY_AXIOMS, DEFINITIONS, EXTENSIONALITY, TEMPLATES]
+                .contains(&&*self.statements[k].file)
+        };
+        let own = self.inputs.iter().map(|i| i.sources.iter().any(|&k| own_file(k))).collect();
+        Using { native, left_out, goal, higher, level, hints: &self.hints, own }
     }
 
     /// The problem with the definitions of some lambda terms, if any.

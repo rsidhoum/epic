@@ -71,7 +71,7 @@ impl Eres {
     /// clauses wait, should input clauses that wait be more than N. A
     /// waiting clause is named by no other (premises, indexes and tasks
     /// name active clauses), so its literals and premises are freed.
-    fn prune(&mut self) {
+    fn drop_worst(&mut self) {
         let keep = self.opts.keep as usize;
         let (held, grown) = self.queues.held();
         if keep == 0 || held <= keep || grown < (keep / 2).max(1) {
@@ -129,7 +129,7 @@ impl Eres {
     /// their literals. Without a goal clause nothing is given, since the
     /// search would be plain `eres`.
     pub(super) fn support(&mut self) {
-        if !self.clauses.iter().any(|c| c.goal) {
+        if !self.clauses.iter().any(|c| c.goal && !c.dead) {
             self.inputs_left.clear();
             return;
         }
@@ -171,7 +171,7 @@ impl Eres {
             return None;
         }
         self.maintain();
-        self.prune();
+        self.drop_worst();
         let clauses = &self.clauses;
         self.queues.pick(|c| !clauses[c as usize].active)
     }
