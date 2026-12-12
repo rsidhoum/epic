@@ -13,7 +13,8 @@
 //!
 //! An *instance* of a schema is a substitution of its variables by terms
 //! that may still contain variables. Every instance is represented in the
-//! SAT problem by its grounding with the designated closed term `bot`, as a
+//! SAT problem by its grounding with the designated closed term `bot` (the
+//! first constant, or another one with `gt=`, see `grounding`), as a
 //! chain of critical formulas. Whether a nested epsilon term currently acts
 //! as a universal quantifier (it is active, so its variable is kept) or as a
 //! witness (it is not, so the variable is put back to the nested term)
@@ -50,6 +51,7 @@
 
 mod conflict;
 mod equality;
+mod grounding;
 mod lambda;
 mod schema;
 mod shape;
@@ -64,6 +66,7 @@ use crate::strategy::{Outcome, Search, Step};
 use crate::unify::Unifier;
 use conflict::{Lit, Pending};
 use equality::Equality;
+pub use grounding::Grounding;
 use lambda::Lambdas;
 use rustc_hash::{FxHashMap, FxHashSet};
 use schema::{Act, Inst, Key, Schema, TypeInfo};
@@ -76,6 +79,8 @@ pub struct Options {
     /// The most instances added per round: the SAT solver is called once
     /// per this many instances (`--batch`, or `batchN` of the strategy).
     pub batch: usize,
+    /// The constant that grounds the instances (see `grounding`).
+    pub grounding: Grounding,
     /// The heaviest witness of a critical formula.
     pub max_weight: u32,
     /// Cheapest conflicts taken per oldest one.
@@ -149,6 +154,12 @@ fifo:batchN, cost:batchN
             instances, as --batch N does for all
             strategies, or iProver's
             --inst_solver_per_active
+fifo:gt=G, cost:gt=G
+            ground the instances with G: first (the
+            first constant), new (a new constant),
+            cmax, cmin (the constant most, or least,
+            frequent in the conjecture), max, min
+            (in the problem), as E's --satcheck
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
@@ -172,6 +183,8 @@ pub struct Settings {
     pub learn_factor: u32,
     /// See `Options::batch`; 0 for that of the command line.
     pub batch: u32,
+    /// See `Options::grounding`.
+    pub grounding: Grounding,
 }
 
 impl Settings {
@@ -182,6 +195,11 @@ impl Settings {
         if let Some(list) = s.strip_prefix("sel=") {
             let Some(c) = Criteria::parse(list) else { return false };
             self.selection = c;
+            return true;
+        }
+        if let Some(g) = s.strip_prefix("gt=") {
+            let Some(g) = Grounding::parse(g) else { return false };
+            self.grounding = g;
             return true;
         }
         if let Some(plan) = s.strip_prefix("q=") {
@@ -406,6 +424,13 @@ impl<'a> InstGen<'a> {
             learn_sat: (0, 0),
         };
         me.left_out = using.left_out;
+        let forms: Vec<(FId, bool)> = (me.r.inputs.iter().zip(&me.left_out).zip(&using.goal))
+            .filter(|&((_, &out), _)| !out)
+            .map(|((input, _), &goal)| (input.form, goal))
+            .collect();
+        if let Some(t) = grounding::term(me.r.st, opts.grounding, &forms) {
+            me.r.bot = t;
+        }
         if opts.selection.uses_conjecture() || opts.plan.is_some_and(|p| p.uses(Crit::Far)) {
             for (input, goal) in me.r.inputs.iter().zip(problem.goals(None)) {
                 if goal {

@@ -389,3 +389,7 @@ restarts.p                   Unsatisfiable        --strategies fifo:learn10,cost
 group.p                      Unsatisfiable        --strategies fifo:learn5
 ho-induction.p               Theorem              --strategies fifo:lam:learn5
 solver-calls.p               Unsatisfiable        --strategies fifo:batch1,cost:batch2
+grounding.p                  Unsatisfiable        --strategies fifo:gt=cmax,cost:gt=cmin
+grounding.p                  Unsatisfiable        --strategies fifo:gt=new,fifo:gt=max,cost:gt=min,cost:gt=first
+group.p                      Unsatisfiable        --strategies fifo:gt=cmax,fifo:gt=new
+ho-choice.p                  Theorem              --strategies fifo:lam:gt=new

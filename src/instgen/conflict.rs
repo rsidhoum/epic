@@ -445,7 +445,8 @@ mod tests {
         assert!(s.set("learn3000") && s.set("lf3"));
         assert_eq!((s.learn, s.learn_factor), (3000, 3));
         assert!(s.set("batch1") && s.batch == 1);
-        for bad in ["learn", "learn0", "lf0", "lf", "batch0", "batch"] {
+        assert!(s.set("gt=cmin") && s.grounding == super::super::Grounding::ConjMin);
+        for bad in ["learn", "learn0", "lf0", "lf", "batch0", "batch", "gt=", "gt=last"] {
             assert!(!Settings::default().set(bad), "{bad}");
         }
     }
