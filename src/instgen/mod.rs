@@ -23,7 +23,8 @@
 //! literals that justify its matrix in M; so we do for the input formulas
 //! and for the bodies of the terms that are not active (those are
 //! witnesses). Where M leaves a choice, an instance takes the justification
-//! with the fewest open literals; with literal activity (`actN`, as
+//! with the fewest open literals, or the best one by a list of criteria
+//! (`sel=`, see `shape::Criteria`); with literal activity (`actN`, as
 //! iProver's), it gives up first the literals that have made many
 //! instances. A *conflict* is a pair of selected literals of opposite sign
 //! that unify, and asks for a more specific instance. Which literals unify
@@ -53,7 +54,7 @@ use crate::index::fingerprint::Index;
 use crate::index::pdtree::PDTree;
 use crate::problem::{Problem, Using};
 use crate::refutation::{Pair, Refutation};
-use crate::store::{AtomId, FId, FNode, TermId};
+use crate::store::{AtomId, FId, FNode, SymId, TermId};
 use crate::strategy::{Outcome, Search, Step};
 use crate::unify::Unifier;
 use conflict::{Lit, Pending};
@@ -61,6 +62,7 @@ use equality::Equality;
 use lambda::Lambdas;
 use rustc_hash::{FxHashMap, FxHashSet};
 use schema::{Act, Inst, Key, Schema, TypeInfo};
+pub use shape::Criteria;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
@@ -82,6 +84,9 @@ pub struct Options {
     /// instance gives up a selected literal for every this many instances
     /// that the literal has made (see `select_in_instances`).
     pub activity: u32,
+    /// If not empty: where the model leaves a choice, the justification
+    /// is chosen by these criteria on its literals (see `shape`).
+    pub selection: Criteria,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
@@ -97,6 +102,14 @@ fifo:actN, cost:actN
             literal activity: a selected literal
             that made N instances is given up for
             another one true in the model
+fifo:sel=L, cost:sel=L
+            where the model leaves a choice, take
+            the literals best by the list L of +c
+            or -c, in turn (more, or fewer, is
+            better), c among sign (positive),
+            ground, prop, num_var, num_symb, depth
+            and conj_symb (a conjecture symbol),
+            as iProver's --inst_lit_sel
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
@@ -110,12 +123,19 @@ pub struct Settings {
     pub dismatching: bool,
     /// See `Options::activity`.
     pub activity: u32,
+    /// See `Options::selection`.
+    pub selection: Criteria,
 }
 
 impl Settings {
-    /// Reads a setting of the strategy string (`axioms`, `dism`, `act500`);
-    /// false if it is not one of `fifo` and `cost`.
+    /// Reads a setting of the strategy string (`axioms`, `dism`, `act500`,
+    /// `sel=+sign-num_var`); false if it is not one of `fifo` and `cost`.
     pub fn set(&mut self, s: &str) -> bool {
+        if let Some(list) = s.strip_prefix("sel=") {
+            let Some(c) = Criteria::parse(list) else { return false };
+            self.selection = c;
+            return true;
+        }
         match crate::strategy::setting(s) {
             ("axioms", None) => self.axioms = true,
             ("dism", None) => self.dismatching = true,
@@ -135,6 +155,8 @@ struct Stats {
     dismatched: usize,
     /// Justifications of instances that literal activity changed.
     moved: usize,
+    /// Justifications that the selection by criteria changed.
+    reselected: usize,
 }
 
 pub struct InstGen<'a> {
@@ -172,6 +194,9 @@ pub struct InstGen<'a> {
     /// terms are tracked as they come from then on.
     all_tracked: bool,
 
+    /// The symbols of the conjectures, if the selection asks for them.
+    conj: FxHashSet<SymId>,
+
     // The current model.
     /// Active terms without a schema.
     uncovered: Vec<usize>,
@@ -198,6 +223,11 @@ pub struct InstGen<'a> {
     /// Where the oldest one is to be looked for.
     pool_oldest: usize,
     pool_picks: usize,
+}
+
+/// The rank of the worst literal of a justification (see `Criteria`).
+fn worst(ranks: &[u64], just: &[(u32, bool)]) -> u64 {
+    just.iter().map(|x| ranks[x.0 as usize]).max().unwrap_or(0)
 }
 
 /// Values of closed formulas in the current model, valid for one round.
@@ -282,6 +312,7 @@ impl<'a> InstGen<'a> {
             seen_terms: FxHashSet::default(),
             initial: true,
             all_tracked: false,
+            conj: FxHashSet::default(),
             uncovered: Vec::new(),
             generic: Vec::new(),
             form_memo: FormMemo::default(),
@@ -299,6 +330,13 @@ impl<'a> InstGen<'a> {
             pool_picks: 0,
         };
         me.left_out = using.left_out;
+        if opts.selection.uses_conjecture() {
+            for (input, goal) in me.r.inputs.iter().zip(problem.goals(None)) {
+                if goal {
+                    shape::symbols(me.r.st, input.form, &mut me.conj);
+                }
+            }
+        }
         if let (Some((sorts, heads)), true) = (&using.higher, lambdas) {
             me.lambdas = Some(Lambdas::new(me.r.st, problem, sorts, heads));
         }
@@ -533,7 +571,16 @@ impl<'a> InstGen<'a> {
             let act = &self.acts[i];
             let vals: Vec<bool> = act.ground.iter().map(|&a| self.r.atom_value(a)).collect();
             let none = vec![false; vals.len()];
-            let just = self.type_info[&act.ty].shape.justify(&vals, &none);
+            let shape = &self.type_info[&act.ty].shape;
+            let mut just = shape.justify(&vals, &none);
+            if !self.opts.selection.is_empty() {
+                let ranks = self.ranks(&act.ground, &vals);
+                let other = shape.justify_by(&vals, &|j| worst(&ranks, j) as u128);
+                if other != just {
+                    self.stats.reselected += 1;
+                    just = other;
+                }
+            }
             let lits: Vec<(AtomId, bool)> =
                 just.into_iter().map(|(occ, v)| (act.ground[occ as usize], v)).collect();
             for (a, v) in lits {
@@ -555,17 +602,27 @@ impl<'a> InstGen<'a> {
             if shape.eval(&vals) {
                 continue; // not (yet) constrained by the SAT problem
             }
+            let ranks = self.ranks(&var.pats, &vals);
+            // by the selection if there is one, then by the open literals
+            let base = |j: &[(u32, bool)]| {
+                let open = j.iter().filter(|x| var.open[x.0 as usize]).count() as u128;
+                if ranks.is_empty() { open } else { (worst(&ranks, j) as u128) << 32 | open }
+            };
             let mut just = shape.justify(&vals, &var.open);
+            if !ranks.is_empty() {
+                let other = shape.justify_by(&vals, &base);
+                if other != just {
+                    self.stats.reselected += 1;
+                    just = other;
+                }
+            }
             if self.opts.activity > 0 {
                 let busy = self.busy(&var.pats, &just);
                 if busy > 0 {
                     // the busiest literals are given up where the model
                     // leaves a choice: the justifications are ordered by
                     // the activity of their literals, then as before
-                    let cost = |j: &[(u32, bool)]| {
-                        (self.busy(&var.pats, j) << 32)
-                            + j.iter().filter(|x| var.open[x.0 as usize]).count() as u64
-                    };
+                    let cost = |j: &[(u32, bool)]| (self.busy(&var.pats, j) as u128) << 96 | base(j);
                     let other = shape.justify_by(&vals, &cost);
                     if self.busy(&var.pats, &other) < busy {
                         self.stats.moved += 1;
@@ -581,6 +638,16 @@ impl<'a> InstGen<'a> {
                 self.select((a, v), g, Some((i as u32, k as u32)), selected);
             }
         }
+    }
+
+    /// With a selection by criteria: the rank of the literal of each atom
+    /// occurrence (`pats`, with its value); empty without one.
+    fn ranks(&self, pats: &[AtomId], vals: &[bool]) -> Vec<u64> {
+        let sel = &self.opts.selection;
+        if sel.is_empty() {
+            return Vec::new();
+        }
+        pats.iter().zip(vals).map(|(&a, &v)| sel.rank(self.r.st, &self.conj, (a, v))).collect()
     }
 
     /// With literal activity: how busy the literals of a justification of

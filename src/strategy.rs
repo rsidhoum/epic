@@ -177,6 +177,7 @@ impl Strategy {
                     cheapest_first: s.cheapest_first,
                     dismatching: s.dismatching,
                     activity: s.activity,
+                    selection: s.selection,
                     ..options
                 };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))

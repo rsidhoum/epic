@@ -148,6 +148,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             cheapest_first: false,
             dismatching: false,
             activity: 0,
+            selection: instgen::Criteria::default(),
         },
     };
     let mut file = None;

@@ -381,3 +381,4 @@ nores.p                      GaveUp               --strategies eres:nores
 group.p                      Unsatisfiable        --strategies eres:nores
 dismatching.p                Unsatisfiable        --strategies fifo:dism,cost:dism
 activity.p                   Unsatisfiable        --strategies fifo:act4,cost:act4
+selection-instances.p        Theorem              --strategies fifo:sel=+sign,cost:sel=+prop+sign+ground-num_var-num_symb+conj_symb-depth
