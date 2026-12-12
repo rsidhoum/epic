@@ -575,6 +575,8 @@ mod tests {
             "unit:defimp",
             "cost:axioms:simp:ms:defimp:updr",
             "eres:nodw:simp:sine",
+            "eres:nm4",
+            "eres:nm2:pe:fsr",
         ]
         .iter()
         .map(|s| s.to_string())

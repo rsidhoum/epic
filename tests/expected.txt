@@ -488,6 +488,10 @@ miniscope-drinker.p          Theorem              --strategies eres:ms,cost:ms
 miniscope-float.p            Theorem              --strategies eres:ms
 # one direction of a definition used in one polarity (defimp)
 definition-polarity.p        Theorem              --strategies eres:defimp,fifo:defimp
+# subformulas named by new atoms in every input (eres:nmN)
+naming.p                     Theorem              --strategies eres:nm2
+naming.p                     Theorem              --strategies eres:nm4,eres
+naming.p                     Theorem              --strategies eres:nm2:pe
 # a strategy with a time (NAME@SECONDS) stops after it, and the next one of
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1

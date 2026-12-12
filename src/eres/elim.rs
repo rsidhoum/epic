@@ -29,7 +29,9 @@
 //! would leave, estimated with every pair resolving, fewest first, as
 //! Vampire takes them; one whose resolvents are too many waits until its
 //! clauses change. Those of the goal too, as in Vampire and iProver: the
-//! resolvents of a goal clause descend from the goal.
+//! resolvents of a goal clause descend from the goal. With `nmN`, the
+//! atoms `$defN` that name subformulas stay: eliminating them would undo
+//! the naming.
 
 use super::*;
 use crate::prune::equality;
@@ -82,13 +84,24 @@ impl Eres {
                 self.occurs(st, &mut occ, c as u32, stays, true);
             }
         }
+        let named: FxHashSet<SymId> = if self.opts.naming.is_some() {
+            self.defs.keys().copied().collect()
+        } else {
+            FxHashSet::default()
+        };
         let mut budget = PE_PAIRS;
         self.preprocessing = true;
         while self.refuted.is_none() {
             let estimate = |o: &Occurs| (o.npos * o.nneg) as i64 - (o.npos + o.nneg) as i64;
             let next = occ
                 .iter()
-                .filter(|&(&p, o)| o.blockers == 0 && !o.tried && o.npos + o.nneg > 0 && !equality(st, p))
+                .filter(|&(&p, o)| {
+                    o.blockers == 0
+                        && !o.tried
+                        && o.npos + o.nneg > 0
+                        && !equality(st, p)
+                        && !named.contains(&p)
+                })
                 .min_by_key(|&(&p, o)| (estimate(o), p))
                 .map(|(&p, _)| p);
             let Some(p) = next else { break };

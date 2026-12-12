@@ -10,6 +10,9 @@
 //! The input clauses are the lifted input formulas in clausal form by
 //! distribution (no definitions, so every clause follows propositionally
 //! from its formula at the same values); they stand at the input's terms.
+//! An input of too many clauses, or every input with `nmN`, has its large
+//! subformulas named by new atoms `$defN` instead (`clausify_from`): a
+//! clause with one stands for the clause with it expanded.
 //! Binary resolution: from `C | A` and `D | ~B`, with `s` a most general
 //! unifier of `A` and `B`, the clause `(C | D)s`. Factoring: from
 //! `C | A | B`, the clause `(C | A)s`. When a derived clause is taken as
@@ -209,6 +212,9 @@ struct Clause {
 #[derive(Default, Debug)]
 struct Stats {
     pub input_clauses: usize,
+    /// Atoms `$defN` that name subformulas of the input (`nmN`, or inputs
+    /// of too many clauses).
+    pub names: usize,
     pub given: usize,
     pub generated: usize,
     pub tautologies: usize,
@@ -469,6 +475,9 @@ eres:orphans
             when bs, bsr or rewriting deletes an
             active clause, the waiting clauses
             inferred from it go too
+eres:nmN    name the subformulas of more than N
+            clauses in every input (else only in
+            inputs of more than 256 clauses, N 16)
 eres:pure   leave out the input clauses with a
             predicate of one sign only in the
             clauses left (not equality)
@@ -625,6 +634,10 @@ pub struct Options {
     /// Orphan deletion: when backward simplification deletes an active
     /// clause, the waiting clauses inferred from it go too.
     pub orphans: bool,
+    /// Name the subformulas of more than this many clauses in every input
+    /// (`nmN`), as Vampire's `naming`; without it, only the inputs of more
+    /// than `MAX_CLAUSES` clauses are named, at `NAME_ABOVE`.
+    pub naming: Option<u32>,
     /// Leave out the input clauses with a pure predicate, one that occurs
     /// with one sign only in the clauses left.
     pub pure: bool,
@@ -712,6 +725,7 @@ impl Default for Options {
             bs: false,
             bsr: false,
             orphans: false,
+            naming: None,
             pure: false,
             bce: false,
             semf: false,
@@ -779,6 +793,7 @@ impl Options {
             ("bs", None) => self.bs = true,
             ("bsr", None) => self.bsr = true,
             ("orphans", None) => self.orphans = true,
+            ("nm", Some(n)) if n >= 1 => self.naming = Some(n),
             ("pure", None) => self.pure = true,
             ("bce", None) => self.bce = true,
             ("semf", None) => self.semf = true,
@@ -861,6 +876,7 @@ impl Options {
             [(self.seed, "seed"), (self.act, "act"), (self.keep, "keep"), (self.satcheck, "satcheck")];
         out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
         out.extend(lrs_setting(self.lrs));
+        out.extend(self.naming.map(|n| format!("nm{n}")));
         out.extend(self.pe.map(|n| if n == 0 { "pe".to_string() } else { format!("pe{n}") }));
         out.extend(self.age.map(|n| format!("a{n}")));
         out.extend(self.plan.map(|plan| format!("q={plan}")));
@@ -1237,7 +1253,10 @@ impl Eres {
                 l.gvars.iter().enumerate().map(|(k, &(v, _))| (v, st.var(k as u32))).collect();
             let env = |v: u32| map.get(&v).copied();
             let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
-            match distribute(st, f, true, MAX_CLAUSES) {
+            // with `nmN`, every input is named (but in higher-order problems)
+            let named = opts.naming.filter(|_| using.higher.is_none());
+            let clauses = if named.is_some() { None } else { distribute(st, f, true, MAX_CLAUSES) };
+            match clauses {
                 Some(clauses) => {
                     for c in clauses {
                         if c.is_empty() {
@@ -1255,11 +1274,19 @@ impl Eres {
                     }
                 }
                 None => {
-                    // too many clauses: name subformulas by definitions
-                    let (cs, defs, n) = clausify_from(st, std::slice::from_ref(l), me.ndefs, NAME_ABOVE);
+                    // too many clauses, or `nmN`: name subformulas by
+                    // definitions
+                    let above = named.map_or(NAME_ABOVE, |n| n as usize);
+                    let (cs, defs, n) = clausify_from(st, std::slice::from_ref(l), me.ndefs, above);
+                    me.stats.names += n - me.ndefs;
                     me.ndefs = n;
                     me.defs.extend(defs);
-                    for c in cs {
+                    for mut c in cs {
+                        // as `distribute` does: no repeated literal, no
+                        // tautology
+                        if named.is_some() && tidy(&mut c.lits) {
+                            continue;
+                        }
                         if c.lits.is_empty() {
                             me.refuted = Some(Default::default());
                             continue;
