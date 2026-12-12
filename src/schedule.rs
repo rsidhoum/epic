@@ -5,9 +5,10 @@
 //! the list εpic always had: `HIGHER_ORDER` for higher-order problems,
 //! `EQUALITY` for first-order problems with equality, `DEFAULT` for the
 //! others. `--schedule FILE` puts the rules of a file before it: a table
-//! meant to be filled from the results of benchmarks.
+//! meant to be filled from the results of benchmarks. The searches for
+//! models also depend on the class (`models`).
 
-use crate::strategy::{DEFAULT, EQUALITY, HIGHER_ORDER, Strategy};
+use crate::strategy::{DEFAULT, EQUALITY, HIGHER_ORDER, MODELS, MODELS_EQUALITY, Strategy};
 use std::path::Path;
 
 /// A pattern of classes and the names of its strategies.
@@ -19,6 +20,19 @@ pub fn builtin() -> Vec<Rule> {
     let rule =
         |pattern: &str, list: &[&str]| (pattern.to_string(), list.iter().map(|s| s.to_string()).collect());
     vec![rule("H*", &HIGHER_ORDER), rule("???S*", &EQUALITY), rule("???P*", &EQUALITY), rule("*", &DEFAULT)]
+}
+
+/// The searches for models that apply to a problem of this class, for
+/// `models` in a list: none to a higher-order one, `fmb` alone with
+/// equality.
+pub fn models(class: &str) -> &'static [&'static str] {
+    if matches("H*", class) {
+        &[]
+    } else if matches("???S*", class) || matches("???P*", class) {
+        &MODELS_EQUALITY
+    } else {
+        &MODELS
+    }
 }
 
 /// The rules of a file (see `parse`).
@@ -87,6 +101,14 @@ mod tests {
         assert!(matches("*S", "FGUNEGS"));
         assert!(!matches("H*", "FGUNEGS"));
         assert!(matches("F*N*S", "FGUNEGS"));
+    }
+
+    #[test]
+    fn models_by_class() {
+        assert_eq!(models("FGUNEGS"), ["fmb", "herbrand"]);
+        assert_eq!(models("FGUSEGS"), ["fmb"]);
+        assert_eq!(models("FGUPFNM"), ["fmb"]);
+        assert!(models("HGUNEGS").is_empty());
     }
 
     #[test]

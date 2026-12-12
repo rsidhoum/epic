@@ -107,6 +107,10 @@ fn prove(mut args: Args) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if args.strategies.is_empty() {
+        println!("% SZS status GaveUp for {name}\n% no strategy for this problem");
+        return ExitCode::from(1);
+    }
     if args.processes {
         return processes::run(&args, &name, start).into();
     }

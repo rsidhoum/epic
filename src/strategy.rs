@@ -94,6 +94,12 @@ pub const HIGHER_ORDER: [&str; 8] = [
     "unit:neg",
 ];
 
+/// The searches for models (`models` in a list of strategies), for
+/// first-order problems without equality, and with it: herbrand does
+/// not take equality.
+pub const MODELS: [&str; 2] = ["fmb", "herbrand"];
+pub const MODELS_EQUALITY: [&str; 1] = ["fmb"];
+
 /// A strategy with its settings, written as `unit:neg:w48:r8`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Strategy {
@@ -634,7 +640,9 @@ mod tests {
             all.push(format!("eres:s{n}"));
             all.push(format!("eres:s-{n}"));
         }
-        all.extend(DEFAULT.iter().chain(&EQUALITY).chain(&HIGHER_ORDER).map(|s| s.to_string()));
+        let lists =
+            DEFAULT.iter().chain(&EQUALITY).chain(&HIGHER_ORDER).chain(&MODELS).chain(&MODELS_EQUALITY);
+        all.extend(lists.map(|s| s.to_string()));
         all
     }
 

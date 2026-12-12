@@ -558,3 +558,11 @@ epr.p                        GaveUp               --strategies fmb
 drinker.p                    GaveUp               --strategies fmb
 fmb-alternate.p              GaveUp               --strategies fmb:i0
 signed-numbers.p             GaveUp               --strategies fmb
+# `models` in a list stands for the searches for finite models that apply
+# to the class: fmb,herbrand; fmb with equality; none for a higher-order
+# problem, which then gives up at once
+epr-sat.p                    Satisfiable          --strategies models
+fmb-alternate.p              Satisfiable          --strategies models
+epr-countersat-eq.p          CounterSatisfiable   --strategies models
+ho-choice.p                  GaveUp               --strategies models
+drinker.p                    Theorem              --strategies default,models

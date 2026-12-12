@@ -141,6 +141,9 @@ Strategies:
                         and for higher-order problems (class H*):
                           cost,fifo:lam,fifo:noext,eres,eres:lam:pattern,
                           eres:lam:noext,unit:w32:r8,unit:neg
+                        `models` in a list stands for the searches for
+                        finite models: fmb,herbrand (with equality: fmb;
+                        none for higher-order problems)
       --schedule FILE   rules of FILE before those above, one per line:
                           CLASS-PATTERN: STRATEGY,STRATEGY,...
                         the first rule whose pattern matches the class of
@@ -205,8 +208,10 @@ pub struct Args {
     /// The strategies run side by side: the schedule's for the class of
     /// the problem (`choose`).
     pub strategies: Vec<Strategy>,
-    /// The schedule, `--strategies` applied: per pattern of classes, the
-    /// strategies.
+    /// The list of `--strategies`.
+    list: Vec<Entry>,
+    /// The schedule: per pattern of classes, the strategies that
+    /// `default` stands for.
     pub schedule: Vec<(String, Vec<Strategy>)>,
     /// Relative share of the time of each strategy (default: equal).
     pub shares: Vec<f64>,
@@ -219,6 +224,15 @@ pub struct Args {
     /// Megabytes: of a child process, or of the store of a search.
     pub memory_limit: Option<usize>,
     pub instgen: instgen::Options,
+}
+
+/// A name of the list of `--strategies`.
+enum Entry {
+    /// The strategies of the schedule for the class of the problem.
+    Default,
+    /// The searches for models that apply to the class.
+    Models,
+    One(Box<Strategy>),
 }
 
 /// What the arguments ask for.
@@ -256,6 +270,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         hints: None,
         save_hints: None,
         strategies: Vec::new(),
+        list: Vec::new(),
         schedule: Vec::new(),
         shares: Vec::new(),
         cores: 0,
@@ -329,9 +344,17 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     };
     rules.extend(schedule::builtin());
     for (pattern, names) in rules {
-        let list = parse_strategies(&strategies, &names)?;
+        let list = names.iter().map(|name| parse_strategy(name)).collect::<Result<_, _>>()?;
         a.schedule.push((pattern, list));
     }
+    a.list = strategies
+        .split(',')
+        .map(|name| match name {
+            "default" => Ok(Entry::Default),
+            "models" => Ok(Entry::Models),
+            _ => parse_strategy(name).map(|s| Entry::One(Box::new(s))),
+        })
+        .collect::<Result<_, _>>()?;
     if a.cores == 0 {
         a.cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     }
@@ -339,13 +362,25 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
 }
 
 impl Args {
-    /// Takes the strategies that the schedule gives for a problem of this
-    /// class, at most one thread each; the pattern that matched.
+    /// Takes the strategies of `--strategies` for a problem of this class,
+    /// where `default` stands for those of the schedule and `models` for
+    /// the searches for models that apply, at most one thread each; the
+    /// pattern that matched. The list may be empty.
     pub fn choose(&mut self, class: &str) -> &str {
         let k = self.schedule.iter().position(|(pattern, _)| schedule::matches(pattern, class));
         // the last built-in rule matches every class
-        let (pattern, list) = &self.schedule[k.unwrap_or(self.schedule.len() - 1)];
-        self.strategies = list.clone();
+        let (pattern, default) = &self.schedule[k.unwrap_or(self.schedule.len() - 1)];
+        let models = schedule::models(class).iter().filter_map(|name| Strategy::parse(name));
+        let models: Vec<Strategy> = models.collect();
+        self.strategies = self
+            .list
+            .iter()
+            .flat_map(|entry| match entry {
+                Entry::Default => default.clone(),
+                Entry::Models => models.clone(),
+                Entry::One(s) => vec![(**s).clone()],
+            })
+            .collect();
         self.cores = self.cores.min(self.strategies.len());
         pattern
     }
@@ -355,10 +390,6 @@ fn parse_value<T: FromStr>(option: &str, value: &str) -> Result<T, String> {
     value.parse().map_err(|_| format!("{option}: bad value {value}"))
 }
 
-/// The strategies of a list, where `default` stands for those of `default`.
-fn parse_strategies(list: &str, default: &[String]) -> Result<Vec<Strategy>, String> {
-    let names = list.split(',').flat_map(|name| {
-        if name == "default" { default.iter().map(String::as_str).collect() } else { vec![name] }
-    });
-    names.map(|name| Strategy::parse(name).ok_or_else(|| format!("unknown strategy {name}"))).collect()
+fn parse_strategy(name: &str) -> Result<Strategy, String> {
+    Strategy::parse(name).ok_or_else(|| format!("unknown strategy {name}"))
 }
