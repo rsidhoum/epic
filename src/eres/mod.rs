@@ -92,7 +92,7 @@ use crate::hol::Lambda;
 use crate::index::dtree::DTree;
 use crate::index::fingerprint::{Index, fingerprint};
 use crate::index::pdtree::PDTree;
-use crate::order::{lit_gt, maximal};
+use crate::order::{self, lit_gt, maximal};
 use crate::problem::Using;
 use crate::queues::{Class, Lrs, Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
@@ -432,6 +432,14 @@ eres:flr    forward literal rewriting: active clauses
 eres:nores  no binary resolution: superposition (and
             urr, if set) alone; may give up where
             predicates must be resolved
+eres:lcm=M  how literals compare, as Vampire's
+            literal_comparison_mode: standard (the
+            default: by their atoms), predicate (by
+            the precedence of their predicates first,
+            equations lowest), reverse (as predicate,
+            and of one predicate the negative literals
+            below the positive ones and in reverse
+            order; not complete)
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -543,6 +551,9 @@ pub struct Options {
     /// resolved on with native equality, so this matters only where
     /// predicates are.
     pub nores: bool,
+    /// How literals compare in the order (`lcm=`), for the maximal
+    /// literals and the selections that use them.
+    pub literals: order::Literals,
 }
 
 /// The set of support of `eres`.
@@ -594,6 +605,7 @@ impl Default for Options {
             urr: false,
             flr: false,
             nores: false,
+            literals: order::Literals::Standard,
         }
     }
 }
@@ -607,6 +619,11 @@ impl Options {
         if let Some(plan) = s.strip_prefix("q=") {
             self.plan = Plan::parse(plan).filter(|_| self.age.is_none() && !self.depth);
             return self.plan.is_some();
+        }
+        if let Some(mode) = s.strip_prefix("lcm=") {
+            let Some(&(m, _)) = order::LITERALS.iter().find(|x| x.1 == mode) else { return false };
+            self.literals = m;
+            return true;
         }
         let (name, n) = crate::strategy::setting(s);
         if let Some(n) = n
@@ -714,6 +731,9 @@ impl Options {
         out.extend(self.age.map(|n| format!("a{n}")));
         out.extend(self.plan.map(|plan| format!("q={plan}")));
         out.extend(self.weights.settings());
+        if let Some(x) = order::LITERALS.iter().find(|x| x.0 == self.literals && x.0 != d.literals) {
+            out.push(format!("lcm={}", x.1));
+        }
         out
     }
 }
@@ -961,6 +981,7 @@ impl Saturate for Eres {
 
 impl Eres {
     pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, opts: Options, using: &Using) -> Self {
+        st.literals = opts.literals;
         let mut me = Eres {
             gvars: Vec::new(),
             defs: Defs::default(),

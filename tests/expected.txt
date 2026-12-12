@@ -442,6 +442,14 @@ lpo.p                        Unsatisfiable        --strategies unit:lpo
 lpo.p                        Unsatisfiable        --strategies fifo:lpo:prec=revocc
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:lpo
 drinker.p                    Theorem              --strategies eres:lpo:s1
+# how eres compares literals (lcm=): by predicate first, q(X) is the
+# maximal literal of the first clause of literal-modes.p, not p(g(X))
+literal-modes.p              Unsatisfiable        --strategies eres:lcm=predicate
+literal-modes.p              Unsatisfiable        --strategies eres:lcm=reverse
+literal-modes.p              Unsatisfiable        --strategies eres:nosel:lcm=reverse
+equality.p                   Theorem              --strategies eres:lcm=predicate
+epr.p                        Unsatisfiable        --strategies eres:nosel:lcm=reverse
+principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:lcm=predicate
 # a strategy with a time (NAME@SECONDS) stops after it, and the next one of
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1

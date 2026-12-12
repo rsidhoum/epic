@@ -210,10 +210,60 @@ fn member_gt(st: &Store, x: Member, y: Member) -> bool {
     }
 }
 
+/// How literals compare, as Vampire's literal_comparison_mode (`eres:lcm=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Literals {
+    /// By their atoms (the default).
+    #[default]
+    Standard,
+    /// By the precedence of their predicates first, equations below every
+    /// other literal; of one predicate, by their atoms.
+    Predicate,
+    /// As `Predicate`, but of one predicate other than equality the
+    /// positive literals are above the negative ones, and these compare
+    /// in the reverse order of their atoms. Not complete: the negative
+    /// literals have infinite descending chains, ~p(a) above ~p(f(a))
+    /// above ~p(f(f(a))) ... A positive literal is also above its own
+    /// complement, which keeps the order transitive (Vampire keeps the
+    /// negative one above, and its order has cycles).
+    Reverse,
+}
+
+/// The modes of `eres:lcm=` with their names.
+pub const LITERALS: [(Literals, &str); 3] =
+    [(Literals::Standard, "standard"), (Literals::Predicate, "predicate"), (Literals::Reverse, "reverse")];
+
+/// `x > y` by predicate as the literal comparison mode orders literals,
+/// if that decides.
+fn by_predicate(st: &Store, eq: Option<SymId>, x: Lit, y: Lit) -> Option<bool> {
+    let (p, q) = (st.atoms[x.0 as usize].pred, st.atoms[y.0 as usize].pred);
+    if p != q {
+        return Some(match (Some(p) == eq, Some(q) == eq) {
+            (true, _) => false,
+            (_, true) => true,
+            _ => prec_gt(st, p, q),
+        });
+    }
+    if st.literals != Literals::Reverse || Some(p) == eq {
+        return None;
+    }
+    Some(match (x.1, y.1) {
+        (true, true) => atom_gt(st, x.0, y.0),
+        (false, false) => atom_gt(st, y.0, x.0),
+        (sx, _) => sx,
+    })
+}
+
 /// `x > y` on literals (`true` positive): by atom, and the negative literal
 /// above the positive one of the same atom; `eq` is the equality predicate,
-/// if equations compare by their sides.
+/// if equations compare by their sides. The literal comparison mode of the
+/// strategy (`Store::literals`) may compare by predicate first.
 pub fn lit_gt(st: &Store, eq: Option<SymId>, x: Lit, y: Lit) -> bool {
+    if st.literals != Literals::Standard
+        && let Some(gt) = by_predicate(st, eq, x, y)
+    {
+        return gt;
+    }
     if x.0 == y.0 {
         return !x.1 && y.1;
     }
@@ -616,5 +666,31 @@ mod tests {
         // a subterm is below, a variable only below terms that have it
         assert!(term_gt(&st, ffx, fx) && term_gt(&st, fx, x) && !term_gt(&st, fx, y));
         assert!(!term_gt(&st, x, fx) && !term_gt(&st, txy, txz) && !term_gt(&st, txz, txy));
+    }
+
+    #[test]
+    fn literals_compare_by_mode() {
+        let mut st = Store::new();
+        let (p, q, eq) = (st.sym("p", 1, true), st.sym("q", 1, true), st.sym("=", 2, true));
+        let (a, f) = (st.sym("a", 0, false), st.sym("f", 1, false));
+        let a = st.app(a, vec![]);
+        let fa = st.app(f, vec![a]);
+        let ffa = st.app(f, vec![fa]);
+        let (pa, pfa, qa) = (st.atom(p, vec![a]), st.atom(p, vec![ffa]), st.atom(q, vec![a]));
+        let e = st.atom(eq, vec![fa, a]);
+        let gt = |st: &Store, x: Lit, y: Lit| lit_gt(st, Some(eq), x, y) && !lit_gt(st, Some(eq), y, x);
+        // by default by atoms: the heavier first, equations among them
+        assert!(gt(&st, (pfa, true), (qa, true)) && gt(&st, (pa, false), (pa, true)));
+        assert!(gt(&st, (pfa, true), (e, true)));
+        st.literals = Literals::Predicate;
+        // q above p, every predicate above equality
+        assert!(gt(&st, (qa, true), (pfa, true)) && gt(&st, (qa, true), (pfa, false)));
+        assert!(gt(&st, (pa, true), (e, true)) && gt(&st, (pfa, false), (pa, false)));
+        assert!(gt(&st, (pa, false), (pa, true)));
+        st.literals = Literals::Reverse;
+        assert!(gt(&st, (qa, true), (pfa, true)) && gt(&st, (pa, true), (e, false)));
+        // of one predicate, positive above negative, negative reversed
+        assert!(gt(&st, (pa, true), (pfa, false)) && gt(&st, (pa, true), (pa, false)));
+        assert!(gt(&st, (pa, false), (pfa, false)) && gt(&st, (pfa, true), (pa, true)));
     }
 }

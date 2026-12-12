@@ -482,6 +482,9 @@ mod tests {
             "eres:lpo",
             "unit:lpo:prec=rare-goal",
             "cost:lpo:nodw",
+            "eres:lcm=predicate",
+            "eres:nosel:lcm=reverse:lpo",
+            "eres:lcm=standard",
             "eres:sos@0.5",
             "fifo@2",
             "unit:neg:q=2far.w/2w@neg/1age@-goal@1.25",
@@ -512,9 +515,16 @@ mod tests {
         }
         assert_eq!(Strategy::parse("eres:s22:w1000:a1:gtg").unwrap().canonical(), "eres:gtgp1:gtgs1:a1");
         assert_eq!(Strategy::parse("eres:prec=arity").unwrap().canonical(), "eres");
-        for bad in
-            ["eres:prec=", "eres:prec=rare+", "eres:prec=rare+goal-goal", "eres:prec=+eps", "eres:kwc0"]
-        {
+        assert_eq!(Strategy::parse("eres:lcm=standard").unwrap().canonical(), "eres");
+        for bad in [
+            "eres:prec=",
+            "eres:prec=rare+",
+            "eres:prec=rare+goal-goal",
+            "eres:prec=+eps",
+            "eres:kwc0",
+            "eres:lcm=",
+            "unit:lcm=predicate",
+        ] {
             assert_eq!(Strategy::parse(bad), None, "{bad}");
         }
     }

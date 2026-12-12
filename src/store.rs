@@ -152,6 +152,9 @@ pub struct Store {
     /// takes it in its own copy (`crate::order::Settings`); by default,
     /// the Knuth-Bendix order.
     pub lpo: bool,
+    /// How literals compare in the order, if a strategy (`eres:lcm=`) sets
+    /// it in its own copy; by default, by their atoms.
+    pub literals: crate::order::Literals,
 }
 
 impl Store {
