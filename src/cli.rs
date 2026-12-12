@@ -1,7 +1,7 @@
 //! The command line.
 
-use crate::instgen;
 use crate::strategy::{self, Strategy};
+use crate::{eres, instgen, unit};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -28,22 +28,7 @@ Strategies:
                           unit        unit-resulting epsilon resolution
                           eres        epsilon resolution
                         with settings, as unit:neg:w48 or eres:nosel:
-                          fifo:axioms, cost:axioms
-                                      equality by its axioms
-                          unit:wN     heaviest fact kept (64)
-                          unit:vN     most distinct variables in a fact
-                          unit:rN     lightest facts taken per oldest one (4)
-                          unit:neg    derive negative facts too
-                          unit:axioms equality by its axioms
-                          eres:wN     heaviest clause kept (1000)
-                          eres:aN     oldest clauses given, of every nine (1)
-                          eres:nosel  no literal selection
-                          eres:head   a positive literal greater than the
-                                      others is the only one resolved on
-                          eres:depth  the age picks take the shallowest
-                                      clause, the lightest of them
-                          eres:axioms equality by its axioms
-                        in higher-order problems also:
+{settings}                        in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality
                           eres:pattern
@@ -96,8 +81,14 @@ pub enum Command {
     Version,
 }
 
-pub fn usage() -> &'static str {
-    USAGE
+/// The usage text; each search describes its own settings.
+pub fn usage() -> String {
+    let settings: String = [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS]
+        .concat()
+        .lines()
+        .map(|line| format!("{:26}{line}\n", ""))
+        .collect();
+    USAGE.replace("{settings}", &settings)
 }
 
 /// Parse the arguments (without the program's name).

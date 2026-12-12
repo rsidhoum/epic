@@ -73,6 +73,12 @@ pub struct Options {
     pub cheapest_first: bool,
 }
 
+/// The settings of `fifo` and `cost`, for the usage text.
+pub const SETTINGS: &str = "\
+fifo:axioms, cost:axioms
+            equality by its axioms
+";
+
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {

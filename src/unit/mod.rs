@@ -148,6 +148,15 @@ struct Stats {
     pub proof_pairs: usize,
 }
 
+/// The settings of `unit`, for the usage text.
+pub const SETTINGS: &str = "\
+unit:wN     heaviest fact kept (64)
+unit:vN     most distinct variables in a fact
+unit:rN     lightest facts taken per oldest one (4)
+unit:neg    derive negative facts too
+unit:axioms equality by its axioms
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// The heaviest fact kept.

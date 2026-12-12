@@ -159,6 +159,18 @@ struct Stats {
     pub proof_pairs: usize,
 }
 
+/// The settings of `eres`, for the usage text.
+pub const SETTINGS: &str = "\
+eres:wN     heaviest clause kept (1000)
+eres:aN     oldest clauses given, of every nine (1)
+eres:nosel  no literal selection
+eres:head   a positive literal greater than the
+            others is the only one resolved on
+eres:depth  the age picks take the shallowest
+            clause, the lightest of them
+eres:axioms equality by its axioms
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// The heaviest clause kept.
