@@ -139,6 +139,9 @@ struct Clause {
     /// It descends from the goal: it is a clause of a goal input, or one
     /// of its premises descends from the goal.
     goal: bool,
+    /// The level of its input in the axiom selection, or the least of its
+    /// premises (`Using::input_levels`).
+    level: u32,
     origin: Origin,
     /// The epsilon terms it stands at, outer first, each with the variable
     /// it replaces (outer variables free in it), as `chain` takes them.
@@ -285,13 +288,19 @@ eres:q=PLAN queues of given clauses, in place of aN
             (symbols, whatever fw..nwc) depth lits
             plits (positive literals) vars maxlit
             (heaviest literal) far (symbols that no
-            goal clause has) rnd (random, by seedN),
-            or a class: 0 in it, 1 out. Classes:
-            neg pos (no positive, no negative
-            literal) unit ground horn goal
+            goal clause has) rnd (random, by seedN)
+            level (the round of the axiom selection,
+            NAME:sine..., that reaches its input,
+            even if nothing is left out: 0 for the
+            goal, one more than the last if none
+            does; of a derived clause, the least of
+            its premises), or a class: 0 in it, 1
+            out. Classes: neg pos (no positive, no
+            negative literal) unit ground horn goal
             (descends from the negated conjecture)
             hint (subsumes a clause of --hints that
-            no given clause subsumes yet)
+            no given clause subsumes yet) lvK (of
+            level K at most)
 eres:seedN  the seed of rnd and rq (0)
 eres:rq     the queue of each pick is drawn at
             random, with the odds of its picks
@@ -321,6 +330,8 @@ eres:nwcN   clauses that do not descend from the
 eres:wait   the input clauses wait in the queues as
             derived ones do, instead of being given
             first
+eres:lvage  an input clause is as deep as its level:
+            depth puts first what is near the goal
 eres:sos    set of support: every inference has a
             premise that descends from the goal
             (incomplete; gives up without a goal)
@@ -403,6 +414,9 @@ pub struct Options {
     /// wait in the queues, instead of being given before any other, as in
     /// Vampire and E.
     pub wait: bool,
+    /// An input clause is as deep as the level of its input in the axiom
+    /// selection (Vampire's `sine_to_age`).
+    pub lvage: bool,
     /// The parameters of the weight `w` of the queues.
     pub weights: Weights,
     /// Set of support: only inferences with a premise that descends from
@@ -458,6 +472,7 @@ impl Default for Options {
             lrs: 0,
             keep: 0,
             wait: false,
+            lvage: false,
             weights: Weights::default(),
             sos: Sos::Off,
             fsr: false,
@@ -497,6 +512,7 @@ impl Options {
             ("pattern", None) => self.pattern = true,
             ("axioms", None) => self.axioms = true,
             ("wait", None) => self.wait = true,
+            ("lvage", None) => self.lvage = true,
             ("seed", Some(n)) => self.seed = n,
             ("rq", None) => self.rq = true,
             ("act", Some(n)) => self.act = n,
@@ -768,6 +784,7 @@ impl Eres {
             children: FxHashMap::default(),
             stats: Stats::default(),
         };
+        let levels = using.input_levels();
         for (i, l) in lifted.iter().enumerate() {
             me.gvars.push(l.gvars.clone());
             if using.left_out[i] {
@@ -786,7 +803,7 @@ impl Eres {
                         } else {
                             let id = me.input_clause(st, i as u32, c);
                             if let Some(id) = id {
-                                me.clauses[id as usize].goal = using.goal[i];
+                                me.mark_input(id, using.goal[i], levels[i]);
                             }
                             let head = using.higher.as_ref().and_then(|h| h.1[i].as_ref());
                             if let (Some(id), Some(head)) = (id, head) {
@@ -810,7 +827,7 @@ impl Eres {
                         }
                         let own = me.gvars[i].clone().into_boxed_slice();
                         let id = me.push(st, c.lits, c.nvars, Origin::Input, own, c.vmap, Some(Box::new([])));
-                        me.clauses[id as usize].goal = using.goal[i];
+                        me.mark_input(id, using.goal[i], levels[i]);
                         me.inputs_left.push_back(id);
                         me.stats.input_clauses += 1;
                     }
@@ -831,6 +848,18 @@ impl Eres {
             me.wait_inputs(st);
         }
         me
+    }
+
+    /// Clause `id` is one of an input: its marks are those of the input,
+    /// whether it is a goal and its level; with `lvage` it is as deep as
+    /// its level, as if the inputs of the further rounds of the axiom
+    /// selection came later.
+    fn mark_input(&mut self, id: u32, goal: bool, level: u32) {
+        let c = &mut self.clauses[id as usize];
+        (c.goal, c.level) = (goal, level);
+        if self.opts.lvage {
+            c.depth = level;
+        }
     }
 
     /// A clause of input `input` (literals over its lifted variables
@@ -882,6 +911,7 @@ impl Eres {
             guesses: 0,
             depth: 0,
             goal: false,
+            level: 0,
             origin,
             own,
             ids,
@@ -1244,6 +1274,7 @@ impl Eres {
         let guesses = guesses + self.guess as u32;
         let depth = pv.iter().map(|p| self.clauses[p.0 as usize].depth).max().unwrap_or(0) + 1;
         let goal = pv.iter().any(|p| self.clauses[p.0 as usize].goal);
+        let level = pv.iter().map(|p| self.clauses[p.0 as usize].level).min().unwrap_or(0);
         let id = self.push(
             st,
             lits,
@@ -1256,6 +1287,7 @@ impl Eres {
         self.clauses[id as usize].guesses = guesses;
         self.clauses[id as usize].depth = depth;
         self.clauses[id as usize].goal = goal;
+        self.clauses[id as usize].level = level;
         self.enqueue(st, id, GUESS_COST * guesses);
         self.stats.kept += 1;
     }

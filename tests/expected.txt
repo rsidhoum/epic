@@ -280,3 +280,22 @@ lrs.p                        Unsatisfiable        --hints examples/hints/lrs.p -
 lrs.p                        GaveUp               --strategies eres:act14:q=1age/4hint.w
 lrs.p                        Unsatisfiable        --hints examples/hints/lrs.p --strategies eres:act30:lrs1:q=1age/4hint.w
 lrs.p                        Unsatisfiable        --hints examples/hints/lrs.p --strategies eres:keep10:q=1w@hint/1age
+# levels of the axiom selection: in levels.p the axioms on e are not
+# reached (level 3), and the clause the proof needs, b(h(h(h(k)))), has
+# level 1; by level it is the first given after the 8 input clauses (the
+# 4th fact of unit), by weight the facts on e come first; with lvage the
+# axioms on e are as deep as their level, so depth.w waits for them too
+levels.p                     Theorem              --strategies eres:act9:q=1level.w
+levels.p                     GaveUp               --strategies eres:act9:q=1w
+levels.p                     Theorem              --strategies eres:act9:q=1w@lv1/1w
+levels.p                     Theorem              --strategies eres:act9:lvage:q=1depth.w
+levels.p                     GaveUp               --strategies eres:act9:q=1depth.w
+levels.p                     Theorem              --strategies eres:wait:act9:lvage:q=1depth.w
+levels.p                     Theorem              --strategies unit:act4:q=1level.w
+levels.p                     GaveUp               --strategies unit:act4:q=1w
+levels.p                     Theorem              --strategies unit:act4:lvage:q=1depth.w
+levels.p                     GaveUp               --strategies unit:act4:q=1depth.w
+goal.p                       Theorem              --strategies eres:wait:lvage:q=1depth.w/4w@lv1
+group.p                      Unsatisfiable        --strategies eres:lvage:depth
+group.p                      Unsatisfiable        --strategies unit:lvage:q=1depth.w/1level.w
+ho-induction.p               Theorem              --strategies eres:pattern:wait:lvage:q=1level.w/1depth.w

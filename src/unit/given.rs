@@ -20,7 +20,8 @@ impl Units {
                 let facts = &self.rprem[start as usize..start as usize + n];
                 let goal = self.supported(rule, facts.iter().copied());
                 let depth = self.depth(rule, facts.iter().copied());
-                f = Features { id, ..self.step_features(st, rule, res, key, goal, depth) };
+                let level = self.level(rule, facts.iter().copied());
+                f = Features { id, level, ..self.step_features(st, rule, res, key, goal, depth) };
             }
             Recipe::Fact(g) => {
                 let x = &self.facts[g as usize];
@@ -29,7 +30,8 @@ impl Units {
                 if self.queues.uses(Crit::Far) {
                     f.far = self.weigher.far(st, &l);
                 }
-                (f.plits, f.vars, f.depth, f.goal) = (x.val as u32, x.nvars, x.depth, x.goal);
+                (f.plits, f.vars, f.depth, f.goal, f.level) =
+                    (x.val as u32, x.nvars, x.depth, x.goal, x.level);
             }
             Recipe::Rule(r) => {
                 let x = &self.rules[r as usize];
@@ -46,7 +48,7 @@ impl Units {
                 f.vars = vars.len() as u32;
                 f.maxlit = x.lits.iter().map(|l| atom_weight(st, l.0)).max().unwrap_or(0);
                 f.depth = self.depth(r, std::iter::empty());
-                f.goal = x.goal;
+                (f.goal, f.level) = (x.goal, x.level);
             }
         }
         self.recipes.push(recipe);
@@ -80,9 +82,9 @@ impl Units {
         facts: impl Iterator<Item = u32> + Clone,
     ) -> bool {
         let goal = self.supported(r, facts.clone());
-        let depth = self.depth(r, facts);
+        let (depth, level) = (self.depth(r, facts.clone()), self.level(r, facts));
         let f = self.step_features(st, r, res, key, goal, depth);
-        self.queues.beyond(&Features { id: self.recipes.len() as u32, ..f })
+        self.queues.beyond(&Features { id: self.recipes.len() as u32, level, ..f })
     }
 
     /// With `lrs`, when an update is due: set the limits of the queues to
@@ -104,11 +106,25 @@ impl Units {
     }
 
     /// The depth of what rule `r` and the facts `facts` make: one more than
-    /// the deepest of those facts and of the equations that rewrote `r`.
+    /// the deepest of those facts, of the equations that rewrote `r`, and
+    /// with `lvage` of `r` itself.
     fn depth(&self, r: u32, facts: impl Iterator<Item = u32>) -> u32 {
         let eqs = self.rules[r as usize].eqs.iter().map(|e| e.0);
         let facts = facts.filter(|&f| f != REFLEXIVITY).map(|f| f & !SWAPPED);
-        1 + facts.chain(eqs).map(|f| self.facts[f as usize].depth).max().unwrap_or(0)
+        1 + facts.chain(eqs).map(|f| self.facts[f as usize].depth).max().unwrap_or(0).max(self.rule_age(r))
+    }
+
+    /// The depth of rule `r` as a premise: with `lvage` its level, else 0
+    /// (only facts count).
+    pub(super) fn rule_age(&self, r: u32) -> u32 {
+        if self.opts.lvage { self.rules[r as usize].level } else { 0 }
+    }
+
+    /// The level of what rule `r` and the facts `facts` make: the least of
+    /// theirs.
+    fn level(&self, r: u32, facts: impl Iterator<Item = u32>) -> u32 {
+        let facts = facts.filter(|&f| f != REFLEXIVITY).map(|f| self.facts[(f & !SWAPPED) as usize].level);
+        facts.fold(self.rules[r as usize].level, u32::min)
     }
 
     /// The recipe of the next given fact; none once `act` facts have
@@ -141,6 +157,12 @@ mod tests {
         assert_eq!((options("neg").unwrap().lrs, options("lrs").unwrap().lrs), (0, 10));
         assert_eq!(options("act30:lrs15").unwrap().lrs, 15);
         assert!(options("lrs0").is_none());
+    }
+
+    #[test]
+    fn levels_are_read() {
+        assert!(!options("neg").unwrap().lvage && options("neg:lvage").unwrap().lvage);
+        assert!(options("q=1level.w/4w@-lv2").is_some());
     }
 
     #[test]

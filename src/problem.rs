@@ -57,6 +57,14 @@ impl Using<'_> {
     pub fn levels(&self) -> u32 {
         self.level.iter().filter(|&&l| l != UNREACHED).max().map_or(0, |&l| l + 1)
     }
+
+    /// Per input formula, its level, where an input that the selection
+    /// does not reach is one round further than the last, as Vampire's
+    /// `sine_to_age` puts it.
+    pub fn input_levels(&self) -> Vec<u32> {
+        let last = self.levels();
+        self.level.iter().map(|&l| if l == UNREACHED { last } else { l }).collect()
+    }
 }
 
 /// Why a problem cannot be read: the SZS status and a message.

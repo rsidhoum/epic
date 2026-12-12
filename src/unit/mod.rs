@@ -76,6 +76,9 @@ struct Rule {
     /// It descends from the goal: its input is a goal, or it was
     /// rewritten by an equation that descends from the goal.
     goal: bool,
+    /// The level of its input in the axiom selection, or the least of it
+    /// and of the equations that rewrote it (`Using::input_levels`).
+    level: u32,
     dead: bool,
 }
 
@@ -108,6 +111,9 @@ struct Fact {
     /// It descends from the goal: its input is a goal, or its rule or one
     /// of its premises descends from the goal.
     goal: bool,
+    /// The level of its input in the axiom selection, or the least of its
+    /// rule and premises.
+    level: u32,
     active: bool,
     dead: bool,
 }
@@ -185,6 +191,8 @@ unit:lrs    limited resource strategy, as eres:lrs,
             for the unit-resulting steps; unit:lrsN
             as eres:lrsN
 unit:neg    derive negative facts too
+unit:lvage  input facts and rules are as deep as their
+            level, as eres:lvage
 unit:sos    set of support, as eres:sos, for the
             unit-resulting steps (not superposition);
             for unit:neg, else the goal is unused
@@ -221,6 +229,9 @@ pub struct Options {
     /// Set of support: only the unit-resulting steps that use a fact or
     /// rule that descends from the goal.
     pub sos: bool,
+    /// Input facts and rules are as deep as the level of their input in
+    /// the axiom selection (Vampire's `sine_to_age`).
+    pub lvage: bool,
 }
 
 impl Default for Options {
@@ -238,6 +249,7 @@ impl Default for Options {
             lrs: 0,
             weights: Weights::default(),
             sos: false,
+            lvage: false,
         }
     }
 }
@@ -263,6 +275,7 @@ impl Options {
             ("neg", None) => self.negative = true,
             ("axioms", None) => self.axioms = true,
             ("sos", None) => self.sos = true,
+            ("lvage", None) => self.lvage = true,
             ("seed", Some(n)) => self.seed = n,
             ("rq", None) => self.rq = true,
             ("act", Some(n)) => self.act = n,
@@ -286,8 +299,10 @@ impl Options {
 pub struct Units {
     rules: Vec<Rule>,
     gvars: Vec<Vec<(u32, TermId)>>,
-    /// Per input formula: is it a goal (`Using::goal`)?
+    /// Per input formula: is it a goal (`Using::goal`)? Its level
+    /// (`Using::input_levels`)?
     goals: Vec<bool>,
+    levels: Vec<u32>,
     /// Rule literals by predicate and sign: (rule, position).
     by_lit: FxHashMap<(SymId, bool), Vec<(u32, u32)>>,
     facts: Vec<Fact>,
@@ -371,6 +386,7 @@ impl Units {
             rules: Vec::new(),
             gvars: Vec::new(),
             goals: using.goal.clone(),
+            levels: using.input_levels(),
             by_lit: FxHashMap::default(),
             facts: Vec::new(),
             fact_of: FxHashMap::default(),
@@ -439,8 +455,9 @@ impl Units {
         let nvars = self.gvars[input as usize].len() as u32;
         let base = (r, (0..nvars).map(|i| st.var(i)).collect());
         let lits = lits.into_boxed_slice();
-        let goal = self.goals[input as usize];
-        self.rules.push(Rule { input, lits, nvars, base, eqs: Box::new([]), only: None, goal, dead: false });
+        let (goal, level) = (self.goals[input as usize], self.levels[input as usize]);
+        let eqs = Box::new([]);
+        self.rules.push(Rule { input, lits, nvars, base, eqs, only: None, goal, level, dead: false });
         self.stats.rules += 1;
         if self.eq.is_some() {
             self.rules_left.push_back(r);
@@ -485,8 +502,9 @@ impl Units {
             ids,
             just: Some(Box::new([])),
             size: 0,
-            depth: 0,
+            depth: if self.opts.lvage { self.levels[input as usize] } else { 0 },
             goal: self.goals[input as usize],
+            level: self.levels[input as usize],
             active: false,
             dead: false,
         });
@@ -637,9 +655,12 @@ impl Units {
             }
         }
         let id = self.facts.len() as u32;
-        let depth = 1 + prem.iter().map(|p| self.facts[p.0 as usize].depth).max().unwrap_or(0);
+        let age = rule.as_ref().map_or(0, |r| self.rule_age(r.0));
+        let depth = 1 + prem.iter().map(|p| self.facts[p.0 as usize].depth).max().unwrap_or(0).max(age);
         let goal = rule.as_ref().is_some_and(|r| self.rules[r.0 as usize].goal)
             || prem.iter().any(|p| self.facts[p.0 as usize].goal);
+        let rule_level = rule.as_ref().map(|r| self.rules[r.0 as usize].level);
+        let level = prem.iter().map(|p| self.facts[p.0 as usize].level).chain(rule_level).min().unwrap_or(0);
         self.facts.push(Fact {
             atom: lit.0,
             val: lit.1,
@@ -651,6 +672,7 @@ impl Units {
             size,
             depth,
             goal,
+            level,
             active: false,
             dead: false,
         });

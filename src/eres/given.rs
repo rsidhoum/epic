@@ -15,7 +15,7 @@ impl Eres {
         let f = features(&mut self.weigher, &self.queues, st, &c.lits, c.weight, c.goal, penalty);
         let hint = !self.hints.is_empty() && self.hints.aims(st, &c.lits, c.nvars, c.weight, c.mask, &c.fv);
         self.stats.hinted += hint as usize;
-        let f = Features { id, depth: c.depth, vars: c.nvars, hint, ..f };
+        let f = Features { id, depth: c.depth, vars: c.nvars, hint, level: c.level, ..f };
         if !self.queues.push(&f) {
             self.stats.unqueued += 1;
         }
@@ -29,6 +29,7 @@ impl Eres {
         let guesses = premises().map(|c| c.guesses).max().unwrap_or(0) + self.guess as u32;
         let depth = premises().map(|c| c.depth).max().unwrap_or(0) + 1;
         let goal = premises().any(|c| c.goal);
+        let level = premises().map(|c| c.level).min().unwrap_or(0);
         let (weight, penalty) = (clause_weight(st, lits), GUESS_COST * guesses);
         let f = features(&mut self.weigher, &self.queues, st, lits, weight, goal, penalty);
         let hint = !self.hints.is_empty() && {
@@ -36,7 +37,7 @@ impl Eres {
             self.hints.aims(st, lits, n, weight, mask, &fv)
         };
         let id = self.clauses.len() as u32;
-        self.queues.beyond(&Features { id, depth, vars: n, hint, ..f })
+        self.queues.beyond(&Features { id, depth, vars: n, hint, level, ..f })
     }
 
     /// With `lrs`, when an update is due: set the limits of the queues to
@@ -227,6 +228,12 @@ mod tests {
         assert!(options("lrs0").is_none());
         assert_eq!(options("keep500000").unwrap().keep, 500000);
         assert!(options("keep0").is_none());
+    }
+
+    #[test]
+    fn levels_are_read() {
+        assert!(!options("nosel").unwrap().lvage && options("lvage:wait").unwrap().lvage);
+        assert!(options("q=1level.w/4w@lv0:lvage").is_some() && options("q=1w@lv").is_none());
     }
 
     #[test]

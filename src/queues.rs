@@ -37,6 +37,8 @@ pub enum Class {
     Goal,
     /// Subsumes a hint (`--hints`) that no given clause subsumed yet.
     Hint,
+    /// Of a level of the axiom selection at most this one (`lvK`).
+    Level(u32),
 }
 
 impl Class {
@@ -49,7 +51,12 @@ impl Class {
             "horn" => Some(Class::Horn),
             "goal" => Some(Class::Goal),
             "hint" => Some(Class::Hint),
-            _ => None,
+            _ => match name.strip_prefix("lv") {
+                Some(k) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) => {
+                    k.parse().ok().map(Class::Level)
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -77,6 +84,8 @@ pub enum Crit {
     MaxLit,
     /// The occurrences of symbols that no goal clause has.
     Far,
+    /// The level of the axiom selection: the least of its inputs.
+    Level,
     /// A number drawn from the seed of the plan and the number of the
     /// clause: a random order, the same in every run with that seed.
     Rnd,
@@ -96,6 +105,7 @@ impl Crit {
             "vars" => Some(Crit::Vars),
             "maxlit" => Some(Crit::MaxLit),
             "far" => Some(Crit::Far),
+            "level" => Some(Crit::Level),
             "rnd" => Some(Crit::Rnd),
             _ => Class::named(name).map(Crit::Is),
         }
@@ -261,6 +271,9 @@ pub struct Features {
     pub goal: bool,
     /// It subsumes a hint.
     pub hint: bool,
+    /// The least level of the inputs it comes from, as the axiom selection
+    /// reaches them (`Using::input_levels`).
+    pub level: u32,
 }
 
 /// Mixes the bits of `x` (the output function of splitmix64).
@@ -289,6 +302,7 @@ impl Features {
             Crit::Vars => self.vars,
             Crit::MaxLit => self.maxlit,
             Crit::Far => self.far,
+            Crit::Level => self.level,
             Crit::Rnd => (draw(&mut ((seed as u64) << 32 | self.id as u64)) >> 32) as u32,
             Crit::Is(class) => !self.is(class) as u32,
         }
@@ -303,6 +317,7 @@ impl Features {
             Class::Horn => self.plits <= 1,
             Class::Goal => self.goal,
             Class::Hint => self.hint,
+            Class::Level(k) => self.level <= k,
         }
     }
 }
@@ -780,6 +795,16 @@ mod tests {
         assert!(Features { goal: true, ..f(1, 1, 1) }.is(Class::Goal) && !f(1, 1, 1).is(Class::Goal));
         assert!(Features { hint: true, ..f(1, 1, 1) }.is(Class::Hint) && !f(1, 1, 1).is(Class::Hint));
         assert!(Plan::parse("1age/4hint.w").unwrap().uses_class(Class::Hint));
+        let l = Plan::parse("1level.w/2w@lv0/2lv12.w@-lv1").unwrap();
+        assert_eq!(l.queues()[0].order(), [(Crit::Level, false), (Crit::W, false)]);
+        assert_eq!(l.queues()[1].only, Some((Class::Level(0), false)));
+        assert_eq!(l.queues()[2].order(), [(Crit::Is(Class::Level(12)), false), (Crit::W, false)]);
+        assert_eq!(l.queues()[2].only, Some((Class::Level(1), true)));
+        for bad in ["1lv", "1w@lv", "1w@lvx", "1w@lv+1", "1lvage"] {
+            assert_eq!(Plan::parse(bad), None, "{bad}");
+        }
+        let at = |level| Features { level, ..f(1, 1, 1) };
+        assert!(at(0).is(Class::Level(0)) && at(2).is(Class::Level(2)) && !at(3).is(Class::Level(2)));
         assert!(Plan::parse("1age/4w@-hint").unwrap().uses_class(Class::Hint));
         assert!(!p.uses_class(Class::Hint) && p.uses_class(Class::Pos) && p.uses_class(Class::Goal));
         // units first, the lightest of them; then the others by weight
