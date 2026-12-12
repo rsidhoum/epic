@@ -19,6 +19,7 @@ mod index;
 mod instgen;
 mod order;
 mod problem;
+mod processes;
 mod proof;
 mod prune;
 mod queues;
@@ -101,6 +102,9 @@ fn prove(mut args: Args) -> ExitCode {
             println!("{}", s.canonical());
         }
         return ExitCode::SUCCESS;
+    }
+    if args.processes {
+        return processes::run(&args, &name, start).into();
     }
     let mut st = Store::new();
     st.def_weights = tptp::definition_weights(&statements);

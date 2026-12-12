@@ -1,0 +1,202 @@
+//! Runs each strategy in a child process of its own (`--processes`), so
+//! that the memory of one cannot end the others. A child is εpic itself,
+//! given one strategy with `-s` and its time with `-t`; it writes to a
+//! pipe. The strategies run in turn, as a schedule (`run::Turns`), at most
+//! `--cores` at a time. The first child that ends with a proof, checked
+//! in the child as in any run, has its output printed, and the others are
+//! killed.
+
+use crate::cli::Args;
+use crate::run::{self, Turn, Turns};
+use crate::strategy::Strategy;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+/// How often the parent looks at its children when none has ended.
+const POLL: Duration = Duration::from_millis(20);
+
+/// The shortest time worth starting a child for.
+const SHORTEST: Duration = Duration::from_millis(10);
+
+/// The children end this long before the time limit, so that none is left
+/// when the parent ends.
+const LAST: Duration = Duration::from_millis(100);
+
+/// A child process and the strategy it runs.
+struct Running {
+    id: usize,
+    /// The number of its strategy in the list.
+    number: usize,
+    strategy: Strategy,
+    child: Child,
+    /// Its time is what is left of the run's, not a slice of its own.
+    to_the_end: bool,
+}
+
+/// Runs the strategies of `args` in child processes; the exit code.
+pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("epic: cannot find its own program: {e}");
+            return 2;
+        }
+    };
+    let turns = Turns::new(&args.strategies, args.repeat);
+    let end = (args.time > 0.0).then(|| start + Duration::from_secs_f64(args.time).saturating_sub(LAST));
+    let (tx, rx) = mpsc::channel::<(usize, Vec<u8>)>();
+    let mut running: Vec<Running> = Vec::new();
+    // how each child ended, for -v
+    let mut ends: Vec<String> = Vec::new();
+    let mut out_of_time = false;
+    let mut ids = 0..;
+    loop {
+        while running.len() < args.cores
+            && !out_of_time
+            && let Turn::Run(number, strategy) = turns.turn()
+        {
+            let left = end.map(|e| e.saturating_duration_since(Instant::now()));
+            let slice = strategy.time().filter(|&t| left.is_none_or(|l| t < l));
+            let time = slice.or(left);
+            if time.is_some_and(|t| t < SHORTEST) {
+                turns.stopped(number, false);
+                out_of_time = true;
+                continue;
+            }
+            let mut child = match spawn(&exe, args, &strategy, time) {
+                Ok(child) => child,
+                Err(e) => {
+                    eprintln!("epic: cannot start a process: {e}");
+                    turns.stopped(number, false);
+                    continue;
+                }
+            };
+            let id = ids.next().unwrap_or(0);
+            if let Some(mut pipe) = child.stdout.take() {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let mut out = Vec::new();
+                    let _ = pipe.read_to_end(&mut out);
+                    let _ = tx.send((id, out));
+                });
+            }
+            running.push(Running { id, number, strategy: *strategy, child, to_the_end: slice.is_none() });
+        }
+        if running.is_empty() {
+            break;
+        }
+        let (id, out) = match rx.recv_timeout(POLL) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) if end.is_some_and(|e| Instant::now() >= e) => {
+                kill(&mut running);
+                out_of_time = true;
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let Some(i) = running.iter().position(|r| r.id == id) else { continue };
+        let mut r = running.remove(i);
+        let exit = r.child.wait().ok();
+        let text = String::from_utf8_lossy(&out);
+        let status = text.lines().find_map(|l| l.strip_prefix("% SZS status ")?.split_whitespace().next());
+        let code = exit.and_then(|e| e.code());
+        match (status, code) {
+            (Some("Theorem" | "Unsatisfiable"), Some(0)) | (Some(_), Some(3)) => {
+                kill(&mut running);
+                print_answer(args, &r, &text);
+                return code.map_or(1, |c| c as u8);
+            }
+            (Some("Timeout"), _) if !r.to_the_end => turns.stopped(r.number, true),
+            (Some("Timeout"), _) => {
+                out_of_time = true;
+                turns.stopped(r.number, false);
+            }
+            _ => turns.stopped(r.number, false),
+        }
+        ends.push(format!("{} {}", r.strategy, how(status, exit)));
+    }
+    if run::claim_report() {
+        let mut out = std::io::stdout().lock();
+        let status = if out_of_time { "Timeout" } else { "GaveUp" };
+        let _ = writeln!(out, "% SZS status {status} for {name}");
+        if !out_of_time {
+            let _ = writeln!(out, "% Every strategy stopped without an answer.");
+        }
+        if args.verbose {
+            let _ = writeln!(out, "% processes: {}", ends.join(", "));
+        }
+        let _ = out.flush();
+    }
+    1
+}
+
+/// Starts a child that runs `strategy` for `time` (none: no limit), its
+/// output on a pipe.
+fn spawn(exe: &Path, args: &Args, strategy: &Strategy, time: Option<Duration>) -> std::io::Result<Child> {
+    let mut c = Command::new(exe);
+    c.arg("-t").arg(time.map_or(0.0, |t| t.as_secs_f64()).to_string());
+    c.arg("-s").arg(strategy.with_time(None).to_string());
+    c.args(["--cores", "1"]);
+    if let Some(root) = &args.root {
+        c.arg("--tptp-root").arg(root);
+    }
+    let flags = [(!args.proof, "--no-proof"), (!args.certify, "--no-certify"), (args.verbose, "-v")];
+    c.args(flags.iter().filter(|f| f.0).map(|f| f.1));
+    if args.trace {
+        c.arg("--trace");
+    }
+    if let Some(seed) = args.shuffle {
+        c.arg("--shuffle").arg(seed.to_string());
+    }
+    let o = &args.instgen;
+    c.arg("--batch").arg(o.batch.to_string());
+    c.arg("--max-weight").arg(o.max_weight.to_string());
+    c.arg("--age-ratio").arg(o.age_ratio.to_string());
+    c.arg(&args.file);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()
+}
+
+/// Kills the children, and waits for them to end.
+fn kill(running: &mut [Running]) {
+    for r in running {
+        let _ = r.child.kill();
+        let _ = r.child.wait();
+    }
+}
+
+/// How a child ended, for -v.
+fn how(status: Option<&str>, exit: Option<ExitStatus>) -> String {
+    match (status, exit.and_then(|e| e.code())) {
+        (Some(status), _) => status.to_string(),
+        (None, Some(code)) => format!("exit {code}"),
+        (None, None) => "killed".to_string(),
+    }
+}
+
+/// Prints the output of the child that has the answer, from its status
+/// on: the parent has printed the features already. Its strategy line says
+/// how it was run.
+fn print_answer(args: &Args, r: &Running, text: &str) {
+    if !run::claim_report() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    let from = text.find("% SZS status").unwrap_or(0);
+    for line in text[from..].lines() {
+        if line.starts_with("% strategy: ") {
+            let (k, n, cores) = (r.number + 1, args.strategies.len(), args.cores);
+            let _ = writeln!(
+                out,
+                "% strategy: {}, {k} of {n} run in turn in processes, {cores} at a time",
+                r.strategy
+            );
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    let _ = out.flush();
+}

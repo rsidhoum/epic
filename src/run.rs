@@ -23,6 +23,11 @@ static REPORTED: AtomicBool = AtomicBool::new(false);
 /// others then print no status of their own.
 static PROVED: AtomicBool = AtomicBool::new(false);
 
+/// May the caller print the final status? Only the first one may.
+pub fn claim_report() -> bool {
+    !REPORTED.swap(true, Ordering::SeqCst)
+}
+
 /// Ends the process at the hard time limit, whatever it is doing. The
 /// search stops by itself a little earlier; this is the safety net.
 pub fn watchdog(name: String, limit: Duration) {
@@ -301,7 +306,7 @@ fn hints_file(st: &Store, clauses: &[Vec<Lit>]) -> String {
 /// The order of a schedule: the strategies of the list, one after the
 /// other; with `--repeat`, once all of them have stopped, again those that
 /// used all their time, with twice the time of the round before.
-struct Turns<'a> {
+pub struct Turns<'a> {
     list: &'a [Strategy],
     repeat: bool,
     state: Mutex<TurnState>,
@@ -319,7 +324,7 @@ struct TurnState {
 }
 
 /// What a schedule has to run now.
-enum Turn {
+pub enum Turn {
     /// The number of a strategy in the list, and the strategy with its
     /// time in this round.
     Run(usize, Box<Strategy>),
@@ -329,10 +334,15 @@ enum Turn {
 }
 
 impl<'a> Turns<'a> {
-    fn new(list: &'a [Strategy], repeat: bool) -> Self {
+    pub fn new(list: &'a [Strategy], repeat: bool) -> Self {
         let again = list.iter().map(|s| s.time().is_some()).collect();
         let state = TurnState { round: 0, next: 0, running: 0, again };
         Turns { list, repeat, state: Mutex::new(state), changed: Condvar::new() }
+    }
+
+    /// The next turn, without waiting.
+    pub fn turn(&self) -> Turn {
+        self.take(&mut self.state.lock().unwrap())
     }
 
     /// The next strategy to run, once there is one; `None` at the end.
@@ -374,7 +384,7 @@ impl<'a> Turns<'a> {
 
     /// Strategy `k` has stopped; `again` if it used all its time, so that
     /// more time could help.
-    fn stopped(&self, k: usize, again: bool) {
+    pub fn stopped(&self, k: usize, again: bool) {
         let mut s = self.state.lock().unwrap();
         s.running -= 1;
         s.again[k] &= again;

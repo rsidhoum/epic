@@ -102,6 +102,10 @@ Strategies:
       --repeat          once every strategy of a schedule has stopped,
                         run again those that used all their time, with
                         twice the time of the round before
+      --processes       run each strategy in a child process of its own
+                        (epic with -s and -t), at most --cores at a
+                        time, in turn as a schedule: a child that runs
+                        out of memory does not end the others
 
 Instance generation:
       --batch N         most instances added per round (2048), unless the
@@ -139,6 +143,8 @@ pub struct Args {
     pub cores: usize,
     /// Run a schedule again, with doubled times, while time is left.
     pub repeat: bool,
+    /// Run each strategy in a child process.
+    pub processes: bool,
     pub instgen: instgen::Options,
 }
 
@@ -179,6 +185,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         shares: Vec::new(),
         cores: 0,
         repeat: false,
+        processes: false,
         instgen: instgen::Options {
             batch: 2048,
             max_weight: 400,
@@ -219,6 +226,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--schedule" => table = Some(value()?),
             "--cores" => a.cores = parse_value(&arg, &value()?)?,
             "--repeat" => a.repeat = true,
+            "--processes" => a.processes = true,
             "--shares" => {
                 a.shares = value()?.split(',').map(|x| parse_value(&arg, x)).collect::<Result<_, _>>()?
             }
