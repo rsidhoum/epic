@@ -235,6 +235,16 @@ impl Plan {
         self.uses(Crit::Is(c)) || self.queues().iter().any(|q| q.only.is_some_and(|(x, _)| x == c))
     }
 
+    /// Does a queue order by level, by a class `lvK`, or take only the
+    /// clauses in one or only those out of it?
+    pub fn uses_level(&self) -> bool {
+        let lv = |c: Class| matches!(c, Class::Level(_));
+        self.queues().iter().any(|q| {
+            q.order().iter().any(|&(x, _)| x == Crit::Level || matches!(x, Crit::Is(c) if lv(c)))
+                || q.only.is_some_and(|(c, _)| lv(c))
+        })
+    }
+
     /// The queue of pick `part` of a round, and its picks from there to the
     /// end of its turn.
     fn queue_of(&self, mut part: u64) -> (usize, u64) {
@@ -809,6 +819,9 @@ mod tests {
         assert!(at(0).is(Class::Level(0)) && at(2).is(Class::Level(2)) && !at(3).is(Class::Level(2)));
         assert!(Plan::parse("1age/4w@-hint").unwrap().uses_class(Class::Hint));
         assert!(!p.uses_class(Class::Hint) && p.uses_class(Class::Pos) && p.uses_class(Class::Goal));
+        assert!(!p.uses_level() && Plan::parse("1age/4w@lv2").unwrap().uses_level());
+        assert!(Plan::parse("1level.w").unwrap().uses_level());
+        assert!(Plan::parse("1age/1lv3.w").unwrap().uses_level());
         // units first, the lightest of them; then the others by weight
         let spec = [QueueSpec::new(1, &[(Crit::Is(Class::Unit), false), (Crit::W, false)], None)];
         let mut q = Queues::new(Plan::new(&spec));

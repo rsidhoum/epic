@@ -25,10 +25,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 
 /// Can a plan order the pending conflicts? Their queues know neither the
-/// positive literals nor the variables of the instances they ask for.
+/// positive literals nor the variables of the instances they ask for, nor
+/// hints, nor the levels of the axiom selection.
 pub(super) fn fits(plan: &Plan) -> bool {
-    let unknown = [Class::Neg, Class::Pos, Class::Ground, Class::Horn];
-    !plan.uses(Crit::PLits) && !unknown.iter().any(|&c| plan.uses_class(c))
+    let unknown = [Class::Neg, Class::Pos, Class::Ground, Class::Horn, Class::Hint];
+    !plan.uses(Crit::PLits) && !plan.uses_level() && !unknown.iter().any(|&c| plan.uses_class(c))
 }
 
 /// The occurrences of symbols of `a` that `conj` does not have, its
