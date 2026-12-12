@@ -181,6 +181,7 @@ impl Strategy {
                     plan: s.plan,
                     learn: s.learn,
                     learn_factor: if s.learn_factor > 0 { s.learn_factor } else { options.learn_factor },
+                    batch: if s.batch > 0 { s.batch as usize } else { options.batch },
                     ..options
                 };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))

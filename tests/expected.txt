@@ -388,3 +388,4 @@ conflict-queues.p            Theorem              --strategies fifo:q=2goal.w/1a
 restarts.p                   Unsatisfiable        --strategies fifo:learn10,cost:learn30:lf3
 group.p                      Unsatisfiable        --strategies fifo:learn5
 ho-induction.p               Theorem              --strategies fifo:lam:learn5
+solver-calls.p               Unsatisfiable        --strategies fifo:batch1,cost:batch2

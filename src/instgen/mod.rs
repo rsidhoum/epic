@@ -73,7 +73,8 @@ use std::collections::{BinaryHeap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// The most instances added per round.
+    /// The most instances added per round: the SAT solver is called once
+    /// per this many instances (`--batch`, or `batchN` of the strategy).
     pub batch: usize,
     /// The heaviest witness of a critical formula.
     pub max_weight: u32,
@@ -143,6 +144,11 @@ fifo:learnN, cost:learnN
 fifo:lfN, cost:lfN
             the instances between two restarts grow
             by the factor N (2)
+fifo:batchN, cost:batchN
+            call the SAT solver once per N
+            instances, as --batch N does for all
+            strategies, or iProver's
+            --inst_solver_per_active
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
@@ -164,6 +170,8 @@ pub struct Settings {
     pub learn: u32,
     /// See `Options::learn_factor`; 0 for the default, 2.
     pub learn_factor: u32,
+    /// See `Options::batch`; 0 for that of the command line.
+    pub batch: u32,
 }
 
 impl Settings {
@@ -186,6 +194,7 @@ impl Settings {
             ("act", Some(n)) if n > 0 => self.activity = n,
             ("learn", Some(n)) if n > 0 => self.learn = n,
             ("lf", Some(n)) if n > 0 => self.learn_factor = n,
+            ("batch", Some(n)) if n > 0 => self.batch = n,
             _ => return false,
         }
         true

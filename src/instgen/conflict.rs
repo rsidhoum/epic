@@ -444,7 +444,8 @@ mod tests {
         let mut s = Settings::default();
         assert!(s.set("learn3000") && s.set("lf3"));
         assert_eq!((s.learn, s.learn_factor), (3000, 3));
-        for bad in ["learn", "learn0", "lf0", "lf"] {
+        assert!(s.set("batch1") && s.batch == 1);
+        for bad in ["learn", "learn0", "lf0", "lf", "batch0", "batch"] {
             assert!(!Settings::default().set(bad), "{bad}");
         }
     }

@@ -72,7 +72,8 @@ Strategies:
       --shares LIST     relative time of each strategy on a shared thread
 
 Instance generation:
-      --batch N         most instances added per round (2048)
+      --batch N         most instances added per round (2048), unless the
+                        strategy sets it (fifo:batchN)
       --max-weight N    heaviest witness (400)
       --age-ratio N     cheapest conflicts taken per oldest one (1)
 ";
