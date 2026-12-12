@@ -124,7 +124,7 @@ epic -v -s eres:gs examples/global.p
 `-v` prints the counters of the search: `sat_checks` (`satcheck`);
 `global_tries`, `global_cut` (literals cut), `ground_clauses` and
 `us_global` (`gs`); `gsi_cut` (`gsi`); `probe_units` (`probe`);
-`splits`, `split_parts`, `conflicts` (empty clauses that depend on
+`splits`, `avatar_parts`, `conflicts` (empty clauses that depend on
 parts), `models` (calls of the second solver), `retracted` (clauses
 deleted with their parts), `split_core` (clauses of the second solver
 that its refutation uses) (`avatar`); `soft` (calls under the parts

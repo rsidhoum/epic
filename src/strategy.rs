@@ -577,6 +577,8 @@ mod tests {
             "eres:nodw:simp:sine",
             "eres:nm4",
             "eres:nm2:pe:fsr",
+            "eres:split",
+            "eres:nosel:split:nm4:prep",
         ]
         .iter()
         .map(|s| s.to_string())

@@ -494,6 +494,14 @@ naming.p                     Theorem              --strategies eres:nm4,eres
 naming.p                     Theorem              --strategies eres:nm2:pe
 naming-shared.p              Theorem              --strategies eres:nm2
 naming-shared.p              Theorem              --strategies eres:nm2:sost,eres:nm4:nosel
+# input clauses split into parts that share no variable (eres:split); with
+# prep, the clause that prep simplified is split; the clauses of a goal
+# clause split are goal clauses (sos); parts with names of nm2
+split.p                      Unsatisfiable        --strategies eres:split
+split.p                      Unsatisfiable        --strategies eres:split:nosel
+split.p                      Unsatisfiable        --strategies eres:split:prep
+split-goal.p                 Unsatisfiable        --strategies eres:split:sos
+split-named.p                Theorem              --strategies eres:split:nm2,eres:split
 # a strategy with a time (NAME@SECONDS) stops after it, and the next one of
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1

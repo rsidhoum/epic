@@ -70,7 +70,9 @@
 //! `semf` those that the semantic filter takes out (`crate::prune`); with
 //! `pe`, the input clauses with a predicate are replaced by their
 //! resolvents on it (`elim`); with `prep`, the input clauses simplify each
-//! other (`prep`). With `urr`, unit-resulting resolution (`urr`); with
+//! other (`prep`); with `split`, the input clauses whose parts share no
+//! variable are split, each part named by a new atom (`split`). With
+//! `urr`, unit-resulting resolution (`urr`); with
 //! `flr`, literals of new clauses are rewritten by equivalences that pairs
 //! of active clauses state (`flr`). With `nores`, no binary resolution: on
 //! problems with equality, superposition alone, and unit-resulting
@@ -100,6 +102,7 @@ mod hints;
 mod prep;
 mod prune;
 mod select;
+mod split;
 mod subsume;
 mod urr;
 
@@ -267,6 +270,10 @@ struct Stats {
     /// a simpler clause.
     pub prep_subsumed: usize,
     pub prep_simplified: usize,
+    /// Input clauses split into parts that share no variable (`split`),
+    /// and the clauses made for the parts' names.
+    pub split_clauses: usize,
+    pub split_parts: usize,
     /// Unit-resulting resolutions (`urr`), and the given clauses whose
     /// search for them ran out of steps.
     pub urr: usize,
@@ -305,7 +312,8 @@ struct Stats {
     pub us_make: u64,
     pub us_subsume: u64,
     /// Time (µs) leaving input clauses out (`pure`, `bce`, `semf`),
-    /// eliminating predicates (`pe`), simplifying the input (`prep`).
+    /// eliminating predicates (`pe`), simplifying the input (`prep`),
+    /// splitting it (`split`).
     pub us_prune: u64,
     /// Full subsumption tests, after the prefilters.
     pub sub_tests: u64,
@@ -332,7 +340,7 @@ struct Stats {
     /// depend on parts, calls of the solver of the names, and clauses
     /// deleted because a part they depend on no longer holds.
     pub splits: usize,
-    pub split_parts: usize,
+    pub avatar_parts: usize,
     pub conflicts: usize,
     pub models: usize,
     pub retracted: usize,
@@ -501,6 +509,12 @@ eres:prep   simplify the input clauses by each other
             before the search: subsumption, unit
             deletion, subsumption resolution and
             condensation
+eres:split  split the input clauses whose literals
+            with variables fall into parts that
+            share no variable: each part gets a new
+            atom without arguments, which stands for
+            it in the clause (iProver's ground
+            splitting); not with native equality
 eres:urr    unit-resulting resolution: a clause and
             unit clauses that resolve away all its
             literals but one give that one, at once
@@ -654,6 +668,9 @@ pub struct Options {
     pub pe: Option<u32>,
     /// Simplify the input clauses by each other before the search.
     pub prep: bool,
+    /// Split the input clauses whose parts share no variable, each part
+    /// named by a new atom (`split`).
+    pub split: bool,
     /// Unit-resulting resolution, beside resolution.
     pub urr: bool,
     /// Forward literal rewriting by the equivalences of active clauses.
@@ -734,6 +751,7 @@ impl Default for Options {
             semf: false,
             pe: None,
             prep: false,
+            split: false,
             urr: false,
             flr: false,
             nores: false,
@@ -802,6 +820,7 @@ impl Options {
             ("semf", None) => self.semf = true,
             ("pe", n) => self.pe = Some(n.unwrap_or(0)),
             ("prep", None) => self.prep = true,
+            ("split", None) => self.split = true,
             ("urr", None) => self.urr = true,
             ("flr", None) => self.flr = true,
             ("nores", None) => self.nores = true,
@@ -865,6 +884,7 @@ impl Options {
             (self.bce, "bce"),
             (self.semf, "semf"),
             (self.prep, "prep"),
+            (self.split, "split"),
             (self.urr, "urr"),
             (self.flr, "flr"),
             (self.nores, "nores"),
@@ -918,9 +938,10 @@ enum Task {
 pub struct Eres {
     gvars: Vec<Vec<(u32, TermId)>>,
     /// The atoms `$defN(vars)` of inputs too large to put in clausal form by
-    /// distribution, named by definitions: what each stands for. A clause
-    /// with one stands for the clause with it expanded, so its epsilon terms
-    /// and critical formulas never mention it.
+    /// distribution (of every input with `nmN`), named by definitions, and
+    /// those of the parts of split clauses (`split`): what each stands for.
+    /// A clause with one stands for the clause with it expanded, so its
+    /// epsilon terms and critical formulas never mention it.
     defs: Defs,
     ndefs: usize,
     clauses: Vec<Clause>,
@@ -1320,6 +1341,9 @@ impl Eres {
         if opts.prep {
             me.interreduce(st, &fixed);
         }
+        if opts.split {
+            me.split_inputs(st);
+        }
         if (opts.gs || opts.gsi || opts.probe) && me.beta.is_none() && me.refuted.is_none() {
             me.ground_inputs(st);
             if opts.gsi {
@@ -1619,7 +1643,7 @@ impl Eres {
             self.clauses[g as usize].active = true; // not to be picked again
             return;
         }
-        if self.avatar.is_some() && self.split(st, g) {
+        if self.avatar.is_some() && self.split_given(st, g) {
             return;
         }
         self.index_subsumer(st, g);

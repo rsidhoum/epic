@@ -271,7 +271,7 @@ impl Eres {
     /// it depends on do, and it dies. Never the clause of a part: split
     /// again, it would give the clause `~n | n` and nothing else. Did it
     /// split?
-    pub(super) fn split(&mut self, st: &mut Store, g: u32) -> bool {
+    pub(super) fn split_given(&mut self, st: &mut Store, g: u32) -> bool {
         let x = &self.clauses[g as usize];
         if matches!(x.origin, Origin::Component) || x.definition {
             return false;
@@ -314,7 +314,7 @@ impl Eres {
         a.splits.push(Split { deps, parts: names.into_boxed_slice() });
         self.kill(g);
         self.stats.splits += 1;
-        self.stats.split_parts += parts.len();
+        self.stats.avatar_parts += parts.len();
         true
     }
 
