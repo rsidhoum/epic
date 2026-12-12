@@ -547,8 +547,10 @@ invalid-alternation.p        GaveUp               --strategies herbrand
 # identity. epr.p and drinker.p are theorems: their clauses have no term
 # but variables and closed terms, and the search stops past the number of
 # closed terms (4 and 1). fmb:i0 grounds nothing. Numbers are
-# interpreted: no model is checked for signed-numbers.p
+# interpreted: no model is checked for signed-numbers.p. The constants
+# are ordered to break symmetries (fmb-constants.p)
 fmb-alternate.p              Satisfiable          --strategies fmb
+fmb-constants.p              Satisfiable          --strategies fmb
 invalid-alternation.p        CounterSatisfiable   --strategies fmb
 epr-sat.p                    Satisfiable          --strategies fmb
 epr-countersat-eq.p          CounterSatisfiable   --strategies fmb

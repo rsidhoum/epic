@@ -17,6 +17,17 @@
 //! `model::check` evaluates with epsilon semantics on the input formulas
 //! and on the statements: a satisfiable answer rests on that check alone.
 //!
+//! The models of a size come in classes, whose members a renaming of the
+//! elements turns into each other; symmetry breaking (as in Vampire)
+//! looks at fewer of them. Any model can be renamed so that the values of
+//! the constants, in the order of their first occurrence, appear first as
+//! 0, 1, 2, ...: then the i-th constant (from 0) is at most i, and it is
+//! d > 0 only if a constant before it is d - 1. For each new element d,
+//! the search adds the clauses that the constants before the d-th are not
+//! d, and that the d-th is d only if one before it is d - 1. They leave
+//! out only models that have a renaming left in, and a model found is
+//! checked as any other.
+//!
 //! The search stops (it gives up) past the largest size (`fmb:mN`), when
 //! a size would ground over `fmb:iN` thousand clauses, and, when every
 //! term of the clauses is a variable or a closed term, past the number of
@@ -98,6 +109,8 @@ struct Stats {
     ground: usize,
     /// The calls of the SAT solver.
     calls: usize,
+    /// The clauses that break symmetries.
+    symmetry: usize,
 }
 
 pub struct Fmb<'a> {
@@ -106,6 +119,9 @@ pub struct Fmb<'a> {
     clauses: Vec<Flat>,
     /// The function symbols of the clauses, with their arities.
     funcs: Vec<(SymId, u32)>,
+    /// The constants of the clauses, in the order of their first
+    /// occurrence: that of the symmetry breaking.
+    constants: Vec<SymId>,
     /// With every term a variable or closed: the number of closed terms,
     /// the largest size worth trying.
     bound: Option<u32>,
@@ -160,6 +176,9 @@ impl<'a> Fmb<'a> {
             clauses.push(flatten(st, &c.lits, c.nvars, eq, &mut funcs));
         }
         let bound = epr.then(|| closed.len().max(1).min(u32::MAX as usize) as u32);
+        let mut seen = FxHashSet::default();
+        let constants = clauses.iter().flat_map(|c: &Flat| &c.funcs).filter(|f| f.1.is_empty()).map(|f| f.0);
+        let constants: Vec<SymId> = constants.filter(|&f| seen.insert(f)).collect();
         let mut funcs: Vec<(SymId, u32)> = funcs.into_iter().collect();
         funcs.sort_unstable();
         let r = Refutation::new(st, problem, config);
@@ -168,6 +187,7 @@ impl<'a> Fmb<'a> {
             problem,
             clauses,
             funcs,
+            constants,
             bound,
             n: 1,
             grounded: false,
@@ -227,7 +247,32 @@ impl<'a> Fmb<'a> {
                 self.sat.add_clause(vals.iter().copied().chain([-size]));
             }
         }
+        self.break_symmetries();
         true
+    }
+
+    /// The clauses that break symmetries (see the head of the module), for
+    /// the newest element `d`: the constants before the d-th are not `d`,
+    /// and the d-th is `d` only if one before it is `d - 1`.
+    fn break_symmetries(&mut self) {
+        let d = self.n - 1;
+        for i in 0..self.constants.len().min(d as usize + 1) {
+            let x = self.value(self.constants[i], d);
+            if i < d as usize {
+                self.sat.add_clause([-x]);
+            } else if d > 0 {
+                let before: Vec<i32> = (0..i).map(|j| self.value(self.constants[j], d - 1)).collect();
+                self.sat.add_clause(before.into_iter().chain([-x]));
+            } else {
+                continue;
+            }
+            self.stats.symmetry += 1;
+        }
+    }
+
+    /// The SAT variable of the value `c = e` of a constant.
+    fn value(&mut self, c: SymId, e: u32) -> i32 {
+        sat_var(&mut self.fvars, &mut self.nvars, (c, value_key(&[], e)))
     }
 
     /// The instance of flat clause `k` where its variables are `tuple`.
