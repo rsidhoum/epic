@@ -340,3 +340,12 @@ pelletier/p28.p              Theorem              --strategies eres:semf
 equality.p                   Theorem              --strategies eres:semf
 ho-choice.p                  Theorem              --strategies eres:lam:semf
 ho-induction.p               Theorem              --strategies eres:pattern:pure:bce:semf
+# predicate elimination; nothing with native equality, nor in higher-order
+# problems (every atom is holds(..), which the definitions have)
+elim.p                       Unsatisfiable        --strategies eres:pe
+elim.p                       Unsatisfiable        --strategies eres:nosel:pure:bce:semf:pe2
+pelletier/p32.p              Theorem              --strategies eres:pe
+goal.p                       Theorem              --strategies eres:sost:pe
+equality.p                   Theorem              --strategies eres:pe
+equality.p                   Theorem              --strategies eres:axioms:pe
+ho-choice.p                  Theorem              --strategies eres:lam:pe

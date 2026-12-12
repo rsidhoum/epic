@@ -64,11 +64,14 @@
 //! inferred from it are deleted too: what replaces it infers them again if
 //! need be. With `pure`, the input clauses with a predicate of one sign
 //! only are left out before the search, with `bce` the blocked ones, with
-//! `semf` those that the semantic filter takes out (`crate::prune`). On
-//! problems with equality, superposition and rewriting (`equality`).
+//! `semf` those that the semantic filter takes out (`crate::prune`); with
+//! `pe`, the input clauses with a predicate are replaced by their
+//! resolvents on it (`elim`). On problems with equality, superposition and
+//! rewriting (`equality`).
 
 mod abstraction;
 mod beta;
+mod elim;
 mod equality;
 mod given;
 mod hints;
@@ -204,6 +207,11 @@ struct Stats {
     pub pure: usize,
     pub blocked: usize,
     pub filtered: usize,
+    /// Predicates eliminated (`pe`), the clauses left out with them, and
+    /// the resolvents in their place.
+    pub elim_preds: usize,
+    pub elim_clauses: usize,
+    pub elim_resolvents: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -232,7 +240,8 @@ struct Stats {
     /// in forward subsumption (and subsumption resolution).
     pub us_make: u64,
     pub us_subsume: u64,
-    /// Time (µs) leaving input clauses out (`pure`, `bce`, `semf`).
+    /// Time (µs) leaving input clauses out (`pure`, `bce`, `semf`), and
+    /// eliminating predicates (`pe`).
     pub us_prune: u64,
     /// Full subsumption tests, after the prefilters.
     pub sub_tests: u64,
@@ -384,6 +393,11 @@ eres:semf   semantic filter: read as false every
             predicate that no kept input clause
             needs true, and leave out the input
             clauses that this makes true
+eres:pe     predicate elimination: the input clauses
+            with a predicate that each has once are
+            replaced by their resolvents on it, when
+            these are no more than they (peN: at
+            most N more); not with native equality
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,6 +495,9 @@ pub struct Options {
     pub bce: bool,
     /// Leave out the input clauses that the semantic filter makes true.
     pub semf: bool,
+    /// Predicate elimination: replace the input clauses with a predicate by
+    /// their resolvents on it, if these are at most this many more.
+    pub pe: Option<u32>,
 }
 
 /// The set of support of `eres`.
@@ -527,6 +544,7 @@ impl Default for Options {
             pure: false,
             bce: false,
             semf: false,
+            pe: None,
         }
     }
 }
@@ -577,6 +595,7 @@ impl Options {
             ("pure", None) => self.pure = true,
             ("bce", None) => self.bce = true,
             ("semf", None) => self.semf = true,
+            ("pe", n) => self.pe = Some(n.unwrap_or(0)),
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -687,6 +706,9 @@ pub struct Eres {
     children: FxHashMap<u32, Vec<u32>>,
     /// The clauses the refutation depends on, once there is one.
     proof: Vec<u32>,
+    /// Clauses derived now are derived before the search (`pe`): they join
+    /// the input clauses, given first, instead of the queues.
+    preprocessing: bool,
     stats: Stats,
 }
 
@@ -848,6 +870,7 @@ impl Eres {
             sub_steps: 0,
             children: FxHashMap::default(),
             proof: Vec::new(),
+            preprocessing: false,
             stats: Stats::default(),
         };
         let levels = using.input_levels();
@@ -905,6 +928,9 @@ impl Eres {
         }
         if opts.pure || opts.bce || opts.semf {
             me.prune(st, &fixed);
+        }
+        if opts.pe.is_some() {
+            me.eliminate_predicates(st, &fixed);
         }
         let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);
         me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));
@@ -1360,7 +1386,11 @@ impl Eres {
         self.clauses[id as usize].depth = depth;
         self.clauses[id as usize].goal = goal;
         self.clauses[id as usize].level = level;
-        self.enqueue(st, id, GUESS_COST * guesses);
+        if self.preprocessing {
+            self.inputs_left.push_back(id);
+        } else {
+            self.enqueue(st, id, GUESS_COST * guesses);
+        }
         self.stats.kept += 1;
     }
 

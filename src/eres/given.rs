@@ -272,4 +272,11 @@ mod tests {
         assert_eq!(options("sos:nosel").unwrap().sos, Sos::On);
         assert_eq!(options("sost").unwrap().sos, Sos::Total);
     }
+
+    #[test]
+    fn elimination_is_read() {
+        assert_eq!(options("nosel").unwrap().pe, None);
+        assert_eq!(options("pe").unwrap().pe, Some(0));
+        assert_eq!(options("pe3:nosel").unwrap().pe, Some(3));
+    }
 }

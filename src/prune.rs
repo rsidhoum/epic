@@ -28,7 +28,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 /// Is the predicate equality?
-fn equality(st: &Store, p: SymId) -> bool {
+pub fn equality(st: &Store, p: SymId) -> bool {
     let s = &st.syms[p as usize];
     s.name == "=" && s.arity == 2
 }
