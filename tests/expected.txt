@@ -534,11 +534,12 @@ saturated-weights.p          Timeout              -t 1
 # closed terms of the lifted inputs; invalid-alternation.p has the
 # non-closed term eps0(X), and herbrand does not apply. When nothing
 # refutes, the SAT model gives a structure on those terms, which is
-# checked by evaluation
+# checked by evaluation and printed (not with --no-proof)
 epr.p                        Unsatisfiable        --strategies herbrand
 drinker.p                    Theorem              --strategies herbrand
 epr-sat.p                    Satisfiable          --strategies herbrand
 epr-countersat.p             CounterSatisfiable   --strategies herbrand
 herbrand-fof.p               CounterSatisfiable   --strategies herbrand
 unconstrained.p              CounterSatisfiable   --strategies herbrand
+epr-countersat.p             CounterSatisfiable   --strategies herbrand --no-proof
 invalid-alternation.p        GaveUp               --strategies herbrand

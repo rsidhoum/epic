@@ -315,6 +315,9 @@ impl<'r> Run<'r> {
             let problem = self.problem.with(&proof.defined);
             proof::print(st, problem.as_ref().unwrap_or(self.problem), proof);
         }
+        if let (Some((_, _, st)), Some(model), true) = (winner, &answer.model, self.args.proof) {
+            proof::print_model(st, self.problem, model.structure());
+        }
         if let (Some((_, strategy, st)), Some(file), Outcome::Proved) =
             (winner, &self.args.save_hints, answer.outcome)
         {

@@ -43,6 +43,9 @@ pub struct Structure {
     pub funcs: FxHashMap<SymId, Vec<u32>>,
     /// The same for predicate symbols; a missing one is false everywhere.
     pub preds: FxHashMap<SymId, Vec<bool>>,
+    /// The closed term that each element is, when the search knows it
+    /// (`herbrand`); else empty. Only printed, never checked.
+    pub terms: Vec<TermId>,
 }
 
 impl Structure {
@@ -77,6 +80,10 @@ pub struct Checked {
 }
 
 impl Checked {
+    pub fn structure(&self) -> &Structure {
+        &self.structure
+    }
+
     /// The line that says what was checked.
     pub fn claim(&self, conjecture: bool) -> String {
         let (n, inputs, axioms) = (self.structure.n, self.inputs, self.axioms);

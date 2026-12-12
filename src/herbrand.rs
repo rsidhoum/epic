@@ -237,12 +237,13 @@ impl<'a> Search<'a> for Herbrand<'a> {
 const MAX_TABLE: usize = 10_000_000;
 
 /// The structure that the last SAT model gives on the domain `hu`: each
-/// term is its own element, a constant is its element, and a predicate
-/// holds where its atom is true; `None` if a table would be too large.
+/// term is its own element (`terms`), a constant is its element, and a
+/// predicate holds where its atom is true; `None` if a table would be too
+/// large.
 pub fn structure(r: &Refutation, hu: &[TermId]) -> Option<Structure> {
     let st = &*r.st;
     let index: FxHashMap<TermId, u32> = hu.iter().enumerate().map(|(i, &t)| (t, i as u32)).collect();
-    let mut m = Structure { n: hu.len() as u32, ..Structure::default() };
+    let mut m = Structure { n: hu.len() as u32, terms: hu.to_vec(), ..Structure::default() };
     for (i, &t) in hu.iter().enumerate() {
         if let TermNode::App(f, args) = &st.terms[t as usize].node
             && args.is_empty()

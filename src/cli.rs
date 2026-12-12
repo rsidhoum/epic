@@ -18,7 +18,7 @@ or THF without type variables.
                         of a proof found late end before the limit; the
                         check itself stops at 95% of it
       --tptp-root DIR   where include() files are looked up (also $TPTP)
-      --no-proof        do not print the proof
+      --no-proof        do not print the proof or the model
       --no-certify      do not check the proof
   -v, --verbose         print statistics, and first the features of the
                         problem and its class

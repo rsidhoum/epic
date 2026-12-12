@@ -21,6 +21,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::model::Structure;
 use crate::problem::Problem;
 use crate::refutation::Proof;
 use crate::store::{FId, FNode, Store, SymId, SymKind, TermId, TermNode};
@@ -524,12 +525,7 @@ impl<'a> Printer<'a> {
 pub fn print(st: &Store, problem: &Problem, proof: &Proof) {
     let Problem { name, statements: stmts, inputs, .. } = problem;
     // names the problem does not use
-    let mut syms: FxHashSet<&str> = FxHashSet::default();
-    for s in &st.syms {
-        if !matches!(s.kind, SymKind::Eps(_)) {
-            syms.insert(s.name.as_str());
-        }
-    }
+    let mut syms = symbol_names(st);
     let eps = fresh_prefix(&["eps", "epsilon", "sK_eps"], &syms);
     syms.insert(eps.as_str());
     let tdef = fresh_prefix(&["t", "sT", "epsterm"], &syms);
@@ -604,6 +600,151 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof) {
         ),
     }
     println!("% SZS output end Proof for {}", name);
+}
+
+/// The names of the symbols of the store, but the epsilon symbols.
+fn symbol_names(st: &Store) -> FxHashSet<&str> {
+    st.syms.iter().filter(|s| !matches!(s.kind, SymKind::Eps(_))).map(|s| s.name.as_str()).collect()
+}
+
+/// The most entries of the tables of a printed model.
+const MODEL_ENTRIES: usize = 100_000;
+
+/// Print a finite model between the SZS output lines, in the TPTP format
+/// of finite interpretations: the domain, then a formula per function and
+/// predicate symbol of the statements, which gives its table. The
+/// elements are named `d0`, `d1`, ... (another prefix if the problem uses
+/// that one); when the search says which term an element is, a comment
+/// says so.
+pub fn print_model(st: &Store, problem: &Problem, m: &Structure) {
+    let syms = symbol_names(st);
+    let d = fresh_prefix(&["d", "e", "dom"], &syms);
+    let elem = |v: u32| format!("{d}{v}");
+    // the symbols of the statements, in order of first occurrence
+    let mut symbols: Vec<(String, u32, bool)> = Vec::new();
+    for s in &problem.statements {
+        statement_symbols(&s.form, &mut symbols);
+    }
+    println!("% SZS output start FiniteModel for {}", problem.name);
+    let all: Vec<String> = (0..m.n).map(|v| format!("X = {}", elem(v))).collect();
+    let all = if all.len() == 1 { all[0].clone() } else { format!("({})", all.join(" | ")) };
+    println!("fof(domain,fi_domain,! [X] : {all}).");
+    if !m.terms.is_empty() {
+        print_elements(st, m, &syms, &elem);
+    }
+    let mut names: FxHashSet<String> = ["domain".to_string()].into_iter().collect();
+    let mut left = MODEL_ENTRIES;
+    for (k, (name, arity, pred)) in symbols.iter().enumerate() {
+        let Some(f) = st.find_sym(name, *arity, *pred) else { continue };
+        let Some(size) = m.table_size(*arity) else { continue };
+        let record = if names.insert(name.clone()) { name.clone() } else { format!("symbol{k}") };
+        let mut entries = Vec::new();
+        // the tuples in lexicographic order
+        let n = m.n as usize;
+        for k in 0..size.min(left) {
+            let args: Vec<u32> = (0..*arity).map(|j| (k / n.pow(*arity - 1 - j) % n) as u32).collect();
+            let i = m.index(&args);
+            let text: Vec<String> = args.iter().map(|&v| elem(v)).collect();
+            let head = if text.is_empty() { name.clone() } else { format!("{name}({})", text.join(",")) };
+            entries.push(if *pred {
+                let holds = m.preds.get(&f).and_then(|t| t.get(i).copied()).unwrap_or(false);
+                if holds { head } else { format!("~ {head}") }
+            } else {
+                let value = m.funcs.get(&f).and_then(|t| t.get(i).copied()).unwrap_or(0);
+                format!("{head} = {}", elem(value))
+            });
+        }
+        left -= entries.len();
+        let role = if *pred { "fi_predicates" } else { "fi_functors" };
+        if entries.len() == 1 {
+            println!("fof({record},{role},{}).", entries[0]);
+        } else if !entries.is_empty() {
+            println!("fof({record},{role},({})).", entries.join(" & "));
+        }
+        if entries.len() < size {
+            println!("% ... (table cut)");
+            break;
+        }
+    }
+    println!("% SZS output end FiniteModel for {}", problem.name);
+}
+
+/// Comments that say which closed term each element is, and what the
+/// epsilon symbols in them stand for.
+fn print_elements(st: &Store, m: &Structure, syms: &FxHashSet<&str>, elem: &dyn Fn(u32) -> String) {
+    let mut p = Printer {
+        st,
+        eps: fresh_prefix(&["eps", "epsilon", "sK_eps"], syms),
+        tdef: String::new(),
+        named: FxHashSet::default(),
+        names: FxHashMap::default(),
+        defs: Vec::new(),
+        recs: Vec::new(),
+        choice: FxHashMap::default(),
+        leaves: FxHashMap::default(),
+        first_order: FxHashMap::default(),
+    };
+    let mut u = Uses::default();
+    for (v, &t) in m.terms.iter().enumerate() {
+        println!("% {} is {}", elem(v as u32), p.term(t, None, &mut u));
+    }
+    // the epsilon symbols, and those of their bodies
+    let mut types: Vec<u32> = Vec::new();
+    let mut todo = u.types;
+    while let Some(k) = todo.pop() {
+        if !types.contains(&k) {
+            types.push(k);
+            let mut u = Uses::default();
+            p.form(st.types[k as usize].body, None, &mut u);
+            todo.extend(u.types);
+        }
+    }
+    types.sort_unstable();
+    for k in types {
+        let ty = &st.types[k as usize];
+        let params = (1..=ty.nparams).map(|i| format!("X{i}")).collect();
+        let body = p.form(ty.body, None, &mut Uses::default());
+        println!("% {} = @+[X0] : {body}", p.app(ty.sym, params));
+    }
+}
+
+/// The function and predicate symbols of a statement, as (name, arity,
+/// is a predicate), added to `out` if new.
+fn statement_symbols(f: &PForm, out: &mut Vec<(String, u32, bool)>) {
+    fn add(name: &str, arity: usize, pred: bool, out: &mut Vec<(String, u32, bool)>) {
+        let key = (name.to_string(), arity as u32, pred);
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    fn term(t: &PTerm, out: &mut Vec<(String, u32, bool)>) {
+        match t {
+            PTerm::Var(_) => {}
+            PTerm::App(f, args) => {
+                add(f, args.len(), false, out);
+                args.iter().for_each(|a| term(a, out));
+            }
+            PTerm::Eps(_, body) => statement_symbols(body, out),
+        }
+    }
+    match f {
+        PForm::True | PForm::False => {}
+        PForm::Atom(p, args) => {
+            add(p, args.len(), true, out);
+            args.iter().for_each(|a| term(a, out));
+        }
+        PForm::Eq(a, b) => {
+            term(a, out);
+            term(b, out);
+        }
+        PForm::Not(a) => statement_symbols(a, out),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| statement_symbols(x, out)),
+        PForm::Imp(a, b) | PForm::Iff(a, b) => {
+            statement_symbols(a, out);
+            statement_symbols(b, out);
+        }
+        PForm::Forall(_, b) | PForm::Exists(_, b) => statement_symbols(b, out),
+    }
 }
 
 /// The formulas that the proof prints, each with the number of times: those

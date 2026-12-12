@@ -43,6 +43,11 @@ fn examples_have_the_expected_status() {
             && !stdout.contains("checked by evaluation")
         {
             failures.push(format!("{}: model not checked", file));
+        } else if (got == "Satisfiable" || got == "CounterSatisfiable")
+            && !line.contains("--no-proof")
+            && let Err(e) = check_model(&stdout)
+        {
+            failures.push(format!("{}: {}", file, e));
         }
     }
     assert!(count > 0, "no examples listed");
@@ -111,6 +116,24 @@ fn saved_hints_guide_a_later_run() {
     let plan = "eres:act14:q=1age/4hint.w";
     assert_eq!(status(&["-s", plan]).as_deref(), Some("GaveUp"));
     assert_eq!(status(&["-s", plan, "--hints", file]).as_deref(), Some("Unsatisfiable"));
+}
+
+/// The shape of a finite model: the domain, then a formula of finite
+/// interpretation per symbol, between the SZS output lines.
+fn check_model(out: &str) -> Result<(), String> {
+    let start = out.find("% SZS output start FiniteModel").ok_or("no model")?;
+    let end = out.find("% SZS output end FiniteModel").ok_or("no end of the model")?;
+    let mut lines = out[start..end].lines().skip(1).filter(|l| !l.starts_with('%'));
+    if !lines.next().is_some_and(|l| l.starts_with("fof(domain,fi_domain,")) {
+        return Err("the model does not start with its domain".into());
+    }
+    for l in lines {
+        let role = l.split(',').nth(1).unwrap_or("");
+        if !l.starts_with("fof(") || !l.ends_with(").") || !["fi_functors", "fi_predicates"].contains(&role) {
+            return Err(format!("not a formula of the model: {l}"));
+        }
+    }
+    Ok(())
 }
 
 /// The shape of a TSTP derivation: annotated formulas with unique names,
