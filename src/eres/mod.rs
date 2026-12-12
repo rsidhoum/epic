@@ -69,7 +69,9 @@
 //! resolvents on it (`elim`); with `prep`, the input clauses simplify each
 //! other (`prep`). With `urr`, unit-resulting resolution (`urr`); with
 //! `flr`, literals of new clauses are rewritten by equivalences that pairs
-//! of active clauses state (`flr`). On problems with equality,
+//! of active clauses state (`flr`). With `nores`, no binary resolution: on
+//! problems with equality, superposition alone, and unit-resulting
+//! resolution with `urr`, as Vampire's `br=off`. On problems with equality,
 //! superposition and rewriting (`equality`).
 
 mod abstraction;
@@ -427,6 +429,9 @@ eres:flr    forward literal rewriting: active clauses
             ~L in a new clause to M (L to ~M), if
             smaller; not complete, not on equations
             nor in higher-order problems
+eres:nores  no binary resolution: superposition (and
+            urr, if set) alone; may give up where
+            predicates must be resolved
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,6 +538,11 @@ pub struct Options {
     pub urr: bool,
     /// Forward literal rewriting by the equivalences of active clauses.
     pub flr: bool,
+    /// No binary resolution, as Vampire's `br=off`: superposition and
+    /// unit-resulting resolution (`urr`) do the work. Equations are never
+    /// resolved on with native equality, so this matters only where
+    /// predicates are.
+    pub nores: bool,
 }
 
 /// The set of support of `eres`.
@@ -583,6 +593,7 @@ impl Default for Options {
             prep: false,
             urr: false,
             flr: false,
+            nores: false,
         }
     }
 }
@@ -637,6 +648,7 @@ impl Options {
             ("prep", None) => self.prep = true,
             ("urr", None) => self.urr = true,
             ("flr", None) => self.flr = true,
+            ("nores", None) => self.nores = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -1174,7 +1186,7 @@ impl Eres {
         }
         for &i in &elig {
             let (a, s) = lits[i];
-            if Some(st.atoms[a as usize].pred) == eq {
+            if Some(st.atoms[a as usize].pred) == eq || self.opts.nores {
                 continue;
             }
             for (c, j) in self.partners(st, a, !s) {

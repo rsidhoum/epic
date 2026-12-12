@@ -372,3 +372,10 @@ flr-symmetry.p               Unsatisfiable        --strategies eres:flr
 pelletier/p22.p              Theorem              --strategies eres:flr
 equality.p                   Theorem              --strategies eres:axioms:flr
 ho-choice.p                  Theorem              --strategies eres:lam:flr
+# no binary resolution: with urr on a Horn problem; superposition alone
+# on a problem whose atoms are all equations; alone, it gives up where a
+# predicate must be resolved
+nores.p                      Unsatisfiable        --strategies eres:urr:nores
+nores.p                      Unsatisfiable        --strategies eres:axioms:urr:nores
+nores.p                      GaveUp               --strategies eres:nores
+group.p                      Unsatisfiable        --strategies eres:nores

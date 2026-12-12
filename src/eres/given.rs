@@ -298,4 +298,10 @@ mod tests {
         assert!(!options("urr").unwrap().flr);
         assert!(options("flr:urr").unwrap().flr);
     }
+
+    #[test]
+    fn resolution_can_be_off() {
+        assert!(!options("urr").unwrap().nores);
+        assert!(options("urr:nores").unwrap().nores);
+    }
 }
