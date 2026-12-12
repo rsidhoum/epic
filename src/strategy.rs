@@ -193,6 +193,9 @@ pub enum Status {
 pub trait Saturate {
     fn saturate(&mut self, st: &mut Store, until: Instant) -> Status;
     fn statistics(&self) -> String;
+    /// Told once, before the first step: when the search must end, if it
+    /// has a time limit. A procedure may plan for it.
+    fn deadline(&mut self, _end: Option<Instant>) {}
     /// The lambda terms it has made.
     fn lambdas(&self) -> &[Lambda] {
         &[]
@@ -209,8 +212,9 @@ struct Saturation<'a, S> {
 }
 
 impl<'a, S: Saturate> Saturation<'a, S> {
-    fn new(mut r: Refutation<'a>, procedure: S) -> Self {
+    fn new(mut r: Refutation<'a>, mut procedure: S) -> Self {
         r.add_inputs();
+        procedure.deadline(r.config.deadline);
         Saturation { r, procedure, defined: 0 }
     }
 }
