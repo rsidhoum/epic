@@ -31,7 +31,12 @@
 //! Horn rules whose head is the largest literal, that chains backward from
 //! the goal. Other selection functions (`sN`, numbered as Vampire's) are in
 //! `select`. All this is complete (ordered resolution with selection), up
-//! to the weight bound, except the selections that `select` says are not. The given-clause loop takes the input clauses first,
+//! to the weight bound, except the selections that `select` says are not.
+//! With `after`, a resolution or factoring on a maximal literal that is no
+//! longer maximal (strictly, if positive, for resolution) once the unifier
+//! is applied is skipped, as Vampire's maximality aftercheck: ordered
+//! resolution needs only those that still are, so this only deletes
+//! inferences. The given-clause loop takes the input clauses first,
 //! then in every nine picks the oldest clause once (`aN`: N times), the
 //! lightest negative clause four times, the lightest other clause four
 //! times; with `depth`, the oldest clause is the one fewest inference steps
@@ -55,6 +60,7 @@ use crate::hol::Lambda;
 use crate::index::dtree::DTree;
 use crate::index::fingerprint::{Index, fingerprint};
 use crate::index::pdtree::PDTree;
+use crate::order::{lit_gt, maximal};
 use crate::problem::Using;
 use crate::queues::{Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
@@ -154,6 +160,9 @@ struct Stats {
     /// Clauses whose selection was decided by counting the partners of
     /// their candidate literals (`eres:s11`, `eres:s1011`).
     pub lookahead: usize,
+    /// Resolutions and factorings skipped by `after`: the literal, maximal
+    /// in its clause, is no longer maximal under the unifier.
+    pub after_blocked: usize,
     /// Clauses with literals unfolded by their definitions.
     pub unfolded: usize,
     /// Lambda terms made.
@@ -218,6 +227,9 @@ eres:sN     literal selection N, numbered as in
                complete without equality if N is
 eres:head   a positive literal greater than the
             others is the only one resolved on
+eres:after  no resolution or factoring on a maximal
+            literal that is no longer maximal once
+            the unifier is applied
 eres:depth  the age picks take the shallowest
             clause, the lightest of them
 eres:q=PLAN queues of given clauses, in place of aN
@@ -272,6 +284,9 @@ pub struct Options {
     /// alone, as Vampire's complete selections do (greater by precedence
     /// alone does not count, so that `p(X) | ~q(X)` consumes `q` facts).
     pub head: bool,
+    /// Skip a resolution or factoring on a maximal literal (nothing
+    /// selected) that is no longer maximal under the unifier.
+    pub after: bool,
     /// Reason about equality with its axioms, not natively.
     pub axioms: bool,
     /// Make lambda terms in the search (`abstraction`).
@@ -315,6 +330,7 @@ impl Default for Options {
             selection: 22,
             reversed: false,
             head: false,
+            after: false,
             axioms: false,
             pattern: false,
             age: None,
@@ -348,6 +364,7 @@ impl Options {
             ("s", Some(n)) if select::SELECTIONS.contains(&n) => (self.selection, self.reversed) = (n, false),
             ("s-", Some(n)) if select::SELECTIONS.contains(&n) => (self.selection, self.reversed) = (n, true),
             ("head", None) => self.head = true,
+            ("after", None) => self.after = true,
             ("depth", None) if self.plan.is_none() => self.depth = true,
             ("pattern", None) => self.pattern = true,
             ("axioms", None) => self.axioms = true,
@@ -816,7 +833,42 @@ impl Eres {
                 lits.push((resolve_atom(st, &self.u, x, 1, &mut names, &mut memo), s));
             }
         }
+        // not with a definition: that is a primitive substitution
+        let (ca, cb) = (self.checks_after(st, a, i), self.checks_after(st, b, j));
+        if !self.guess && (ca || cb) {
+            // the atom resolved on, both sides, its variables named as the
+            // resolvent's (others after them)
+            let x = resolve_atom(st, &self.u, xa, 0, &mut names.clone(), &mut memo.clone());
+            let (sa, sb) = lits.split_at(la.len() - 1);
+            if ca && !self.maximal_after(st, (x, la[i].1), sa, true)
+                || cb && !self.maximal_after(st, (x, lb[j].1), sb, true)
+            {
+                self.stats.after_blocked += 1;
+                return;
+            }
+        }
         self.add(st, lits, names, memo, &[(a, 0), (b, 1)]);
+    }
+
+    /// With `after`: does clause `c` infer on literal `i` as a maximal
+    /// literal (nothing is selected), with other literals? Then an
+    /// inference on it needs it still maximal under the unifier
+    /// (`maximal_after`). A unit clause always passes: not checked.
+    fn checks_after(&self, st: &Store, c: u32, i: usize) -> bool {
+        let x = &self.clauses[c as usize];
+        self.opts.after && x.sel.is_empty() && x.lits.len() > 1 && maximal(st, self.eq_pred(), &x.lits, i)
+    }
+
+    /// Is literal `x`, under the unifier, still maximal among `others`,
+    /// the other literals of its clause under the unifier? Strictly, if
+    /// `strict` and it is positive for the selection: ordered resolution
+    /// resolves on a positive literal only if it is strictly maximal.
+    /// Comparing with all of them is comparing with the maximal ones, the
+    /// order being stable and transitive.
+    fn maximal_after(&self, st: &Store, x: Lit, others: &[Lit], strict: bool) -> bool {
+        let eq = self.eq_pred();
+        let strict = strict && !self.negative(st, x);
+        others.iter().all(|&y| !lit_gt(st, eq, y, x) && !(strict && y == x))
     }
 
     fn factor(&mut self, st: &mut Store, c: u32, i: usize, j: usize) {
@@ -836,6 +888,16 @@ impl Eres {
         for (k, &(x, s)) in lits.iter().enumerate() {
             if k != j {
                 out.push((resolve_atom(st, &self.u, x, 0, &mut names, &mut memo), s));
+            }
+        }
+        if self.checks_after(st, c, i) {
+            // literal `i` is at `k` in `out`
+            let k = i - (j < i) as usize;
+            let mut others = out.clone();
+            let x = others.remove(k);
+            if !self.maximal_after(st, x, &others, false) {
+                self.stats.after_blocked += 1;
+                return;
             }
         }
         self.add(st, out, names, memo, &[(c, 0)]);

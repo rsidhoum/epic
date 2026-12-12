@@ -239,7 +239,7 @@ impl Eres {
 
     /// Is `l` negative for the selection? With a negative selection number,
     /// positive instead, unless it is an equation.
-    fn negative(&self, st: &Store, l: Lit) -> bool {
+    pub(super) fn negative(&self, st: &Store, l: Lit) -> bool {
         let eq = Some(st.atoms[l.0 as usize].pred) == self.eq_pred();
         !l.1 ^ (self.opts.reversed && !eq)
     }

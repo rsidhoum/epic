@@ -104,6 +104,9 @@ selection-lookahead.p        Unsatisfiable        --strategies eres:s1011
 selection-lookahead.p        Unsatisfiable        --strategies eres:s-11
 selection-lookahead.p        Unsatisfiable        --strategies eres:s-1011
 eps-equality.p               Theorem              --strategies eres:s11
+maximal-after.p              Unsatisfiable        --strategies eres:after
+maximal-after.p              Unsatisfiable        --strategies eres:nosel:after
+ho-induction.p               Theorem              --strategies eres:lam:after
 cd.p                         Unsatisfiable        --strategies unit:neg:w48:r8
 counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres
