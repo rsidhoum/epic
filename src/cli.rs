@@ -14,6 +14,8 @@ process of its own with the same options (the time limit is that of each
 problem), one after the other, and a last line counts their statuses.
 
   -t, --time SECONDS    time limit (default 300; 0: none)
+      --list FILE       also run the problems of FILE, one path per line
+                        (lines that start with # are comments)
       --soft-time SECONDS
                         the searches stop then (default: at 95% of the
                         time limit), so that the check and the printing
@@ -348,6 +350,12 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "-t" | "--time" => a.time = parse_value(&arg, &value()?)?,
             "--soft-time" => a.soft_time = Some(parse_value(&arg, &value()?)?),
             "--tptp-root" => a.root = Some(PathBuf::from(value()?)),
+            "--list" => {
+                let list = value()?;
+                // a child runs one problem: not the list
+                kept.truncate(kept.len() - 2);
+                a.files.extend(read_list(&list)?);
+            }
             "--no-proof" => a.proof = false,
             "--no-certify" => a.certify = false,
             "--proof-graph" => a.proof_graph = true,
@@ -437,6 +445,14 @@ impl Args {
         self.cores = self.cores.min(self.strategies.len());
         pattern
     }
+}
+
+/// The problems of a file of `--list`: one path per line, but empty lines
+/// and those that start with `#`.
+fn read_list(file: &str) -> Result<Vec<PathBuf>, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("--list {file}: {e}"))?;
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    Ok(lines.map(PathBuf::from).collect())
 }
 
 fn parse_value<T: FromStr>(option: &str, value: &str) -> Result<T, String> {

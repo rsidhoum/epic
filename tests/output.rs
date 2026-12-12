@@ -139,15 +139,26 @@ fn clauses() {
 }
 
 /// With several problems, each runs in a process of its own, in order,
-/// with the same options; a last line counts the statuses.
+/// with the same options; a last line counts the statuses. The problems
+/// are given on the command line, or in a file of `--list`.
 #[test]
 fn batch() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    let out = Command::new(env!("CARGO_BIN_EXE_epic"))
-        .args(["-t", "5"])
-        .args([root.join("epr.p"), root.join("drinker.p")])
-        .output()
-        .expect("cannot run epic");
+    let list = Path::new(env!("CARGO_TARGET_TMPDIR")).join("batch-list.txt");
+    let (epr, drinker) = (root.join("epr.p"), root.join("drinker.p"));
+    let text = format!("# two problems\n{}\n\n{}\n", epr.display(), drinker.display());
+    std::fs::write(&list, text).unwrap();
+    let mut given = Command::new(env!("CARGO_BIN_EXE_epic"));
+    given.args(["-t", "5"]).args([&epr, &drinker]);
+    let mut listed = Command::new(env!("CARGO_BIN_EXE_epic"));
+    listed.args(["-t", "5", "--list"]).arg(&list);
+    for mut command in [given, listed] {
+        batch_output(command.output().expect("cannot run epic"));
+    }
+}
+
+/// The output of epr.p and drinker.p run as a batch.
+fn batch_output(out: std::process::Output) {
     assert!(out.status.success());
     let out = String::from_utf8_lossy(&out.stdout);
     let statuses: Vec<&str> = out.lines().filter(|l| l.starts_with("% SZS status ")).collect();
