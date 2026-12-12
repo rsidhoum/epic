@@ -97,6 +97,9 @@ pub struct Strategy {
     /// (`gtg`, `gtgp2`, `gtgs3`); leave out the unused definitions
     /// (`updr`).
     selection: sine::Selection,
+    /// Stop after this time (`eres:sos@0.5`, in seconds): the strategy is
+    /// a slice of a schedule.
+    time: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +124,16 @@ pub fn setting(s: &str) -> (&str, Option<u32>) {
 
 impl Strategy {
     pub fn parse(name: &str) -> Option<Self> {
-        let (base, settings) = name.split_once(':').map_or((name, None), |(b, s)| (b, Some(s)));
+        // a time comes after the last `@`, which may also mark a class of
+        // clauses in a queue plan (`q=4w@neg`), never a number
+        let (body, time) = match name.rsplit_once('@') {
+            Some((body, t)) if t.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
+                let t: f64 = t.parse().ok().filter(|&t| t > 0.0)?;
+                (body, Some(Duration::try_from_secs_f64(t).ok()?))
+            }
+            _ => (name, None),
+        };
+        let (base, settings) = body.split_once(':').map_or((body, None), |(b, s)| (b, Some(s)));
         let mut kind = match base {
             "fifo" => Kind::InstGen(instgen::Settings::default()),
             "cost" => Kind::InstGen(instgen::Settings { cheapest_first: true, ..Default::default() }),
@@ -157,7 +169,12 @@ impl Strategy {
                 return None;
             }
         }
-        Some(Strategy { name: name.to_string(), kind, lambdas, noext, flat_weights, selection })
+        Some(Strategy { name: name.to_string(), kind, lambdas, noext, flat_weights, selection, time })
+    }
+
+    /// The time after which it stops, if it has one.
+    pub fn time(&self) -> Option<Duration> {
+        self.time
     }
 
     /// The strategy as a string, its settings in a fixed order, the default
@@ -171,7 +188,11 @@ impl Strategy {
         let common = [(self.lambdas, "lam"), (self.noext, "noext"), (self.flat_weights, "nodw")];
         let common = common.iter().filter(|c| c.0).map(|c| c.1.to_string());
         let all = common.chain(self.selection.settings()).chain(settings);
-        std::iter::once(name.to_string()).chain(all).collect::<Vec<_>>().join(":")
+        let text = std::iter::once(name.to_string()).chain(all).collect::<Vec<_>>().join(":");
+        match self.time {
+            Some(t) => format!("{text}@{}", t.as_secs_f64()),
+            None => text,
+        }
     }
 
     /// The figures of `--verbose` on the inputs a search uses.
@@ -426,6 +447,9 @@ mod tests {
             "eres:nodw",
             "unit:neg:nodw",
             "cost:nodw:axioms",
+            "eres:sos@0.5",
+            "fifo@2",
+            "unit:neg:q=2far.w/2w@neg/1age@-goal@1.25",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -452,6 +476,17 @@ mod tests {
             assert_eq!(Strategy::parse(s).unwrap().canonical(), *s);
         }
         assert_eq!(Strategy::parse("eres:s22:w1000:a1:gtg").unwrap().canonical(), "eres:gtgp1:gtgs1:a1");
+    }
+
+    #[test]
+    fn times_are_read() {
+        let time = |s: &str| Strategy::parse(s).map(|s| s.time());
+        assert_eq!(time("eres:sos@0.5"), Some(Some(Duration::from_millis(500))));
+        assert_eq!(time("eres:q=1age/4w@neg"), Some(None));
+        assert_eq!(time("eres:q=1age/4w@neg@3"), Some(Some(Duration::from_secs(3))));
+        for bad in ["eres@", "eres@0", "eres@1.2.3", "eres@x", "eres@1e3", "eres@99999999999999999999999"] {
+            assert_eq!(time(bad), None, "{bad}");
+        }
     }
 
     /// Every setting that the usage text describes is in the test above.

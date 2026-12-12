@@ -417,3 +417,7 @@ weights.p                    Unsatisfiable        --strategies eres:nodw
 weights.p                    Unsatisfiable        --strategies unit:nodw
 weights.p                    Unsatisfiable        --strategies fifo:nodw
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:nodw
+# a strategy with a time (NAME@SECONDS) stops after it, and the next one of
+# the list takes its thread: eres alone would run out of the 20 s
+principia.p                  GaveUp               --strategies eres@0.3 --cores 1
+principia.p                  Unsatisfiable        --strategies eres@0.3,unit:neg@0.2,eres:head:depth:a7 --cores 1

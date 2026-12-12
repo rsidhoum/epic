@@ -93,6 +93,12 @@ Strategies:
       --cores N         threads; strategy k runs on thread k mod N (default:
                         one per strategy, at most the cores available)
       --shares LIST     relative time of each strategy on a shared thread
+      NAME@SECONDS      in a list (as eres:sos@0.5): the strategy stops
+                        after that time. A list with times is a schedule:
+                        each thread runs one strategy at a time and takes
+                        the next one of the list when its own stops (one
+                        without a time runs until the end); --shares is
+                        then not used
 
 Instance generation:
       --batch N         most instances added per round (2048), unless the
