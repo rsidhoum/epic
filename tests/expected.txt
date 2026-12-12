@@ -393,3 +393,6 @@ grounding.p                  Unsatisfiable        --strategies fifo:gt=cmax,cost
 grounding.p                  Unsatisfiable        --strategies fifo:gt=new,fifo:gt=max,cost:gt=min,cost:gt=first
 group.p                      Unsatisfiable        --strategies fifo:gt=cmax,fifo:gt=new
 ho-choice.p                  Theorem              --strategies fifo:lam:gt=new
+soft.p                       Unsatisfiable        --strategies fifo:soft,cost:soft
+group.p                      Unsatisfiable        --strategies fifo:soft
+ho-induction.p               Theorem              --strategies fifo:lam:soft

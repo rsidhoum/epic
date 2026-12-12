@@ -183,6 +183,7 @@ impl Strategy {
                     learn_factor: if s.learn_factor > 0 { s.learn_factor } else { options.learn_factor },
                     batch: if s.batch > 0 { s.batch as usize } else { options.batch },
                     grounding: s.grounding,
+                    soft: s.soft,
                     ..options
                 };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))

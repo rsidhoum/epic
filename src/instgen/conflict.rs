@@ -396,6 +396,9 @@ impl InstGen<'_> {
             return;
         }
         let id = self.lit(atom, val) as usize;
+        if self.opts.soft && self.r.has_atom(ground) {
+            self.hints.push((ground, val));
+        }
         if let Some(eq) = &mut self.eq {
             if self.r.has_atom(ground) {
                 eq.ground.push((ground, val));
@@ -446,7 +449,8 @@ mod tests {
         assert_eq!((s.learn, s.learn_factor), (3000, 3));
         assert!(s.set("batch1") && s.batch == 1);
         assert!(s.set("gt=cmin") && s.grounding == super::super::Grounding::ConjMin);
-        for bad in ["learn", "learn0", "lf0", "lf", "batch0", "batch", "gt=", "gt=last"] {
+        assert!(s.set("soft") && s.soft);
+        for bad in ["learn", "learn0", "lf0", "lf", "batch0", "batch", "gt=", "gt=last", "soft1"] {
             assert!(!Settings::default().set(bad), "{bad}");
         }
     }

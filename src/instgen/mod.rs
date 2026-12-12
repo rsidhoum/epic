@@ -38,7 +38,10 @@
 //! instance when it is taken. With learning restarts (`learnN`), the
 //! instances, the selection and the conflicts are forgotten at growing
 //! intervals, and the search starts again from the most general
-//! instances, in the SAT problem it has built.
+//! instances, in the SAT problem it has built. With soft assumptions
+//! (`soft`), the SAT solver is asked for a model that keeps the literals
+//! selected in the last one where it can, so that the selection moves
+//! only where the new instances force it to.
 //!
 //! With native equality, unit superposition between the selected literals
 //! asks for instances too (see `equality`).
@@ -107,6 +110,9 @@ pub struct Options {
     pub learn: u32,
     /// The interval between restarts grows by this factor.
     pub learn_factor: u32,
+    /// Soft assumptions: the SAT solver is asked for a model that keeps
+    /// the literals selected in the last one, where it can.
+    pub soft: bool,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
@@ -154,6 +160,10 @@ fifo:batchN, cost:batchN
             instances, as --batch N does for all
             strategies, or iProver's
             --inst_solver_per_active
+fifo:soft, cost:soft
+            soft assumptions: the SAT solver keeps
+            the selected literals true where it
+            can, as iProver's --soft_assumptions
 fifo:gt=G, cost:gt=G
             ground the instances with G: first (the
             first constant), new (a new constant),
@@ -185,6 +195,8 @@ pub struct Settings {
     pub batch: u32,
     /// See `Options::grounding`.
     pub grounding: Grounding,
+    /// See `Options::soft`.
+    pub soft: bool,
 }
 
 impl Settings {
@@ -209,6 +221,7 @@ impl Settings {
         match crate::strategy::setting(s) {
             ("axioms", None) => self.axioms = true,
             ("dism", None) => self.dismatching = true,
+            ("soft", None) => self.soft = true,
             ("act", Some(n)) if n > 0 => self.activity = n,
             ("learn", Some(n)) if n > 0 => self.learn = n,
             ("lf", Some(n)) if n > 0 => self.learn_factor = n,
@@ -234,6 +247,9 @@ struct Stats {
     unqueued: usize,
     /// Learning restarts.
     restarts: usize,
+    /// Soft assumptions made, and given up.
+    assumed: usize,
+    unassumed: usize,
 }
 
 pub struct InstGen<'a> {
@@ -312,6 +328,9 @@ pub struct InstGen<'a> {
     learn_bound: usize,
     learn_base: usize,
     learn_sat: (usize, usize),
+    /// With soft assumptions: the grounded literals selected in the last
+    /// model.
+    hints: Vec<(AtomId, bool)>,
 }
 
 /// The rank of the worst literal of a justification (see `Criteria`).
@@ -422,6 +441,7 @@ impl<'a> InstGen<'a> {
             learn_bound: opts.learn as usize,
             learn_base: 0,
             learn_sat: (0, 0),
+            hints: Vec::new(),
         };
         me.left_out = using.left_out;
         let forms: Vec<(FId, bool)> = (me.r.inputs.iter().zip(&me.left_out).zip(&using.goal))
@@ -564,7 +584,18 @@ impl<'a> InstGen<'a> {
         }
         self.r.stats.rounds += 1;
         self.unfold_atoms();
-        match self.r.solve() {
+        let answer = if self.hints.is_empty() {
+            self.r.solve()
+        } else {
+            let mut hints = std::mem::take(&mut self.hints);
+            hints.sort_unstable();
+            hints.dedup();
+            let (answer, dropped) = self.r.solve_soft(&hints);
+            self.stats.assumed += hints.len();
+            self.stats.unassumed += dropped;
+            answer
+        };
+        match answer {
             None => return Step::Done(Outcome::Timeout),
             Some(false) if self.r.well_sorted() => return Step::Done(Outcome::Proved),
             Some(false) => return Step::Stopped,

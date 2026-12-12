@@ -24,6 +24,10 @@ const SHRINK_TIME: Duration = Duration::from_millis(1000);
 /// The most conflicts spent on checking a propositional refutation.
 const CHECK_CONFLICTS: usize = 2_000_000;
 
+/// The most calls under soft assumptions before one without them (see
+/// `Refutation::solve_soft`).
+const SOFT_CALLS: usize = 4;
+
 /// What every strategy needs to know.
 #[derive(Clone)]
 pub struct Config {
@@ -236,6 +240,40 @@ impl<'a> Refutation<'a> {
         let r = self.sat.solve();
         self.stats.sat_ms += t0.elapsed().as_millis();
         r
+    }
+
+    /// The same, with a model that keeps the literals `soft` where it can:
+    /// they are assumed, and those that the solver blames for an
+    /// unsatisfiable answer are given up, in at most `SOFT_CALLS` calls.
+    /// An unsatisfiable answer comes only from a call without assumptions:
+    /// the problem alone is refuted. Also the number of literals given up.
+    pub fn solve_soft(&mut self, soft: &[(AtomId, bool)]) -> (Option<bool>, usize) {
+        let t0 = Instant::now();
+        let mut assumed: Vec<i32> =
+            soft.iter().filter_map(|&(a, v)| self.enc.atom_var(a).map(|x| if v { x } else { -x })).collect();
+        assumed.sort_unstable();
+        assumed.dedup();
+        let n = assumed.len();
+        let mut calls = 0;
+        let r = loop {
+            if assumed.is_empty() || calls == SOFT_CALLS {
+                assumed.clear();
+                break self.sat.solve();
+            }
+            calls += 1;
+            match self.sat.solve_with(assumed.iter().copied()) {
+                Some(false) => {
+                    let before = assumed.len();
+                    assumed.retain(|&x| !self.sat.failed(x));
+                    if assumed.len() == before {
+                        assumed.clear();
+                    }
+                }
+                r => break r,
+            }
+        };
+        self.stats.sat_ms += t0.elapsed().as_millis();
+        (r, n - assumed.len())
     }
 
     /// Read the model off the solver, after a satisfiable call.
