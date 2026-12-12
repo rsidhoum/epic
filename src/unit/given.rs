@@ -18,8 +18,7 @@ impl Units {
                 let x = &self.rules[rule as usize];
                 let facts = &self.rprem[start as usize..start as usize + x.lits.len() - 1];
                 let l = x.lits[res as usize];
-                let goal = |&p: &u32| p != REFLEXIVITY && self.facts[(p & !SWAPPED) as usize].goal;
-                f.goal = x.goal || facts.iter().any(goal);
+                f.goal = self.supported(rule, facts.iter().copied());
                 f.w = self.weigher.lit_under(st, &self.u, l, 0, f.goal, key);
                 if self.queues.uses(Crit::Far) {
                     f.far = self.weigher.far_under(st, &self.u, l, 0);
@@ -62,6 +61,13 @@ impl Units {
         }
     }
 
+    /// Does a step of rule `r` with the facts `facts` use the goal: does
+    /// the rule or one of the facts descend from it?
+    pub(super) fn supported(&self, r: u32, mut facts: impl Iterator<Item = u32>) -> bool {
+        let goal = |f: u32| f != REFLEXIVITY && self.facts[(f & !SWAPPED) as usize].goal;
+        self.rules[r as usize].goal || facts.any(goal)
+    }
+
     /// The depth of what rule `r` and the facts `facts` make: one more than
     /// the deepest of those facts and of the equations that rewrote `r`.
     fn depth(&self, r: u32, facts: impl Iterator<Item = u32>) -> u32 {
@@ -85,6 +91,12 @@ mod tests {
     fn options(settings: &str) -> Option<Options> {
         let mut o = Options::default();
         settings.split(':').all(|s| o.set(s)).then_some(o)
+    }
+
+    #[test]
+    fn support_is_read() {
+        assert!(!options("neg").unwrap().sos);
+        assert!(options("neg:sos").unwrap().sos);
     }
 
     #[test]

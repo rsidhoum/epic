@@ -141,6 +141,8 @@ struct Stats {
     pub kept: usize,
     /// Recipes kept that no queue takes: never given.
     pub unqueued: usize,
+    /// Steps dropped by the set of support.
+    pub unsupported: usize,
     /// Variants of active facts, dropped.
     pub variants: usize,
     /// Recipes built into facts, when picked.
@@ -172,6 +174,9 @@ unit:q=PLAN queues of facts, as eres:q=, in place of
 unit:fwN    the weight w of the queues, as eres:fwN;
             also unit:vwN ewN pmN mlN cmN nwcN
 unit:neg    derive negative facts too
+unit:sos    set of support, as eres:sos, for the
+            unit-resulting steps (not superposition);
+            for unit:neg, else the goal is unused
 unit:axioms equality by its axioms
 ";
 
@@ -191,6 +196,9 @@ pub struct Options {
     pub plan: Option<Plan>,
     /// The parameters of the weight `w` of the queues.
     pub weights: Weights,
+    /// Set of support: only the unit-resulting steps that use a fact or
+    /// rule that descends from the goal.
+    pub sos: bool,
 }
 
 impl Default for Options {
@@ -203,6 +211,7 @@ impl Default for Options {
             axioms: false,
             plan: None,
             weights: Weights::default(),
+            sos: false,
         }
     }
 }
@@ -225,6 +234,7 @@ impl Options {
         match (name, n) {
             ("neg", None) => self.negative = true,
             ("axioms", None) => self.axioms = true,
+            ("sos", None) => self.sos = true,
             ("w", Some(n)) => self.max_weight = n,
             ("r", Some(n)) if self.plan.is_none() => self.ratio = Some(n as usize),
             ("v", Some(n)) => self.max_vars = n,
@@ -372,6 +382,11 @@ impl Units {
         let rules = me.rules.iter().filter(|r| r.goal).map(|r| &r.lits[..]);
         let facts: Vec<Lit> = me.facts.iter().filter(|f| f.goal).map(|f| (f.atom, f.val)).collect();
         let goal = goal_symbols(st, rules.chain(facts.chunks(1)));
+        if opts.sos && goal.is_none() {
+            // nothing is given: the search would be plain `unit`
+            me.inputs_left.clear();
+            me.rules_left.clear();
+        }
         me.weigher = Weigher::new(opts.weights, goal);
         me
     }
@@ -961,6 +976,11 @@ impl Units {
                 }
                 self.u.undo(mark);
             }
+        }
+        // set of support: a step that does not use the goal is dropped
+        if self.opts.sos && !self.supported(r, prem.iter().map(|p| p.1)) {
+            self.stats.unsupported += 1;
+            return false;
         }
         // with equality, a variant of one that waits is dropped as well: the
         // rules made by rewriting others repeat many steps

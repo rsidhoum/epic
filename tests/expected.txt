@@ -163,3 +163,9 @@ queues.p                     Unsatisfiable        --strategies eres:sost
 planning.p                   Unsatisfiable        --strategies eres:nosel:sos
 ho-induction.p               Theorem              --strategies eres:pattern:sos
 nonunit.p                    GaveUp               --strategies eres:sost
+# set of support in unit: with unit:neg it chains backward from the goal;
+# plain unit never uses the goal before the last step
+goal.p                       Theorem              --strategies unit:neg:sos
+goal.p                       GaveUp               --strategies unit:sos
+cd.p                         Unsatisfiable        --strategies unit:neg:sos
+nonunit.p                    GaveUp               --strategies unit:neg:sos
