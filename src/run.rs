@@ -10,6 +10,7 @@ use crate::refutation::{Config, Proof};
 use crate::store::{Store, TermId};
 use crate::strategy::{Outcome, Search, Step, Strategy};
 use crate::tptp::Role;
+use rustc_hash::FxHashSet;
 use std::io::Write;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -264,7 +265,7 @@ impl<'r> Run<'r> {
             Some(proof) if self.args.answers => Some(answers::find(r, self.problem, proof)),
             _ => None,
         };
-        let statistics = format!(
+        let mut statistics = format!(
             "% search: {statistics}\n\
              % stats: rounds {} instances {} core {} types {} atoms {} clauses {} terms {} checked {}\n\
              % time(ms): total {} sat {} certify {}\n\
@@ -294,6 +295,9 @@ impl<'r> Run<'r> {
             },
             r.stats.order.as_ref().map_or(String::new(), |o| format!("\n% order: {o}")),
         );
+        if let Some(proof) = &proof {
+            statistics += &format!("\n{}", figures(r.st, r.inputs.len(), proof));
+        }
         Answer { outcome, proof, statistics, hints, model, answers }
     }
 
@@ -374,6 +378,31 @@ impl<'r> Run<'r> {
             && proof.checked.is_some()
             && proof.inputs.iter().all(axiom)
     }
+}
+
+/// The figures of a proof, for -v: the input formulas it uses of the
+/// `inputs`; its critical formulas, of those generated, and their epsilon
+/// types; the largest of their witnesses, as a tree; the deepest nesting
+/// of epsilon symbols in their epsilon terms and witnesses; its equality
+/// lemmas; and the clauses and lemmas of the check by reverse unit
+/// propagation (`-` if it was not checked).
+fn figures(st: &Store, inputs: usize, proof: &Proof) -> String {
+    let core = &proof.core;
+    let types: FxHashSet<u32> = core.iter().filter_map(|&(e, _, _)| st.eps_type(e)).collect();
+    let witness = core.iter().map(|&(_, t, _)| st.terms[t as usize].size).max().unwrap_or(0);
+    let depth = core.iter().flat_map(|&(e, t, _)| [e, t]).map(|x| st.terms[x as usize].eps_depth).max();
+    format!(
+        "% proof: inputs {} of {inputs}, critical formulas {} of {} in {} types, largest witness {witness}, \
+         epsilon depth {}, lemmas {}, clauses {}, rup lemmas {}",
+        proof.inputs.len(),
+        core.len(),
+        proof.generated,
+        types.len(),
+        depth.unwrap_or(0),
+        proof.lemmas.len(),
+        proof.clauses,
+        proof.checked.map_or("-".to_string(), |n| n.to_string()),
+    )
 }
 
 /// Clauses as a TPTP file that `--hints` reads: one `cnf` axiom each,

@@ -1,5 +1,6 @@
 //! What εpic prints beside the status: the answers to questions and
-//! existential conjectures, the proof as a graph.
+//! existential conjectures, the proof as a graph, the figures of the
+//! proof.
 
 use std::path::Path;
 use std::process::Command;
@@ -71,4 +72,19 @@ fn graph() {
     }
     // not without the option
     assert!(!run(&[], "drinker.p").contains("digraph"));
+}
+
+/// With -v, the figures of the proof follow the statistics of the search.
+#[test]
+fn proof_line() {
+    let out = run(&["-v", "-s", "eres"], "epr.p");
+    let line = out.lines().find(|l| l.starts_with("% proof: ")).expect("no figures");
+    let inputs = out.lines().position(|l| l.starts_with("% inputs: ")).expect("no inputs line");
+    assert_eq!(out.lines().nth(inputs + 1), Some(line), "{out}");
+    assert!(line.starts_with("% proof: inputs 6 of 6, critical formulas "), "{line}");
+    // the proof was checked: its number of lemmas is given
+    let rup = line.rsplit_once(", rup lemmas ").map(|(_, n)| n.parse::<usize>());
+    assert!(matches!(rup, Some(Ok(_))), "{line}");
+    // not without -v
+    assert!(!run(&["-s", "eres"], "epr.p").contains("% proof: "));
 }
