@@ -165,6 +165,8 @@ struct Stats {
     pub unsupported: usize,
     /// New clauses dropped by `lrs`: beyond the limits of the queues.
     pub limited: usize,
+    /// Waiting clauses deleted by `keepN`.
+    pub pruned: usize,
     /// Literals deleted by unit clauses.
     pub deleted_lits: usize,
     /// Literals deleted by subsumption resolution (`fsr`).
@@ -293,6 +295,9 @@ eres:lrs    limited resource strategy: new clauses
             (incomplete)
 eres:lrsN   lrs, with N/10 times that estimate (lrs5
             drops more, lrs20 less)
+eres:keepN  when more than N clauses wait, the
+            derived ones that the next N/2 picks
+            would not take are deleted (incomplete)
 eres:fwN    in the weight w of the queues, function
             and predicate symbols weigh N (1)
 eres:vwN    variables weigh N in w (1)
@@ -381,6 +386,10 @@ pub struct Options {
     /// search cannot give before its end are dropped; the estimate of
     /// what it can give is multiplied by `lrs` tenths.
     pub lrs: u32,
+    /// At most this many waiting clauses (0: no bound): when more wait,
+    /// the derived ones that the next `keep / 2` picks would not take are
+    /// deleted, as E's `--delete-bad-limit` does. A bound on the memory.
+    pub keep: u32,
     /// The input clauses (but the definitions of a higher-order problem)
     /// wait in the queues, instead of being given before any other, as in
     /// Vampire and E.
@@ -438,6 +447,7 @@ impl Default for Options {
             rq: false,
             act: 0,
             lrs: 0,
+            keep: 0,
             wait: false,
             weights: Weights::default(),
             sos: Sos::Off,
@@ -483,6 +493,7 @@ impl Options {
             ("act", Some(n)) => self.act = n,
             ("lrs", None) => self.lrs = 10,
             ("lrs", Some(n)) if n > 0 => self.lrs = n,
+            ("keep", Some(n)) if n > 0 => self.keep = n,
             ("sos", None) => self.sos = Sos::On,
             ("sost", None) => self.sos = Sos::Total,
             ("fsr", None) => self.fsr = true,

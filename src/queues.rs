@@ -350,6 +350,14 @@ impl Heap {
         }
     }
 
+    fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        match self {
+            Heap::Fifo(l) => l.retain(|&c| keep(c)),
+            Heap::One(h) => h.retain(|e| keep(e.0.1)),
+            Heap::Many(h) => h.retain(|e| keep(e.0.1)),
+        }
+    }
+
     /// Its first `m` entries for which `live` holds, in order, with their
     /// keys (in a list, the number of the clause). One pass over a heap,
     /// and a sort of `m` entries.
@@ -424,6 +432,11 @@ pub struct Queues {
     /// clause beyond the limit of every queue that takes it will not be
     /// given in time.
     limits: Option<Vec<Option<Key>>>,
+    /// The clauses pushed and neither picked nor dropped by `retain`
+    /// (those that the caller lets die otherwise count until then), and
+    /// those left by the last `retain`.
+    held: usize,
+    retained: usize,
 }
 
 impl Queues {
@@ -431,7 +444,7 @@ impl Queues {
         let heaps = plan.queues().iter().map(Heap::new).collect();
         let total = plan.queues().iter().map(|q| q.picks as u64).sum();
         let turns = Turns { picks: 0, draws: mix(plan.seed as u64) };
-        Queues { plan, heaps, total, turns, limits: None }
+        Queues { plan, heaps, total, turns, limits: None, held: 0, retained: 0 }
     }
 
     /// Does a queue order by `c`?
@@ -449,6 +462,7 @@ impl Queues {
                 taken = true;
             }
         }
+        self.held += taken as usize;
         taken
     }
 
@@ -456,14 +470,16 @@ impl Queues {
     /// are dropped), as `Turns::pick` says.
     pub fn pick(&mut self, mut live: impl FnMut(u32) -> bool) -> Option<u32> {
         let heaps = &mut self.heaps;
-        self.turns.pick(&self.plan, self.total, |q| {
+        let c = self.turns.pick(&self.plan, self.total, |q| {
             while let Some(c) = heaps[q].pop() {
                 if live(c) {
                     return Some(c);
                 }
             }
             None
-        })
+        });
+        self.held = self.held.saturating_sub(c.is_some() as usize);
+        c
     }
 
     /// The last pick does not count.
@@ -474,6 +490,28 @@ impl Queues {
     /// The entries of the queues: at least the clauses that wait.
     pub fn entries(&self) -> usize {
         self.heaps.iter().map(Heap::len).sum()
+    }
+
+    /// The clauses that wait, as far as the queues know (`held`), and how
+    /// many more than the last `retain` left.
+    pub fn held(&self) -> (usize, usize) {
+        (self.held, self.held.saturating_sub(self.retained))
+    }
+
+    /// Keep the entries for which `keep` holds; it is asked once per
+    /// entry, so once per queue that holds the clause.
+    pub fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        let mut left = FxHashSet::default();
+        for h in &mut self.heaps {
+            h.retain(|c| {
+                let k = keep(c);
+                if k {
+                    left.insert(c);
+                }
+                k
+            });
+        }
+        (self.held, self.retained) = (left.len(), left.len());
     }
 
     /// Replays the next `n` picks among the clauses for which `live`
@@ -563,11 +601,10 @@ impl Lrs {
     /// generated so far: if the limits are due for an update, the picks
     /// that the search can still make, times `coef` tenths. With `act`:
     /// every twentieth of it, the given clauses left. With a time limit:
-    /// not before 10 picks
-    /// nor before 5 % of the time, then every 500 clauses generated (50
-    /// once there are limits), and not while updates took more than 5 %
-    /// of the time; the picks so far times the time left over the time
-    /// spent. Else never.
+    /// not before 10 picks nor before 5 % of the time, then every 500
+    /// clauses generated (50 once there are limits), and not while
+    /// updates took more than 5 % of the time; the picks so far times the
+    /// time left over the time spent. Else never.
     pub fn plan(&mut self, given: usize, generated: usize, limited: bool) -> Option<usize> {
         self.picks += 1;
         if self.act != 0 {
@@ -847,6 +884,27 @@ mod tests {
         // not before 5 % of the time
         lrs.end = Some(Instant::now() + Duration::from_secs(3600));
         assert!((0..1000).all(|i| lrs.plan(i, i * 1000, false).is_none()));
+    }
+
+    #[test]
+    fn the_queues_count_what_they_hold() {
+        let mut q = Queues::new(Plan::eres(1, false));
+        for id in 0..10 {
+            q.push(&clause(id, id, 0, id % 2 == 0));
+        }
+        assert_eq!((q.held(), q.entries()), ((10, 10), 20));
+        assert_eq!(q.pick(|_| true), Some(0));
+        assert_eq!((q.held(), q.entries()), ((9, 9), 19));
+        // clause 0 is still in a queue by weight: the caller drops it
+        let mut asked = Vec::new();
+        q.retain(|c| {
+            asked.push(c);
+            c >= 5
+        });
+        assert_eq!((q.held(), q.entries()), ((5, 0), 10));
+        assert_eq!(asked.len(), 19);
+        q.push(&clause(10, 1, 0, true));
+        assert_eq!(q.held(), (6, 1));
     }
 
     #[test]

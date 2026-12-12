@@ -229,6 +229,15 @@ lrs.p                        Unsatisfiable        --strategies unit:act30:lrs
 lrs.p                        Unsatisfiable        --strategies unit:act30:lrs2
 lrs.p                        GaveUp               --strategies unit:act30:lrs1
 group.p                      Unsatisfiable        --strategies unit:act30:lrs
+# at most N waiting clauses: when more wait, the derived ones that the
+# next N/2 picks would not take go (lrs.p eres:keep40: 71 deleted, -v);
+# with keep20 the one that the proof needs goes too; input clauses that
+# wait and lambda definitions are never deleted
+lrs.p                        Unsatisfiable        --strategies eres:keep40
+lrs.p                        GaveUp               --strategies eres:keep20
+lrs.p                        Unsatisfiable        --strategies eres:wait:keep10
+group.p                      Unsatisfiable        --strategies eres:keep10
+ho-induction.p               Theorem              --strategies eres:pattern:keep12
 # set of support in unit: with unit:neg it chains backward from the goal;
 # plain unit never uses the goal before the last step
 goal.p                       Theorem              --strategies unit:neg:sos

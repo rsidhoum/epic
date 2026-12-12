@@ -1,6 +1,6 @@
 //! The choice of the given clause: the queues of the clauses that wait.
 
-use super::{Eres, GUESS_COST, Sos, Task, clause_weight, lit_weight};
+use super::{Eres, GUESS_COST, Origin, Sos, Task, clause_weight, lit_weight};
 use crate::clausify::Lit;
 use crate::queues::{Crit, Features, Queues};
 use crate::store::{Store, TermId};
@@ -56,6 +56,36 @@ impl Eres {
         }
     }
 
+    /// With `keepN`, when more than N clauses wait: delete the derived ones
+    /// that the next N/2 picks would not take. Not again before N/2 more
+    /// clauses wait, should input clauses that wait be more than N. A
+    /// waiting clause is named by no other (premises, indexes and tasks
+    /// name active clauses), so its literals and premises are freed.
+    fn prune(&mut self) {
+        let keep = self.opts.keep as usize;
+        let (held, grown) = self.queues.held();
+        if keep == 0 || held <= keep || grown < (keep / 2).max(1) {
+            return;
+        }
+        let clauses = &mut self.clauses;
+        let (_, reached) = self.queues.reach(keep / 2, |c| !clauses[c as usize].active);
+        let pruned = &mut self.stats.pruned;
+        self.queues.retain(|c| {
+            let x = &mut clauses[c as usize];
+            if x.active {
+                return false;
+            }
+            if matches!(x.origin, Origin::Input) || reached.contains(&c) {
+                return true;
+            }
+            (x.dead, x.active) = (true, true);
+            (x.lits, x.sel) = (Box::new([]), Box::new([]));
+            x.origin = Origin::Derived { prem: Box::new([]) };
+            *pruned += 1;
+            false
+        });
+    }
+
     /// With `sos`, before the first pick: the input clauses outside the
     /// support are given first (after the definitions): their inferences
     /// with each other are dropped anyway; with `sost` they infer on all
@@ -104,6 +134,7 @@ impl Eres {
             return None;
         }
         self.maintain();
+        self.prune();
         let clauses = &self.clauses;
         self.queues.pick(|c| !clauses[c as usize].active)
     }
@@ -187,6 +218,8 @@ mod tests {
         assert_eq!((options("nosel").unwrap().lrs, options("lrs").unwrap().lrs), (0, 10));
         assert_eq!(options("act30:lrs5").unwrap().lrs, 5);
         assert!(options("lrs0").is_none());
+        assert_eq!(options("keep500000").unwrap().keep, 500000);
+        assert!(options("keep0").is_none());
     }
 
     #[test]
