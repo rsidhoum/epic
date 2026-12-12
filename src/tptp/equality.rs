@@ -36,8 +36,13 @@ pub fn uses_equality(statements: &[Statement]) -> bool {
 /// `Xi` distinct variables, `t` over them without `f`. `f` weighs enough
 /// for `f(X1, ..., Xn)` to be above `t`, so that the equation, as a rewrite
 /// rule, rewrites `f` away. Nested definitions are followed; a symbol with
-/// a recursive definition keeps weight 1.
-pub fn definition_weights(statements: &[Statement]) -> FxHashMap<(String, u32), u32> {
+/// a recursive definition keeps its weight. Function symbols weigh
+/// `base(name, arity)` otherwise (1 by default); only the symbols that
+/// weigh more than that are in the result.
+pub fn definition_weights(
+    statements: &[Statement],
+    base: &dyn Fn(&str, u32) -> u32,
+) -> FxHashMap<(String, u32), u32> {
     fn has_sym(t: &PTerm, f: &str) -> bool {
         match t {
             PTerm::Var(_) => false,
@@ -52,13 +57,13 @@ pub fn definition_weights(statements: &[Statement]) -> FxHashMap<(String, u32), 
             PTerm::Eps(..) => false,
         }
     }
-    fn weight(t: &PTerm, w: &FxHashMap<(String, u32), u32>) -> u32 {
+    fn weight(t: &PTerm, w: &FxHashMap<(String, u32), u32>, base: &dyn Fn(&str, u32) -> u32) -> u32 {
         match t {
             PTerm::Var(_) => 1,
             PTerm::App(g, args) => {
-                args.iter().fold(w.get(&(g.clone(), args.len() as u32)).copied().unwrap_or(1), |n, a| {
-                    n.saturating_add(weight(a, w))
-                })
+                let n = args.len() as u32;
+                let own = w.get(&(g.clone(), n)).copied().unwrap_or_else(|| base(g, n));
+                args.iter().fold(own, |k, a| k.saturating_add(weight(a, w, base)))
             }
             PTerm::Eps(..) => 1,
         }
@@ -93,8 +98,8 @@ pub fn definition_weights(statements: &[Statement]) -> FxHashMap<(String, u32), 
     for _ in 0..8 {
         let mut changed = false;
         for (g, n, r) in &defs {
-            let need = weight(r, &w).saturating_sub(*n).saturating_add(1).max(1);
-            let e = w.entry((g.clone(), *n)).or_insert(1);
+            let need = weight(r, &w, base).saturating_sub(*n).saturating_add(1).max(1);
+            let e = w.entry((g.clone(), *n)).or_insert_with(|| base(g, *n));
             if need > *e {
                 *e = need;
                 changed = true;
@@ -104,7 +109,7 @@ pub fn definition_weights(statements: &[Statement]) -> FxHashMap<(String, u32), 
             break;
         }
     }
-    w.retain(|_, x| *x > 1);
+    w.retain(|(g, n), x| *x > base(g, *n));
     w
 }
 

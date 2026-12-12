@@ -48,7 +48,8 @@ pub struct Symbol {
     pub arity: u32,
     pub kind: SymKind,
     /// Its weight in the order on terms (`crate::order`): 1, unless an
-    /// input equation defines the symbol (`Store::def_weights`).
+    /// input equation defines the symbol (`Store::def_weights`) or the
+    /// strategy weighs symbols otherwise (`Store::set_weights`).
     pub weight: u32,
 }
 
@@ -173,6 +174,11 @@ impl Store {
         id
     }
 
+    /// The symbol of this name, arity and kind, if it was made.
+    pub fn sym_id(&self, name: &str, arity: u32, pred: bool) -> Option<SymId> {
+        self.sym_map.get(&(name.to_string(), arity, pred)).copied()
+    }
+
     /// Every symbol weighs 1 in the order on terms, also those that an
     /// input equation defines (`def_weights`), and the terms made so far
     /// weigh what that gives. For one strategy, on its own copy of the
@@ -180,10 +186,25 @@ impl Store {
     pub fn flat_weights(&mut self) {
         self.def_weights.clear();
         self.syms.iter_mut().for_each(|s| s.weight = 1);
+        self.reweigh();
+    }
+
+    /// Symbol `f` weighs `w[f]` in the order on terms (at least 1), and
+    /// the terms made so far weigh what that gives. For one strategy, on
+    /// its own copy of the store (`crate::order::Settings`).
+    pub fn set_weights(&mut self, w: &[u32]) {
+        self.syms.iter_mut().zip(w).for_each(|(s, &w)| s.weight = w.max(1));
+        self.reweigh();
+    }
+
+    /// The weight of every term in the order on terms, from the weights of
+    /// the symbols.
+    fn reweigh(&mut self) {
         // the arguments of a term were made before it
         for t in 0..self.terms.len() {
-            if let TermNode::App(_, args) = &self.terms[t].node {
-                let kbo = args.iter().fold(1u32, |k, &a| k.saturating_add(self.terms[a as usize].kbo));
+            if let TermNode::App(f, args) = &self.terms[t].node {
+                let w = self.syms[*f as usize].weight;
+                let kbo = args.iter().fold(w, |k, &a| k.saturating_add(self.terms[a as usize].kbo));
                 self.terms[t].kbo = kbo;
             }
         }

@@ -107,7 +107,7 @@ fn prove(mut args: Args) -> ExitCode {
         return processes::run(&args, &name, start).into();
     }
     let mut st = Store::new();
-    st.def_weights = tptp::definition_weights(&statements);
+    st.def_weights = tptp::definition_weights(&statements, &|_, _| 1);
     let mut problem = match Problem::new(name.clone(), statements, sorts, &mut st) {
         Ok(p) => p,
         Err(e) => return reject(&name, e),

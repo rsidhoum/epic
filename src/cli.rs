@@ -67,6 +67,18 @@ Strategies:
                                       on terms, also one that an input
                                       equation defines, which then is
                                       not rewritten away
+                          NAME:kw=arity2
+                                      in the order on terms, a symbol
+                                      weighs 1 + its arity squared;
+                                      kw=rare: rare symbols weigh more,
+                                      1 + log2 of the most occurrences
+                                      of a symbol in the inputs - log2
+                                      of its own; kw=common: frequent
+                                      ones weigh more, 1 + log2 of its
+                                      own
+                          NAME:kwcN   constants weigh N in the order
+                          NAME:kweN   epsilon symbols weigh N in the
+                                      order
                         in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality

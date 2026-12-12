@@ -5,6 +5,7 @@ use crate::clausify::Lit;
 use crate::eres::{self, Eres};
 use crate::hol::Lambda;
 use crate::instgen::{self, InstGen};
+use crate::order;
 use crate::problem::{Problem, Using};
 use crate::refutation::{Config, Pair, Refutation, Stats};
 use crate::sine;
@@ -92,6 +93,9 @@ pub struct Strategy {
     /// Every symbol weighs 1 in the order on terms, also those that an
     /// input equation defines (`nodw`).
     flat_weights: bool,
+    /// The weights of the symbols in the order on terms (`kw=rare`,
+    /// `kwc2`, ...).
+    order: order::Settings,
     /// Leave out the axioms that the selection does not take (`sine`,
     /// `sine15`, `sd2`, `sg5`); without a conjecture, guess the goal
     /// (`gtg`, `gtgp2`, `gtgs3`); leave out the unused definitions
@@ -142,6 +146,7 @@ impl Strategy {
             _ => return None,
         };
         let (mut lambdas, mut noext, mut flat_weights) = (false, false, false);
+        let mut order = order::Settings::default();
         let mut selection = sine::Selection::default();
         // each search reads its own settings
         for s in settings.into_iter().flat_map(|s| s.split(':')) {
@@ -158,6 +163,7 @@ impl Strategy {
                     flat_weights = true;
                     true
                 }
+                _ if order.set(s) => true,
                 _ if selection.set(s) => true,
                 _ => match &mut kind {
                     Kind::InstGen(o) => o.set(s),
@@ -169,7 +175,7 @@ impl Strategy {
                 return None;
             }
         }
-        Some(Strategy { name: name.to_string(), kind, lambdas, noext, flat_weights, selection, time })
+        Some(Strategy { name: name.to_string(), kind, lambdas, noext, flat_weights, order, selection, time })
     }
 
     /// The time after which it stops, if it has one.
@@ -199,7 +205,7 @@ impl Strategy {
             Kind::Eres(o) => ("eres", o.settings()),
         };
         let common = [(self.lambdas, "lam"), (self.noext, "noext"), (self.flat_weights, "nodw")];
-        let common = common.iter().filter(|c| c.0).map(|c| c.1.to_string());
+        let common = common.iter().filter(|c| c.0).map(|c| c.1.to_string()).chain(self.order.settings());
         let all = common.chain(self.selection.settings()).chain(settings);
         let text = std::iter::once(name.to_string()).chain(all).collect::<Vec<_>>().join(":");
         match self.time {
@@ -230,6 +236,7 @@ impl Strategy {
             Kind::InstGen(s) => {
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, s.axioms, self.lambdas, self.noext, self.selection);
+                self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
                 let options = instgen::Options {
                     cheapest_first: s.cheapest_first,
@@ -251,6 +258,7 @@ impl Strategy {
                 let lifted = problem.lift(st)?;
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
+                self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
                 let units = Units::new(r.st, &lifted, r.bot, o, &using);
                 let again: Option<Again<'a, Units>> = o.deepen.then(|| {
@@ -262,6 +270,7 @@ impl Strategy {
                 let lifted = problem.lift(st)?;
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
+                self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
                 let eres = Eres::new(r.st, &lifted, r.bot, o, &using);
                 let again: Option<Again<'a, Eres>> = o.deepen.then(|| {
@@ -460,6 +469,10 @@ mod tests {
             "eres:nodw",
             "unit:neg:nodw",
             "cost:nodw:axioms",
+            "eres:kw=arity2",
+            "unit:kw=rare:kwc1",
+            "fifo:kw=common:kwe3",
+            "eres:nodw:kwc2:kwe4",
             "eres:sos@0.5",
             "fifo@2",
             "unit:neg:q=2far.w/2w@neg/1age@-goal@1.25",

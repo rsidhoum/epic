@@ -417,6 +417,16 @@ weights.p                    Unsatisfiable        --strategies eres:nodw
 weights.p                    Unsatisfiable        --strategies unit:nodw
 weights.p                    Unsatisfiable        --strategies fifo:nodw
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:nodw
+# symbols weigh by a scheme in the order on terms (kw=, kwcN, kweN): with
+# kw=rare, h(a) is the heavier side of the equation of kbo-weights.p, and
+# the goal is rewritten instead of the axiom; a definition keeps a weight
+# that orients it, unless nodw
+kbo-weights.p                Unsatisfiable        --strategies eres:kw=rare
+kbo-weights.p                Unsatisfiable        --strategies unit:kw=rare
+kbo-weights.p                Unsatisfiable        --strategies fifo:kw=common:kwc2:kwe3
+weights.p                    Unsatisfiable        --strategies eres:kw=arity2
+weights.p                    Unsatisfiable        --strategies unit:kw=arity2:nodw
+principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:kw=rare
 # a strategy with a time (NAME@SECONDS) stops after it, and the next one of
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1
