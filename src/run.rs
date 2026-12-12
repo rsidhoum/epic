@@ -66,7 +66,7 @@ struct Answer {
     /// The model of a satisfiable answer.
     model: Option<Checked>,
     /// With `--answers`, after a proof: the tuples of the answer to the
-    /// question, checked, or why there is none.
+    /// conjecture, checked, or why there is none.
     answers: Option<Result<Vec<Vec<TermId>>, &'static str>>,
 }
 

@@ -1,5 +1,5 @@
-//! Answers to a question: the values of the variables of an existential
-//! conjecture, read off the critical formulas of a checked proof, and
+//! Answers to an existential conjecture or a question: the values of its
+//! variables, read off the critical formulas of a checked proof, and
 //! checked again.
 //!
 //! The conjecture `? [X1..Xk] : B` is translated with universal force:
@@ -42,8 +42,8 @@ const SHRINK: usize = 16;
 /// The longest tuple printed, in characters: beyond, no answer.
 const MAX_TEXT: usize = 200;
 
-/// The tuples of a checked answer to the conjecture of the problem, a
-/// question, or why there is none. A constant that no statement has (as
+/// The tuples of a checked answer to the conjecture of the problem, or
+/// why there is none. A constant that no statement has (as
 /// the `bot` of a problem without constants) is replaced by a variable:
 /// the answer holds for any value there.
 pub fn find(r: &mut Refutation, problem: &Problem, proof: &Proof) -> Result<Vec<Vec<TermId>>, &'static str> {
@@ -51,9 +51,6 @@ pub fn find(r: &mut Refutation, problem: &Problem, proof: &Proof) -> Result<Vec<
     let (Some(s), None) = (conjectures.next(), conjectures.next()) else {
         return Err("not one conjecture");
     };
-    if s.role_name != "question" {
-        return Err("the conjecture is not a question");
-    }
     let mut free = Vec::new();
     free_vars(&s.form, &mut Vec::new(), &mut free);
     if s.cnf || !free.is_empty() || !matches!(s.form, PForm::Exists(..)) {

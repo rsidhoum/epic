@@ -366,7 +366,7 @@ pub struct Loader {
     /// The statements of a higher-order problem.
     pub thf: Vec<ThfStatement>,
     /// Read the first-order statements of role `question` as conjectures
-    /// (`--answers`); else they are not supported.
+    /// (with `--answers`); else they are not supported.
     pub questions: bool,
 }
 

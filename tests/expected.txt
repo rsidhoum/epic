@@ -575,3 +575,5 @@ question.p                   Inappropriate        --strategies eres
 question-pair.p              Theorem              --strategies eres --answers
 question-shared.p            Theorem              --strategies eres --answers
 question-any.p               Theorem              --strategies eres --answers
+# --answers also answers an existential conjecture
+drinker.p                    Theorem              --answers

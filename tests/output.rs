@@ -1,4 +1,5 @@
-//! What εpic prints beside the status: the answers to questions.
+//! What εpic prints beside the status: the answers to questions and
+//! existential conjectures.
 
 use std::path::Path;
 use std::process::Command;
@@ -40,7 +41,13 @@ fn answers() {
     // what the epsilon symbols of an answer stand for
     let out = run(&["--answers", "-s", "unit:neg", "--no-proof"], "question.p");
     assert!(out.contains("\n% eps2 = @+[X0] : ~ ~ p(X0)\n"), "{out}");
-    // no answer without a checked proof
+    // the answer to the drinker's conjecture is anyone who does not drink,
+    // whichever strategy proves it
+    let out = run(&["--answers", "--no-proof"], "drinker.p");
+    assert_eq!(answer(&out), Some("% SZS answers Tuple [[eps0]|_] for drinker"), "{out}");
+    assert!(out.contains("\n% eps0 = @+[X0] : ~ d(X0)\n"), "{out}");
+    // no answer without the option, nor without a checked proof
+    assert_eq!(answer(&run(&["-s", "eres"], "drinker.p")), None);
     let out = run(&["--answers", "--no-certify", "-s", "eres", "-v"], "question.p");
     assert_eq!(answer(&out), None, "{out}");
     assert!(out.contains("% no answer: the proof is not checked"), "{out}");
