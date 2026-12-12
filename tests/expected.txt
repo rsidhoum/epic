@@ -227,3 +227,8 @@ nonunit.p                    Unsatisfiable        --strategies eres --shuffle 3
 equality.p                   Theorem              --shuffle 2
 ho-choice.p                  Theorem              --strategies eres:lam --shuffle 5
 guess.p                      Unsatisfiable        --strategies eres:sine:gtgp --shuffle 2
+# unused definitions are left out
+unused.p                     Theorem              --strategies eres:updr
+unused.p                     Theorem              --strategies fifo:updr,cost:updr,unit:updr
+equality.p                   Theorem              --strategies eres:updr
+ho-choice.p                  Theorem              --strategies eres:lam:updr

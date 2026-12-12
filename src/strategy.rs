@@ -86,7 +86,8 @@ pub struct Strategy {
     noext: bool,
     /// Leave out the axioms that the selection does not take (`sine`,
     /// `sine15`, `sd2`, `sg5`); without a conjecture, guess the goal
-    /// (`gtg`, `gtgp2`, `gtgs3`).
+    /// (`gtg`, `gtgp2`, `gtgs3`); leave out the unused definitions
+    /// (`updr`).
     selection: sine::Selection,
 }
 

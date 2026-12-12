@@ -5,6 +5,7 @@ use crate::sine::{Guess, Selection, Symbols, UNREACHED};
 use crate::store::Store;
 use crate::tptp::{self, Loader, Role, Statement};
 use crate::translate::{self, Input, Lifted};
+use crate::unused;
 use std::path::{Path, PathBuf};
 
 pub struct Problem {
@@ -112,7 +113,8 @@ impl Problem {
     /// What a strategy uses of the problem: equality natively (unless
     /// `axioms`); of a higher-order problem the lambda templates if
     /// `lambdas`, and no extensionality if `noext`; only the axioms that
-    /// the selection takes, if any, from the goal it may guess.
+    /// the selection takes, if any, from the goal it may guess; not the
+    /// unused definitions, if `select.unused`.
     pub fn using(
         &self,
         st: &Store,
@@ -127,6 +129,7 @@ impl Problem {
         // epsilon terms, which equality does not see through
         let native = !axioms && !st.per_occurrence && self.statements.iter().any(eq);
         let levels = self.symbols.levels(&sine.unwrap_or_default(), select.guess);
+        let unused = if select.unused { unused::definitions(&self.statements) } else { Vec::new() };
         let left_out = |k: usize| {
             let s = &self.statements[k];
             // (the inequality of distinct objects is no theorem)
@@ -134,6 +137,7 @@ impl Problem {
                 || !lambdas && &*s.file == TEMPLATES
                 || noext && &*s.file == EXTENSIONALITY
                 || sine.is_some() && levels.get(k) == Some(&UNREACHED)
+                || unused.get(k) == Some(&true)
         };
         let all = |i: &Input| i.sources.iter().all(|&k| left_out(k));
         let reached =

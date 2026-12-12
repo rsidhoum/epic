@@ -33,6 +33,7 @@ mod translate;
 mod under;
 mod unify;
 mod unit;
+mod unused;
 mod weights;
 
 use cli::{Args, Command};

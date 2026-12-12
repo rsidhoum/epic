@@ -46,6 +46,8 @@ Strategies:
                           NAME:gtgpN  the same, the last N formulas
                           NAME:gtgsN  the same, those with a function
                                       symbol in at most N formulas
+                          NAME:updr   leave out the definitions of
+                                      predicates used nowhere else
                         in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality

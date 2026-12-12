@@ -26,13 +26,17 @@ use rustc_hash::FxHashMap;
 pub const UNREACHED: u32 = u32::MAX;
 
 /// What the settings of a strategy say of its inputs: the selection, if
-/// any, and the guess of the goal, if any.
+/// any, the guess of the goal, if any, and whether to leave out the unused
+/// definitions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     /// Leave out the axioms that the selection does not reach.
     pub sine: Option<Settings>,
     /// Without a conjecture, take some formulas for the goal.
     pub guess: Option<Guess>,
+    /// Leave out the definitions of predicates used nowhere else (`updr`,
+    /// see `unused`).
+    pub unused: bool,
 }
 
 impl Selection {
@@ -40,7 +44,9 @@ impl Selection {
     /// the selection.
     pub fn set(&mut self, s: &str) -> bool {
         let (mut sine, mut guess) = (self.sine.unwrap_or_default(), self.guess.unwrap_or_default());
-        if sine.set(s) {
+        if s == "updr" {
+            self.unused = true;
+        } else if sine.set(s) {
             self.sine = Some(sine);
         } else if guess.set(s) {
             self.guess = Some(guess);
