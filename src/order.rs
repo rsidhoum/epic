@@ -9,9 +9,9 @@
 //! literal is above the positive literal of the same atom. With native
 //! equality, an equation compares as the multiset of its sides.
 //!
-//! A strategy may weigh its symbols otherwise (`Settings`), in its own
-//! copy of the store. Every weight stays at least 1, the weight of a
-//! variable, so the order stays a simplification order whatever the
+//! A strategy may weigh and order its symbols otherwise (`Settings`), in
+//! its own copy of the store. Every weight stays at least 1, the weight of
+//! a variable, so the order stays a simplification order whatever the
 //! precedence: rewriting by it terminates.
 
 use crate::clausify::Lit;
@@ -39,6 +39,9 @@ fn count_vars(st: &Store, t: TermId, d: i32, cnt: &mut Vec<(u32, i32)>) {
 }
 
 fn prec_gt(st: &Store, f: u32, g: u32) -> bool {
+    if let Some(p) = &st.precedence {
+        return p.key(st, f) > p.key(st, g);
+    }
     let (af, ag) = (st.syms[f as usize].arity, st.syms[g as usize].arity);
     (af, f) > (ag, g)
 }
@@ -188,6 +191,90 @@ enum Scheme {
 const SCHEMES: [(Scheme, &str); 3] =
     [(Scheme::Arity2, "arity2"), (Scheme::Rare, "rare"), (Scheme::Common, "common")];
 
+/// How a strategy orders its symbols before it moves classes of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Base {
+    /// By arity, then in the order they were made (the default).
+    #[default]
+    Arity,
+    /// By arity reversed, then in the order they were made.
+    RevArity,
+    /// The fewer occurrences in the inputs, the greater; then by arity.
+    Rare,
+    /// The more occurrences, the greater; then by arity.
+    Common,
+    /// In the order they were made, which is the order in which the
+    /// translation meets them: the first is the least.
+    Occ,
+    /// The reverse.
+    RevOcc,
+}
+
+const BASES: [(Base, &str); 6] = [
+    (Base::Arity, "arity"),
+    (Base::RevArity, "revarity"),
+    (Base::Rare, "rare"),
+    (Base::Common, "common"),
+    (Base::Occ, "occ"),
+    (Base::RevOcc, "revocc"),
+];
+
+/// A class of symbols that a precedence may move above or below the
+/// others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// The symbols of the goal formulas.
+    Goal,
+    /// The epsilon symbols: those that εpic introduces.
+    Eps,
+    /// The constants of the input.
+    Const,
+}
+
+const CLASSES: [(Class, &str); 3] = [(Class::Goal, "goal"), (Class::Eps, "eps"), (Class::Const, "const")];
+
+/// The classes that a precedence moves, the strongest move first: above
+/// the others (`true`) or below.
+type Moves = [Option<(Class, bool)>; 3];
+
+/// The precedence of a strategy, when it sets one: a key per symbol, the
+/// greater key for the greater symbol. A symbol made after it is above the
+/// others of its classes, in the order of the symbols made after.
+#[derive(Clone)]
+pub struct Precedence {
+    /// The key of every symbol made before it.
+    keys: Vec<u64>,
+    moves: Moves,
+}
+
+impl Precedence {
+    fn key(&self, st: &Store, f: SymId) -> u64 {
+        match self.keys.get(f as usize) {
+            Some(&k) => k,
+            None => classes(st, &self.moves, f, false) << 32 | f as u64,
+        }
+    }
+}
+
+/// Does a move move this class?
+fn moves_class(moves: &Moves, class: Class) -> bool {
+    moves.iter().flatten().any(|m| m.0 == class)
+}
+
+/// One bit per move, the first move highest: 1 if the move puts `f` above
+/// the symbols it does not move. `goal`: is `f` a symbol of the goal?
+fn classes(st: &Store, moves: &Moves, f: SymId, goal: bool) -> u64 {
+    let s = &st.syms[f as usize];
+    moves.iter().flatten().fold(0, |bits, &(class, up)| {
+        let member = match class {
+            Class::Goal => goal,
+            Class::Eps => matches!(s.kind, SymKind::Eps(_)),
+            Class::Const => s.kind == SymKind::Func && s.arity == 0,
+        };
+        bits << 1 | (member == up) as u64
+    })
+}
+
 /// The order on terms of a strategy, as its settings give it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
@@ -198,11 +285,17 @@ pub struct Settings {
     /// The weight of the epsilon symbols (`kweN`), 0 if the scheme gives
     /// it.
     epsilons: u32,
+    /// The precedence (`prec=rare+goal-eps`).
+    base: Base,
+    moves: Moves,
 }
 
 impl Settings {
     /// Read one setting; false if it is not one of the order.
     pub fn set(&mut self, s: &str) -> bool {
+        if let Some(text) = s.strip_prefix("prec=") {
+            return self.set_precedence(text);
+        }
         if let Some(name) = s.strip_prefix("kw=") {
             match SCHEMES.iter().find(|x| x.1 == name) {
                 Some(x) => self.scheme = x.0,
@@ -218,6 +311,40 @@ impl Settings {
         true
     }
 
+    /// Read `BASE+CLASS-CLASS...`: each class once at most.
+    fn set_precedence(&mut self, text: &str) -> bool {
+        let end = text.find(['+', '-']).unwrap_or(text.len());
+        let Some(&(base, _)) = BASES.iter().find(|x| x.1 == &text[..end]) else { return false };
+        let mut moves: Moves = [None; 3];
+        let mut rest = &text[end..];
+        for k in 0..moves.len() {
+            let Some(sign) = rest.chars().next() else { break };
+            rest = &rest[1..];
+            let end = rest.find(['+', '-']).unwrap_or(rest.len());
+            let Some(&(class, _)) = CLASSES.iter().find(|x| x.1 == &rest[..end]) else { return false };
+            if moves_class(&moves, class) {
+                return false;
+            }
+            moves[k] = Some((class, sign == '+'));
+            rest = &rest[end..];
+        }
+        if !rest.is_empty() {
+            return false;
+        }
+        (self.base, self.moves) = (base, moves);
+        true
+    }
+
+    /// Does it set a precedence other than the default?
+    fn has_precedence(&self) -> bool {
+        self.base != Base::Arity || self.moves[0].is_some()
+    }
+
+    /// Does it weigh symbols otherwise than by default?
+    fn has_weights(&self) -> bool {
+        self.scheme != Scheme::One || self.constants > 0 || self.epsilons > 0
+    }
+
     /// The settings that differ from the default, as `set` reads them.
     pub fn settings(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -230,21 +357,72 @@ impl Settings {
         if self.epsilons > 0 {
             out.push(format!("kwe{}", self.epsilons));
         }
+        if self.has_precedence() {
+            let name = |b: Base| BASES.iter().find(|x| x.0 == b).map_or("", |x| x.1);
+            let mut text = format!("prec={}", name(self.base));
+            for &(class, up) in self.moves.iter().flatten() {
+                let c = CLASSES.iter().find(|x| x.0 == class).map_or("", |x| x.1);
+                text.push(if up { '+' } else { '-' });
+                text.push_str(c);
+            }
+            out.push(text);
+        }
         out
     }
 
-    /// Give the symbols of `st`, a strategy's own store, the weights of
-    /// these settings, from the input formulas that the strategy uses.
-    /// With `definitions`, a symbol that an input equation defines weighs
-    /// enough for the definition to rewrite it away, as by default.
-    /// Nothing changes with the default settings. Symbols made later weigh
-    /// 1.
+    /// Give the symbols of `st`, a strategy's own store, the weights and
+    /// the precedence of these settings, from the input formulas that the
+    /// strategy uses. With `definitions`, a symbol that an input equation
+    /// defines weighs enough for the definition to rewrite it away, as by
+    /// default. Nothing changes with the default settings.
     pub fn apply(&self, st: &mut Store, problem: &Problem, using: &Using, definitions: bool) {
-        if self.scheme == Scheme::One && self.constants == 0 && self.epsilons == 0 {
+        if !self.has_weights() && !self.has_precedence() {
             return;
         }
-        let used = problem.inputs.iter().zip(&using.left_out).filter(|x| !x.1).map(|x| x.0.form);
-        let occ = occurrences(st, used);
+        let inputs = |goal: bool| {
+            let used = move |i: usize| !using.left_out[i] && (!goal || using.goal[i]);
+            problem.inputs.iter().enumerate().filter(move |x| used(x.0)).map(|x| x.1.form)
+        };
+        let occ = occurrences(st, inputs(false));
+        if self.has_weights() {
+            self.weigh(st, problem, &occ, definitions);
+        }
+        if self.has_precedence() {
+            let goal = match moves_class(&self.moves, Class::Goal) {
+                true => occurrences(st, inputs(true)),
+                false => Vec::new(),
+            };
+            st.precedence = Some(self.precedence(st, &occ, &goal));
+        }
+    }
+
+    /// The precedence of the symbols of `st`, with `occ` and `goal` their
+    /// occurrences in the inputs and in the goal.
+    fn precedence(&self, st: &Store, occ: &[u64], goal: &[u64]) -> Precedence {
+        let key = |f: usize| {
+            let (a, o, id) = (st.syms[f].arity as u64, occ[f], f as u64);
+            match self.base {
+                Base::Arity => (a, id, 0),
+                Base::RevArity => (u64::MAX - a, id, 0),
+                Base::Rare => (u64::MAX - o, a, id),
+                Base::Common => (o, a, id),
+                Base::Occ => (id, 0, 0),
+                Base::RevOcc => (u64::MAX - id, 0, 0),
+            }
+        };
+        let mut by: Vec<usize> = (0..st.syms.len()).collect();
+        by.sort_unstable_by_key(|&f| key(f));
+        let mut keys = vec![0u64; by.len()];
+        for (rank, &f) in by.iter().enumerate() {
+            let in_goal = goal.get(f).is_some_and(|&n| n > 0);
+            keys[f] = classes(st, &self.moves, f as SymId, in_goal) << 32 | rank as u64;
+        }
+        Precedence { keys, moves: self.moves }
+    }
+
+    /// Give the symbols the weights of these settings; those made later
+    /// weigh 1.
+    fn weigh(&self, st: &mut Store, problem: &Problem, occ: &[u64], definitions: bool) {
         let log = |n: u64| n.max(1).ilog2();
         let most = log(occ.iter().copied().max().unwrap_or(1));
         let mut w: Vec<u32> = st

@@ -93,8 +93,8 @@ pub struct Strategy {
     /// Every symbol weighs 1 in the order on terms, also those that an
     /// input equation defines (`nodw`).
     flat_weights: bool,
-    /// The weights of the symbols in the order on terms (`kw=rare`,
-    /// `kwc2`, ...).
+    /// The weights of the symbols in the order on terms and their
+    /// precedence (`kw=rare`, `kwc2`, `prec=rare+goal`, ...).
     order: order::Settings,
     /// Leave out the axioms that the selection does not take (`sine`,
     /// `sine15`, `sd2`, `sg5`); without a conjecture, guess the goal
@@ -473,6 +473,12 @@ mod tests {
             "unit:kw=rare:kwc1",
             "fifo:kw=common:kwe3",
             "eres:nodw:kwc2:kwe4",
+            "eres:prec=rare",
+            "unit:prec=revarity-eps",
+            "fifo:prec=common+goal",
+            "eres:prec=occ+const-goal+eps:kw=rare",
+            "cost:prec=revocc",
+            "unit:prec=arity+eps",
             "eres:sos@0.5",
             "fifo@2",
             "unit:neg:q=2far.w/2w@neg/1age@-goal@1.25",
@@ -502,6 +508,12 @@ mod tests {
             assert_eq!(Strategy::parse(s).unwrap().canonical(), *s);
         }
         assert_eq!(Strategy::parse("eres:s22:w1000:a1:gtg").unwrap().canonical(), "eres:gtgp1:gtgs1:a1");
+        assert_eq!(Strategy::parse("eres:prec=arity").unwrap().canonical(), "eres");
+        for bad in
+            ["eres:prec=", "eres:prec=rare+", "eres:prec=rare+goal-goal", "eres:prec=+eps", "eres:kwc0"]
+        {
+            assert_eq!(Strategy::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

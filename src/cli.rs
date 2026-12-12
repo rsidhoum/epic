@@ -79,6 +79,21 @@ Strategies:
                           NAME:kwcN   constants weigh N in the order
                           NAME:kweN   epsilon symbols weigh N in the
                                       order
+                          NAME:prec=BASE
+                                      the precedence of the order on
+                                      terms: arity (the default: by
+                                      arity, then in order of
+                                      occurrence), revarity, rare (the
+                                      rarer the greater, by
+                                      occurrences in the inputs),
+                                      common, occ (in order of
+                                      occurrence), revocc; then +CLASS
+                                      puts a class above the others,
+                                      -CLASS below, the first move
+                                      first: goal (the symbols of the
+                                      goal), eps (epsilon symbols),
+                                      const (constants), as in
+                                      prec=rare+goal-eps
                         in higher-order problems also:
                           NAME:lam    try lambda terms of common shapes
                           NAME:noext  no extensionality

@@ -144,6 +144,10 @@ pub struct Store {
     /// equation defines, set before the symbols are made: the definition
     /// then rewrites the symbol away (`crate::tptp::definition_weights`).
     pub def_weights: FxHashMap<(String, u32), u32>,
+    /// The precedence of the symbols in the order on terms, if a strategy
+    /// sets one in its own copy (`crate::order::Settings`); by default,
+    /// by arity, then by id.
+    pub precedence: Option<crate::order::Precedence>,
 }
 
 impl Store {

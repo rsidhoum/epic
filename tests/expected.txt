@@ -427,6 +427,14 @@ kbo-weights.p                Unsatisfiable        --strategies fifo:kw=common:kw
 weights.p                    Unsatisfiable        --strategies eres:kw=arity2
 weights.p                    Unsatisfiable        --strategies unit:kw=arity2:nodw
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:kw=rare
+# the precedence of the order on terms (prec=BASE+CLASS-CLASS): with
+# prec=revocc or prec=arity-goal, f(a) is above g(a) in precedence.p, and
+# the axiom is rewritten instead of the goal
+precedence.p                 Unsatisfiable        --strategies eres:prec=revocc
+precedence.p                 Unsatisfiable        --strategies unit:prec=arity-goal
+precedence.p                 Unsatisfiable        --strategies fifo:prec=rare+eps-const
+drinker.p                    Theorem              --strategies eres:prec=common-eps+goal
+principia.p                  Unsatisfiable        --strategies eres:head:depth:a7:prec=occ+eps
 # a strategy with a time (NAME@SECONDS) stops after it, and the next one of
 # the list takes its thread: eres alone would run out of the 20 s
 principia.p                  GaveUp               --strategies eres@0.3 --cores 1
