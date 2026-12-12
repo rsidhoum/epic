@@ -22,13 +22,19 @@ pub type Defs = FxHashMap<SymId, (Box<[u32]>, FId)>;
 
 /// The clauses of the lifted input formulas, with the definitions of the
 /// atoms they introduce, numbered from `$def{start}` on; also the number
-/// after the last one.
-pub fn clausify_from(st: &mut Store, inputs: &[Lifted], start: usize) -> (Vec<InputClause>, Defs, usize) {
+/// after the last one. A disjunction is named when it would multiply out
+/// to more than `above` clauses (`NAME_ABOVE` unless a strategy says).
+pub fn clausify_from(
+    st: &mut Store,
+    inputs: &[Lifted],
+    start: usize,
+    above: usize,
+) -> (Vec<InputClause>, Defs, usize) {
     let mut defs = start;
     let mut all = Vec::new();
     let mut bodies = Defs::default();
     for l in inputs {
-        let mut cnf = Cnf { st, defs, extra: Vec::new(), bodies: &mut bodies };
+        let mut cnf = Cnf { st, defs, above, extra: Vec::new(), bodies: &mut bodies };
         let mut cs = cnf.clauses(l.lifted, true);
         cs.extend(std::mem::take(&mut cnf.extra));
         defs = cnf.defs;
@@ -109,11 +115,13 @@ pub fn clause_form(st: &mut Store, lits: &[Lit]) -> FId {
 
 /// Clause sets above this size are named by a definition when they would be
 /// multiplied out.
-const NAME_ABOVE: usize = 16;
+pub const NAME_ABOVE: usize = 16;
 
 struct Cnf<'a> {
     st: &'a mut Store,
     defs: usize,
+    /// A product of more clauses than this is named.
+    above: usize,
     /// Definition clauses produced on the way.
     extra: Vec<Vec<Lit>>,
     /// What each definition stands for.
@@ -181,10 +189,10 @@ impl<'a> Cnf<'a> {
             if cs.is_empty() {
                 return vec![]; // a true disjunct
             }
-            if acc.len() * cs.len() > NAME_ABOVE && cs.len() > 1 {
+            if acc.len() * cs.len() > self.above && cs.len() > 1 {
                 cs = vec![vec![self.name(cs)]];
             }
-            if acc.len() * cs.len() > NAME_ABOVE && acc.len() > 1 {
+            if acc.len() * cs.len() > self.above && acc.len() > 1 {
                 acc = vec![vec![self.name(acc)]];
             }
             let mut next = Vec::with_capacity(acc.len() * cs.len());

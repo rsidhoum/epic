@@ -100,7 +100,7 @@ mod select;
 mod subsume;
 mod urr;
 
-use crate::clausify::{Defs, Lit, clause_form, clausify_from, distribute, expand_defs};
+use crate::clausify::{Defs, Lit, NAME_ABOVE, clause_form, clausify_from, distribute, expand_defs};
 use crate::euf::NoLemmas;
 use crate::hol::Lambda;
 use crate::index::dtree::DTree;
@@ -1256,7 +1256,7 @@ impl Eres {
                 }
                 None => {
                     // too many clauses: name subformulas by definitions
-                    let (cs, defs, n) = clausify_from(st, std::slice::from_ref(l), me.ndefs);
+                    let (cs, defs, n) = clausify_from(st, std::slice::from_ref(l), me.ndefs, NAME_ABOVE);
                     me.ndefs = n;
                     me.defs.extend(defs);
                     for c in cs {
