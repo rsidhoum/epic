@@ -6,8 +6,9 @@
 //! ties) and maybe a class of clauses, the only ones it takes. In one round
 //! the first queue is asked its number of picks in a row, then the second,
 //! and so on; a queue with nothing left passes its turn to the next pick.
-//! The orders that `eres` and `unit` always had are plans (`Plan::eres`,
-//! `Plan::unit`).
+//! With `random`, the queue of each pick is drawn instead, each with the
+//! odds of its picks in a round. The orders that `eres` and `unit` always
+//! had are plans (`Plan::eres`, `Plan::unit`).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -71,6 +72,9 @@ pub enum Crit {
     MaxLit,
     /// The occurrences of symbols that no goal clause has.
     Far,
+    /// A number drawn from the seed of the plan and the number of the
+    /// clause: a random order, the same in every run with that seed.
+    Rnd,
     /// 0 for the clauses of the class, 1 for the others: the class first.
     Is(Class),
 }
@@ -87,6 +91,7 @@ impl Crit {
             "vars" => Some(Crit::Vars),
             "maxlit" => Some(Crit::MaxLit),
             "far" => Some(Crit::Far),
+            "rnd" => Some(Crit::Rnd),
             _ => Class::named(name).map(Crit::Is),
         }
     }
@@ -127,13 +132,18 @@ impl QueueSpec {
 pub struct Plan {
     pub queues: [QueueSpec; MAX_QUEUES],
     pub len: u8,
+    /// The seed of the criterion `rnd` and of the draws of `random`.
+    pub seed: u32,
+    /// The queue of each pick is drawn, each with the odds of its picks in
+    /// a round, instead of the queues taking turns.
+    pub random: bool,
 }
 
 impl Plan {
     fn new(queues: &[QueueSpec]) -> Plan {
         let mut q = [QueueSpec::new(0, &[(Crit::Age, false)], None); MAX_QUEUES];
         q[..queues.len()].copy_from_slice(queues);
-        Plan { queues: q, len: queues.len() as u8 }
+        Plan { queues: q, len: queues.len() as u8, seed: 0, random: false }
     }
 
     pub fn queues(&self) -> &[QueueSpec] {
@@ -228,8 +238,22 @@ pub struct Features {
     pub goal: bool,
 }
 
+/// Mixes the bits of `x` (the output function of splitmix64).
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The next number of the generator of state `s` (splitmix64).
+fn draw(s: &mut u64) -> u64 {
+    *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    mix(*s)
+}
+
 impl Features {
-    fn value(&self, c: Crit) -> u32 {
+    /// The value of criterion `c`; `seed` is that of the plan.
+    fn value(&self, c: Crit, seed: u32) -> u32 {
         match c {
             Crit::Age => self.id,
             Crit::W => self.w,
@@ -240,6 +264,7 @@ impl Features {
             Crit::Vars => self.vars,
             Crit::MaxLit => self.maxlit,
             Crit::Far => self.far,
+            Crit::Rnd => (draw(&mut ((seed as u64) << 32 | self.id as u64)) >> 32) as u32,
             Crit::Is(class) => !self.is(class) as u32,
         }
     }
@@ -277,8 +302,11 @@ impl Heap {
         }
     }
 
-    fn push(&mut self, q: &QueueSpec, f: &Features) {
-        let value = |(c, largest): (Crit, bool)| if largest { u32::MAX - f.value(c) } else { f.value(c) };
+    fn push(&mut self, q: &QueueSpec, f: &Features, seed: u32) {
+        let value = |(c, largest): (Crit, bool)| {
+            let v = f.value(c, seed);
+            if largest { u32::MAX - v } else { v }
+        };
         match self {
             Heap::Fifo(l) => l.push_back(f.id),
             Heap::One(h) => h.push(Reverse((value(q.order[0]), f.id))),
@@ -309,13 +337,15 @@ pub struct Queues {
     total: u64,
     /// Picks made so far.
     picks: u64,
+    /// With `random`, the state of the generator that draws the queues.
+    draws: u64,
 }
 
 impl Queues {
     pub fn new(plan: Plan) -> Self {
         let heaps = plan.queues().iter().map(Heap::new).collect();
         let total = plan.queues().iter().map(|q| q.picks as u64).sum();
-        Queues { plan, heaps, total, picks: 0 }
+        Queues { plan, heaps, total, picks: 0, draws: mix(plan.seed as u64) }
     }
 
     /// Does a queue order by `c`?
@@ -329,7 +359,7 @@ impl Queues {
         let mut taken = false;
         for (q, h) in self.plan.queues().iter().zip(&mut self.heaps) {
             if q.picks > 0 && q.takes(f) {
-                h.push(q, f);
+                h.push(q, f, self.plan.seed);
                 taken = true;
             }
         }
@@ -337,9 +367,13 @@ impl Queues {
     }
 
     /// The next clause for which `live` holds (entries for which it fails
-    /// are dropped): from the queue whose turn it is or, when it has none
-    /// left, from the queue of the next pick, and so on for one round.
+    /// are dropped): from the queue whose turn it is (or that is drawn)
+    /// or, when it has none left, from the queue of the next pick, and so
+    /// on for one round.
     pub fn pick(&mut self, mut live: impl FnMut(u32) -> bool) -> Option<u32> {
+        if self.plan.random {
+            self.picks = draw(&mut self.draws) % self.total;
+        }
         let mut left = self.total;
         while left > 0 {
             let (q, rest) = self.queue_of(self.picks % self.total);
@@ -422,6 +456,10 @@ mod tests {
         assert_eq!(Plan::parse("4w/1age"), Some(Plan::unit(4)));
         assert_eq!(Plan::parse("0w/1age"), Some(Plan::unit(0)));
         assert!(Plan::parse("2depth.w/3w").unwrap().uses(Crit::Depth));
+        assert_eq!(
+            Plan::parse("1age/3goal.rnd").unwrap().queues()[1].order(),
+            [(Crit::Is(Class::Goal), false), (Crit::Rnd, false)]
+        );
         assert!(!Plan::unit(4).uses(Crit::Depth));
     }
 
@@ -518,6 +556,32 @@ mod tests {
             q.push(&Features { id: id as u32, maxlit, lits, ..Features::default() });
         }
         assert_eq!(picks(&mut q, 4), [3, 2, 0, 1]);
+    }
+
+    #[test]
+    fn the_seed_gives_the_random_order() {
+        let order = |plan: &str, seed, random| {
+            let plan = Plan { seed, random, ..Plan::parse(plan).unwrap() };
+            let mut q = Queues::new(plan);
+            for id in 0..40 {
+                q.push(&clause(id, id % 7, 0, id % 3 == 0));
+            }
+            let mut seen = std::collections::HashSet::new();
+            (0..40).filter_map(|_| q.pick(|c| seen.insert(c))).collect::<Vec<u32>>()
+        };
+        for (plan, random) in [("1rnd", false), ("1age/2w@neg/2w@-neg", true), ("1rnd/1age", true)] {
+            assert_eq!(order(plan, 7, random), order(plan, 7, random));
+            assert_ne!(order(plan, 7, random), order(plan, 8, random));
+            assert_eq!(order(plan, 7, random).len(), 40);
+        }
+        // the queues are drawn with the odds of their picks: of 4000 picks
+        // from two queues that never run out, about 4 in 5 from the first
+        let mut q = Queues::new(Plan { random: true, ..Plan::parse("4w@neg/1w@-neg").unwrap() });
+        for id in 0..8000 {
+            q.push(&clause(id, 0, 0, id % 2 == 0));
+        }
+        let neg = (0..4000).filter(|_| q.pick(|_| true).unwrap().is_multiple_of(2)).count();
+        assert!((3000..3400).contains(&neg), "{neg}");
     }
 
     #[test]

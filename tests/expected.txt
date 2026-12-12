@@ -200,6 +200,12 @@ queues.p                     Unsatisfiable        --strategies eres:sost
 planning.p                   Unsatisfiable        --strategies eres:nosel:sos
 ho-induction.p               Theorem              --strategies eres:pattern:sos
 nonunit.p                    GaveUp               --strategies eres:sost
+# random order (rnd) and queues drawn at random (rq): the seed gives the
+# order, the same in every run (cd.p: 32 given for 13 with eres)
+cd.p                         Unsatisfiable        --strategies eres:seed7:q=1age/4rnd
+planning.p                   Unsatisfiable        --strategies eres:wait:rq:seed5
+cd.p                         Unsatisfiable        --strategies unit:seed3:q=1rnd/3w
+group.p                      Unsatisfiable        --strategies unit:rq:seed1
 # set of support in unit: with unit:neg it chains backward from the goal;
 # plain unit never uses the goal before the last step
 goal.p                       Theorem              --strategies unit:neg:sos

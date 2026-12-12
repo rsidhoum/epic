@@ -173,6 +173,9 @@ unit:q=PLAN queues of facts, as eres:q=, in place of
             facts
 unit:fwN    the weight w of the queues, as eres:fwN;
             also unit:vwN ewN pmN mlN cmN nwcN
+unit:seedN  the seed of rnd and rq, as eres:seedN
+unit:rq     the queue of each pick is drawn, as
+            eres:rq
 unit:neg    derive negative facts too
 unit:sos    set of support, as eres:sos, for the
             unit-resulting steps (not superposition);
@@ -194,6 +197,10 @@ pub struct Options {
     pub axioms: bool,
     /// The queues of facts, if set: in place of `ratio`.
     pub plan: Option<Plan>,
+    /// The seed of the criterion `rnd` of the queues and of `rq`.
+    pub seed: u32,
+    /// The queue of each pick is drawn at random (`Plan::random`).
+    pub rq: bool,
     /// The parameters of the weight `w` of the queues.
     pub weights: Weights,
     /// Set of support: only the unit-resulting steps that use a fact or
@@ -210,6 +217,8 @@ impl Default for Options {
             negative: false,
             axioms: false,
             plan: None,
+            seed: 0,
+            rq: false,
             weights: Weights::default(),
             sos: false,
         }
@@ -235,6 +244,8 @@ impl Options {
             ("neg", None) => self.negative = true,
             ("axioms", None) => self.axioms = true,
             ("sos", None) => self.sos = true,
+            ("seed", Some(n)) => self.seed = n,
+            ("rq", None) => self.rq = true,
             ("w", Some(n)) => self.max_weight = n,
             ("r", Some(n)) if self.plan.is_none() => self.ratio = Some(n as usize),
             ("v", Some(n)) => self.max_vars = n,
@@ -245,7 +256,8 @@ impl Options {
 
     /// The queues of facts.
     pub fn plan(&self) -> Plan {
-        self.plan.unwrap_or(Plan::unit(self.ratio.unwrap_or(4)))
+        let plan = self.plan.unwrap_or(Plan::unit(self.ratio.unwrap_or(4)));
+        Plan { seed: self.seed, random: self.rq, ..plan }
     }
 }
 

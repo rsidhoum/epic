@@ -100,6 +100,13 @@ mod tests {
     }
 
     #[test]
+    fn the_seed_goes_to_the_plan() {
+        let p = options("seed3:rq:q=1rnd/3w").unwrap().plan();
+        assert_eq!((p.seed, p.random), (3, true));
+        assert_eq!(options("r8:seed5").unwrap().plan(), Plan { seed: 5, ..Plan::unit(8) });
+    }
+
+    #[test]
     fn a_plan_replaces_the_ratio() {
         assert_eq!(options("neg").unwrap().plan(), Plan::unit(4));
         assert_eq!(options("w32:r8").unwrap().plan(), Plan::unit(8));

@@ -272,11 +272,14 @@ eres:q=PLAN queues of given clauses, in place of aN
             (symbols, whatever fw..nwc) depth lits
             plits (positive literals) vars maxlit
             (heaviest literal) far (symbols that no
-            goal clause has), or a class: 0 in it,
-            1 out. Classes: neg pos (no positive,
-            no negative literal) unit ground horn
-            goal (descends from the negated
-            conjecture)
+            goal clause has) rnd (random, by seedN),
+            or a class: 0 in it, 1 out. Classes:
+            neg pos (no positive, no negative
+            literal) unit ground horn goal
+            (descends from the negated conjecture)
+eres:seedN  the seed of rnd and rq (0)
+eres:rq     the queue of each pick is drawn at
+            random, with the odds of its picks
 eres:fwN    in the weight w of the queues, function
             and predicate symbols weigh N (1)
 eres:vwN    variables weigh N in w (1)
@@ -353,6 +356,10 @@ pub struct Options {
     pub depth: bool,
     /// The queues of given clauses, if set: in place of `age` and `depth`.
     pub plan: Option<Plan>,
+    /// The seed of the criterion `rnd` of the queues and of `rq`.
+    pub seed: u32,
+    /// The queue of each pick is drawn at random (`Plan::random`).
+    pub rq: bool,
     /// The input clauses (but the definitions of a higher-order problem)
     /// wait in the queues, instead of being given before any other, as in
     /// Vampire and E.
@@ -406,6 +413,8 @@ impl Default for Options {
             age: None,
             depth: false,
             plan: None,
+            seed: 0,
+            rq: false,
             wait: false,
             weights: Weights::default(),
             sos: Sos::Off,
@@ -446,6 +455,8 @@ impl Options {
             ("pattern", None) => self.pattern = true,
             ("axioms", None) => self.axioms = true,
             ("wait", None) => self.wait = true,
+            ("seed", Some(n)) => self.seed = n,
+            ("rq", None) => self.rq = true,
             ("sos", None) => self.sos = Sos::On,
             ("sost", None) => self.sos = Sos::Total,
             ("fsr", None) => self.fsr = true,
@@ -462,7 +473,8 @@ impl Options {
 
     /// The queues of given clauses.
     pub fn plan(&self) -> Plan {
-        self.plan.unwrap_or(Plan::eres(self.age.unwrap_or(1), self.depth))
+        let plan = self.plan.unwrap_or(Plan::eres(self.age.unwrap_or(1), self.depth));
+        Plan { seed: self.seed, random: self.rq, ..plan }
     }
 }
 

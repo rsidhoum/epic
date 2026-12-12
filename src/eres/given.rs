@@ -126,6 +126,15 @@ mod tests {
     }
 
     #[test]
+    fn the_seed_goes_to_the_plan() {
+        let p = options("q=1age/4rnd:seed7:rq").unwrap().plan();
+        assert_eq!((p.seed, p.random), (7, true));
+        let p = options("seed3:a2").unwrap().plan();
+        assert_eq!(p, Plan { seed: 3, ..Plan::eres(2, false) });
+        assert!(options("seed").is_none());
+    }
+
+    #[test]
     fn support_is_read() {
         assert_eq!(options("nosel").unwrap().sos, Sos::Off);
         assert_eq!(options("sos:nosel").unwrap().sos, Sos::On);
