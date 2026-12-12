@@ -53,6 +53,7 @@ use crate::index::dtree::DTree;
 use crate::index::fingerprint::{Index, fingerprint};
 use crate::index::pdtree::PDTree;
 use crate::problem::Using;
+use crate::queues::{Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{closed_values, tidy};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -65,8 +66,7 @@ use abstraction::Abstraction;
 use beta::Beta;
 use equality::{Equality, Simplified};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 const NONE: u32 = u32::MAX;
@@ -280,12 +280,8 @@ pub struct Eres {
     /// Active unit clauses, for unit deletion.
     units: FxHashMap<(SymId, bool), DTree>,
     inputs_left: VecDeque<u32>,
-    fifo: VecDeque<u32>,
-    /// With `depth`, the oldest clause is the shallowest, then the lightest.
-    shallow: BinaryHeap<Reverse<(u32, u32, u32)>>,
-    neg: BinaryHeap<Reverse<(u32, u32)>>,
-    other: BinaryHeap<Reverse<(u32, u32)>>,
-    picks: u64,
+    /// The kept clauses that wait to be given (`given.rs`).
+    queues: Queues,
     opts: Options,
     bot: TermId,
     u: Unifier,
@@ -388,11 +384,7 @@ impl Eres {
             queries: FxHashMap::default(),
             units: FxHashMap::default(),
             inputs_left: VecDeque::new(),
-            fifo: VecDeque::new(),
-            shallow: BinaryHeap::new(),
-            neg: BinaryHeap::new(),
-            other: BinaryHeap::new(),
-            picks: 0,
+            queues: Queues::new(Plan::eres(opts.age, opts.depth)),
             opts,
             bot,
             u: Unifier::default(),
@@ -814,7 +806,7 @@ impl Eres {
         );
         self.clauses[id as usize].guesses = guesses;
         self.clauses[id as usize].depth = depth;
-        self.enqueue(id);
+        self.enqueue(id, GUESS_COST * guesses);
         self.stats.kept += 1;
     }
 

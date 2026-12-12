@@ -1,0 +1,308 @@
+//! The queues of the clauses that wait to be given in `eres`.
+//!
+//! A *plan* is a list of queues. Each has a number of picks, an order (one
+//! to three criteria compared in turn, the number of the clause breaking
+//! ties) and maybe a class of clauses, the only ones it takes. In one round
+//! the first queue is asked its number of picks in a row, then the second,
+//! and so on; a queue with nothing left passes its turn to the next pick.
+//! The order that `eres` always had is a plan (`Plan::eres`).
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
+
+/// The most queues in a plan.
+pub const MAX_QUEUES: usize = 6;
+/// The most criteria in the order of a queue.
+pub const MAX_CRITS: usize = 3;
+
+/// A class of clauses, to which a queue may be restricted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Without a positive literal.
+    Neg,
+}
+
+/// A criterion of the order of a queue: the smallest value comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Crit {
+    /// The number of the clause: the oldest first.
+    Age,
+    /// The weight.
+    W,
+    /// Inference steps from the input on the longest path of the
+    /// derivation.
+    Depth,
+}
+
+/// One queue of a plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueSpec {
+    /// Picks in a round; 0: the queue is not used.
+    pub picks: u32,
+    /// The criteria compared in turn, each with "largest first".
+    pub order: [(Crit, bool); MAX_CRITS],
+    pub crits: u8,
+    /// Only the clauses of the class enter it, or with `true` only the
+    /// others.
+    pub only: Option<(Class, bool)>,
+}
+
+impl QueueSpec {
+    fn new(picks: u32, order: &[(Crit, bool)], only: Option<(Class, bool)>) -> Self {
+        let mut o = [(Crit::Age, false); MAX_CRITS];
+        o[..order.len()].copy_from_slice(order);
+        QueueSpec { picks, order: o, crits: order.len() as u8, only }
+    }
+
+    fn order(&self) -> &[(Crit, bool)] {
+        &self.order[..self.crits as usize]
+    }
+
+    fn takes(&self, f: &Features) -> bool {
+        self.only.is_none_or(|(class, others)| f.is(class) != others)
+    }
+}
+
+/// A list of queues. Of fixed size, so that the options of a search stay
+/// `Copy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub queues: [QueueSpec; MAX_QUEUES],
+    pub len: u8,
+}
+
+impl Plan {
+    fn new(queues: &[QueueSpec]) -> Plan {
+        let mut q = [QueueSpec::new(0, &[(Crit::Age, false)], None); MAX_QUEUES];
+        q[..queues.len()].copy_from_slice(queues);
+        Plan { queues: q, len: queues.len() as u8 }
+    }
+
+    pub fn queues(&self) -> &[QueueSpec] {
+        &self.queues[..self.len as usize]
+    }
+
+    /// The order of `eres:aN`: of every nine picks, `age` by age (with
+    /// `depth`: by depth, then weight), the others by weight, half of them
+    /// (rounded up) among the clauses without a positive literal and half
+    /// among the others.
+    pub fn eres(age: u64, depth: bool) -> Plan {
+        let age = age.min(9) as u32;
+        let first: &[(Crit, bool)] =
+            if depth { &[(Crit::Depth, false), (Crit::W, false)] } else { &[(Crit::Age, false)] };
+        let neg = (9 - age).div_ceil(2);
+        Plan::new(&[
+            QueueSpec::new(age, first, None),
+            QueueSpec::new(neg, &[(Crit::W, false)], Some((Class::Neg, false))),
+            QueueSpec::new(9 - age - neg, &[(Crit::W, false)], Some((Class::Neg, true))),
+        ])
+    }
+}
+
+/// What the queues know of a clause.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Features {
+    /// Its number: clauses are numbered in the order they are made, and
+    /// pushed in that order.
+    pub id: u32,
+    pub w: u32,
+    pub depth: u32,
+    /// It has no positive literal.
+    pub neg: bool,
+}
+
+impl Features {
+    fn value(&self, c: Crit) -> u32 {
+        match c {
+            Crit::Age => self.id,
+            Crit::W => self.w,
+            Crit::Depth => self.depth,
+        }
+    }
+
+    fn is(&self, c: Class) -> bool {
+        match c {
+            Class::Neg => self.neg,
+        }
+    }
+}
+
+type Key = [u32; MAX_CRITS];
+
+/// A queue ordered by age is a list, since clauses come in the order of
+/// their numbers; one with one criterion is a heap of (value, number)
+/// pairs; one with more, a heap of keys. So the usual plans use no more
+/// memory than separate containers did (`unit` keeps millions of recipes).
+enum Heap {
+    Fifo(VecDeque<u32>),
+    One(BinaryHeap<Reverse<(u32, u32)>>),
+    Many(BinaryHeap<Reverse<(Key, u32)>>),
+}
+
+impl Heap {
+    fn new(q: &QueueSpec) -> Heap {
+        match q.order() {
+            [(Crit::Age, false), ..] => Heap::Fifo(VecDeque::new()),
+            [_] => Heap::One(BinaryHeap::new()),
+            _ => Heap::Many(BinaryHeap::new()),
+        }
+    }
+
+    fn push(&mut self, q: &QueueSpec, f: &Features) {
+        let value = |(c, largest): (Crit, bool)| if largest { u32::MAX - f.value(c) } else { f.value(c) };
+        match self {
+            Heap::Fifo(l) => l.push_back(f.id),
+            Heap::One(h) => h.push(Reverse((value(q.order[0]), f.id))),
+            Heap::Many(h) => {
+                let mut key = [0; MAX_CRITS];
+                for (k, &c) in key.iter_mut().zip(q.order()) {
+                    *k = value(c);
+                }
+                h.push(Reverse((key, f.id)));
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<u32> {
+        match self {
+            Heap::Fifo(l) => l.pop_front(),
+            Heap::One(h) => h.pop().map(|Reverse((_, id))| id),
+            Heap::Many(h) => h.pop().map(|Reverse((_, id))| id),
+        }
+    }
+}
+
+/// The queues of a plan, filled.
+pub struct Queues {
+    plan: Plan,
+    heaps: Vec<Heap>,
+    /// Picks of one round: the sum of those of the queues.
+    total: u64,
+    /// Picks made so far.
+    picks: u64,
+}
+
+impl Queues {
+    pub fn new(plan: Plan) -> Self {
+        let heaps = plan.queues().iter().map(Heap::new).collect();
+        let total = plan.queues().iter().map(|q| q.picks as u64).sum();
+        Queues { plan, heaps, total, picks: 0 }
+    }
+
+    /// Put a clause into every used queue that takes it; false if none
+    /// does (then it is never given).
+    pub fn push(&mut self, f: &Features) -> bool {
+        let mut taken = false;
+        for (q, h) in self.plan.queues().iter().zip(&mut self.heaps) {
+            if q.picks > 0 && q.takes(f) {
+                h.push(q, f);
+                taken = true;
+            }
+        }
+        taken
+    }
+
+    /// The next clause for which `live` holds (entries for which it fails
+    /// are dropped): from the queue whose turn it is or, when it has none
+    /// left, from the queue of the next pick, and so on for one round.
+    pub fn pick(&mut self, mut live: impl FnMut(u32) -> bool) -> Option<u32> {
+        let mut left = self.total;
+        while left > 0 {
+            let (q, rest) = self.queue_of(self.picks % self.total);
+            self.picks += 1;
+            left -= 1;
+            while let Some(c) = self.heaps[q].pop() {
+                if live(c) {
+                    return Some(c);
+                }
+            }
+            // its other picks of this round pass their turn too
+            let skip = (rest - 1).min(left);
+            self.picks += skip;
+            left -= skip;
+        }
+        None
+    }
+
+    /// The queue of pick `part` of a round, and its picks from there to the
+    /// end of its turn.
+    fn queue_of(&self, mut part: u64) -> (usize, u64) {
+        for (i, q) in self.plan.queues().iter().enumerate() {
+            if part < q.picks as u64 {
+                return (i, q.picks as u64 - part);
+            }
+            part -= q.picks as u64;
+        }
+        unreachable!("a pick of a round is in one of its queues")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clause(id: u32, w: u32, depth: u32, neg: bool) -> Features {
+        Features { id, w, depth, neg }
+    }
+
+    fn picks(q: &mut Queues, n: usize) -> Vec<u32> {
+        (0..n).map_while(|_| q.pick(|_| true)).collect()
+    }
+
+    #[test]
+    fn eres_plans_take_nine_picks() {
+        for age in 0..=9 {
+            let p = Plan::eres(age, false);
+            assert_eq!(p.queues().iter().map(|q| q.picks).sum::<u32>(), 9);
+            assert_eq!(p.queues()[0].picks as u64, age);
+        }
+        assert_eq!(Plan::eres(2, false).queues()[1].picks, 4);
+        assert_eq!(Plan::eres(2, false).queues()[2].picks, 3);
+    }
+
+    #[test]
+    fn queues_take_turns() {
+        // one oldest, two lightest negative, two lightest others
+        let spec = [
+            QueueSpec::new(1, &[(Crit::Age, false)], None),
+            QueueSpec::new(2, &[(Crit::W, false)], Some((Class::Neg, false))),
+            QueueSpec::new(2, &[(Crit::W, false)], Some((Class::Neg, true))),
+        ];
+        let mut q = Queues::new(Plan::new(&spec));
+        let ws = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+        for (id, &w) in ws.iter().enumerate() {
+            q.push(&clause(id as u32, w, 0, id % 2 == 0));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let order: Vec<u32> = (0..10).filter_map(|_| q.pick(|c| seen.insert(c))).collect();
+        assert_eq!(order, [0, 8, 6, 9, 7, 1, 4, 2, 5, 3]);
+    }
+
+    #[test]
+    fn an_empty_queue_passes_its_turn() {
+        let spec = [
+            QueueSpec::new(2, &[(Crit::W, false)], Some((Class::Neg, false))),
+            QueueSpec::new(1, &[(Crit::Age, false)], Some((Class::Neg, true))),
+        ];
+        let mut q = Queues::new(Plan::new(&spec));
+        for id in 0..3 {
+            q.push(&clause(id, 10 - id, 0, false));
+        }
+        assert_eq!(picks(&mut q, 5), [0, 1, 2]);
+        // the round goes on where it was
+        q.push(&clause(3, 1, 0, true));
+        q.push(&clause(4, 0, 0, false));
+        assert_eq!(picks(&mut q, 5), [3, 4]);
+    }
+
+    #[test]
+    fn several_criteria_and_largest_first() {
+        let spec = [QueueSpec::new(1, &[(Crit::Depth, false), (Crit::W, true)], None)];
+        let mut q = Queues::new(Plan::new(&spec));
+        q.push(&clause(0, 5, 2, false));
+        q.push(&clause(1, 3, 1, false));
+        q.push(&clause(2, 7, 1, false));
+        q.push(&clause(3, 7, 1, false));
+        assert_eq!(picks(&mut q, 4), [2, 3, 1, 0]);
+    }
+}

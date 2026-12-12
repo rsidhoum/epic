@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::subsume::undo;
+use std::cmp::Reverse;
 
 /// How many recent subsumers are tested first.
 const RECENT: usize = 8;

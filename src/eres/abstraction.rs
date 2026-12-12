@@ -376,14 +376,7 @@ impl Eres {
             self.define(st, id, &head);
             // it waits for its turn like a derived clause
             self.inputs_left.pop_back();
-            let x = &self.clauses[id as usize];
-            let w = Reverse((x.weight + GUESS_COST, id));
-            if x.lits.iter().all(|l| !l.1) {
-                self.neg.push(w);
-            } else {
-                self.other.push(w);
-            }
-            self.fifo.push_back(id);
+            self.enqueue(id, GUESS_COST);
         }
         self.stats.lambdas += 1;
         Some(())
