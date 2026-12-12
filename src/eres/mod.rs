@@ -327,6 +327,8 @@ struct Stats {
     /// With `avatar`: the clauses of the solver of the parts that its
     /// refutation uses, whose pairs go to the main SAT problem.
     pub split_core: usize,
+    /// With `avsoft`: calls of that solver under the parts chosen before.
+    pub soft: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -523,6 +525,8 @@ eres:avatar a given clause that falls into parts
             hold, and clauses carry the parts they
             depend on (first order without native
             equality)
+eres:avsoft with avatar: the solver keeps the parts
+            it chose before when it can
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -653,6 +657,9 @@ pub struct Options {
     /// Split given clauses into parts without common variables, which a
     /// second SAT solver chooses, as Vampire's AVATAR.
     pub avatar: bool,
+    /// With `avatar`, that solver keeps the parts it chose before when it
+    /// can (soft assumptions).
+    pub avsoft: bool,
 }
 
 /// The set of support of `eres`.
@@ -710,6 +717,7 @@ impl Default for Options {
             gsi: false,
             probe: false,
             avatar: false,
+            avsoft: false,
         }
     }
 }
@@ -776,6 +784,7 @@ impl Options {
             ("gsi", None) => self.gsi = true,
             ("probe", None) => self.probe = true,
             ("avatar", None) => self.avatar = true,
+            ("avsoft", None) => self.avsoft = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -836,6 +845,7 @@ impl Options {
             (self.gsi, "gsi"),
             (self.probe, "probe"),
             (self.avatar, "avatar"),
+            (self.avsoft, "avsoft"),
         ];
         out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
         let numbers =
@@ -1182,7 +1192,8 @@ impl Eres {
             flr_index: FxHashMap::default(),
             sat_pending: Vec::new(),
             ground: None,
-            avatar: (opts.avatar && !using.native && using.higher.is_none()).then(Avatar::new),
+            avatar: (opts.avatar && !using.native && using.higher.is_none())
+                .then(|| Avatar::new(opts.avsoft)),
             stats: Stats::default(),
         };
         let levels = using.input_levels();

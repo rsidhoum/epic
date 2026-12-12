@@ -86,6 +86,7 @@ global.p                     Unsatisfiable        --strategies eres:gsi
 probe.p                      Unsatisfiable        --strategies eres:probe
 avatar.p                     Unsatisfiable        --strategies eres:avatar
 avatar-ground.p              Unsatisfiable        --strategies eres:avatar
+avatar-soft.p                Unsatisfiable        --strategies eres:avatar:avsoft
 factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel

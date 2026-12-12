@@ -33,7 +33,9 @@
 //! parts it depends on are chosen, and none of its own parts, gets one of
 //! these true in the model (one chosen before, if one is), until nothing
 //! changes. A ground literal is a part of its own; the parts `L` and `~L`
-//! are the two signs of one variable.
+//! are the two signs of one variable. With `avsoft`, the solver looks
+//! first for a model in which the parts chosen before still hold, as
+//! iProver's soft assumptions: fewer clauses are deleted and given again.
 
 use super::*;
 use crate::refutation::{Solver, Terminate, failed, new_solver};
@@ -48,6 +50,8 @@ struct Name {
     closed: Box<[TermId]>,
     /// Is it chosen?
     chosen: bool,
+    /// An empty clause that depends on it came since the last model.
+    blamed: bool,
     /// The clauses that depend on it, since it was chosen.
     users: Vec<u32>,
     /// The splits of clauses that depend on it.
@@ -77,12 +81,14 @@ pub(super) struct Avatar {
     why: Vec<(Vec<Pair>, Vec<u32>)>,
     /// When the search ends.
     end: Option<Instant>,
+    /// With `avsoft`, the parts chosen before are assumed, if they can be.
+    soft: bool,
     /// The solver has clauses that the parts chosen may not satisfy.
     pub(super) dirty: bool,
 }
 
 impl Avatar {
-    pub fn new() -> Self {
+    pub fn new(soft: bool) -> Self {
         Avatar {
             sat: new_solver(None),
             nvars: 0,
@@ -93,6 +99,7 @@ impl Avatar {
             clauses: Vec::new(),
             why: Vec::new(),
             end: None,
+            soft,
             dirty: false,
         }
     }
@@ -114,6 +121,28 @@ impl Avatar {
         self.clauses.push(lits.into_boxed_slice());
         self.why.push((pairs, roots));
         self.dirty = true;
+    }
+
+    /// Solve; with `soft`, first under the names chosen, but those of the
+    /// empty clauses since the last call, and without them if they cannot
+    /// all hold. Were names assumed?
+    fn solve(&mut self) -> (Option<bool>, bool) {
+        if !self.soft {
+            return (self.sat.solve(), false);
+        }
+        let held = self.names.iter().filter(|x| x.chosen && !x.blamed).map(|x| x.lit);
+        let assumed: Vec<i32> = held.collect();
+        for x in &mut self.names {
+            x.blamed = false;
+        }
+        if assumed.is_empty() {
+            return (self.sat.solve(), false);
+        }
+        let r = match self.sat.solve_with(assumed) {
+            Some(false) => self.sat.solve(),
+            r => r,
+        };
+        (r, true)
     }
 
     /// After a satisfiable call: the names to choose, as the module says.
@@ -212,6 +241,9 @@ impl Eres {
         let a = self.avatar.as_mut().expect("only clauses of avatar depend on parts");
         let lits = deps.iter().map(|&d| -a.lit(d)).collect();
         a.add(lits, pairs, roots);
+        for &d in deps {
+            a.names[d as usize].blamed = true;
+        }
         self.stats.conflicts += 1;
     }
 
@@ -299,7 +331,15 @@ impl Eres {
         let x = &mut self.clauses[p as usize];
         (x.dead, x.active, x.goal, x.level, x.depth) = (true, true, goal, level, depth);
         let closed = closed_values(st, &x.own).into_boxed_slice();
-        let name = Name { lit, part: p, closed, chosen: false, users: Vec::new(), assumed_by: Vec::new() };
+        let name = Name {
+            lit,
+            part: p,
+            closed,
+            chosen: false,
+            blamed: false,
+            users: Vec::new(),
+            assumed_by: Vec::new(),
+        };
         self.avatar.as_mut().unwrap().names.push(name);
         k
     }
@@ -312,7 +352,8 @@ impl Eres {
     pub(super) fn choose_parts(&mut self, st: &mut Store) -> Option<Status> {
         let a = self.avatar.as_mut()?;
         self.stats.models += 1;
-        let r = a.sat.solve();
+        let (r, soft) = a.solve();
+        self.stats.soft += soft as usize;
         if r.is_some() {
             a.dirty = false;
         }
