@@ -22,6 +22,14 @@
 //! - 1002, 1003, 1004, 1010: the best literal alone, as 2, 3, 4 and 10
 //!   rank them, positive or not, maximal or not. Not complete: a proof
 //!   may need an inference on a literal that is never selected.
+//! - 11 (lookahead): the negative literal that resolves with the fewest
+//!   literals of the active clauses, the best by the criteria of 3 among
+//!   those; the only maximal literal is a candidate too if it is
+//!   positive. The fewer inferences now, the fewer clauses to wait. The
+//!   count needs the active clauses as they are when the clause is given,
+//!   so these are decided then (`lookahead`), not when it is made.
+//!   Superpositions are not counted.
+//! - 1011: the same among all literals; not complete.
 //!
 //! A negative number (`s-N`) swaps the signs of literals for selection
 //! (`negative`), except those of equations, as in Vampire: positive
@@ -33,11 +41,11 @@ use super::{Eres, lit_weight};
 use crate::clausify::Lit;
 use crate::order::{lit_gt, maximal};
 use crate::store::{Store, TermId, TermNode};
-use crate::under::vars_of;
+use crate::under::{unify_atoms, vars_of};
 use std::cmp::Ordering;
 
 /// The numbers of the selection functions of `eres:sN`.
-pub(super) const SELECTIONS: &[u32] = &[0, 1, 2, 3, 4, 10, 20, 21, 22, 1002, 1003, 1004, 1010];
+pub(super) const SELECTIONS: &[u32] = &[0, 1, 2, 3, 4, 10, 11, 20, 21, 22, 1002, 1003, 1004, 1010, 1011];
 
 /// How many variable occurrences `t` has.
 fn var_occurrences(st: &Store, t: TermId) -> u32 {
@@ -80,18 +88,10 @@ impl Eres {
     /// The literals selected in a new clause by the selection function
     /// (`Options::selection`); empty for none, and when `head` applies.
     pub(super) fn select(&self, st: &Store, lits: &[Lit]) -> Box<[u32]> {
-        // with `head`, a positive literal greater and heavier than every
-        // other one is the only maximal one: the clause resolves on it alone
-        let eq = self.eq_pred();
-        let head = self.opts.head
-            && lits.iter().enumerate().any(|(i, &x)| {
-                x.1 && lits.iter().enumerate().all(|(j, &y)| {
-                    j == i || lit_gt(st, eq, x, y) && lit_weight(st, x.0) > lit_weight(st, y.0)
-                })
-            });
-        if head {
+        if self.headed(st, lits) {
             return Box::new([]);
         }
+        let eq = self.eq_pred();
         let negative: Vec<usize> = (0..lits.len()).filter(|&i| self.negative(st, lits[i])).collect();
         let heaviest = || {
             negative
@@ -107,6 +107,8 @@ impl Eres {
                 .find(|&i| negative.iter().all(|&j| !lit_gt(st, eq, lits[j], lits[i]))),
             2 | 3 | 4 | 10 => self.complete_best(st, lits),
             1002 | 1003 | 1004 | 1010 => self.ranked(st, lits).first().copied(),
+            // decided when the clause is given
+            11 | 1011 => None,
             20 => None,
             21 if (0..lits.len()).filter(|&i| maximal(st, eq, lits, i)).nth(1).is_none() => None,
             _ => heaviest(),
@@ -114,8 +116,86 @@ impl Eres {
         one.map(|i| i as u32).into_iter().collect()
     }
 
+    /// With `head`: is a positive literal greater and heavier than every
+    /// other one? It is then the only maximal one, and the clause resolves
+    /// on it alone.
+    fn headed(&self, st: &Store, lits: &[Lit]) -> bool {
+        let eq = self.eq_pred();
+        self.opts.head
+            && lits.iter().enumerate().any(|(i, &x)| {
+                x.1 && lits.iter().enumerate().all(|(j, &y)| {
+                    j == i || lit_gt(st, eq, x, y) && lit_weight(st, x.0) > lit_weight(st, y.0)
+                })
+            })
+    }
+
+    /// The literal selected in clause `g` by selection 11 or 1011, now
+    /// that it is given: of the candidates, one that resolves with the
+    /// fewest literals of the active clauses, and of those the best by
+    /// `quality` and then `lex`, as Vampire's lookahead selection. The
+    /// candidates of 11 are the negative literals, and the maximal literal
+    /// if it is the only one and positive (nothing when no literal is
+    /// negative); those of 1011 are all literals.
+    pub(super) fn lookahead(&mut self, st: &Store, g: u32) -> Box<[u32]> {
+        let lits = self.clauses[g as usize].lits.clone();
+        if self.headed(st, &lits) {
+            return Box::new([]);
+        }
+        let mut cands: Vec<usize> = (0..lits.len()).collect();
+        if self.opts.selection == 11 {
+            let eq = self.eq_pred();
+            let maximal: Vec<usize> = cands.iter().copied().filter(|&i| maximal(st, eq, &lits, i)).collect();
+            cands.retain(|&i| self.negative(st, lits[i]));
+            if cands.is_empty() {
+                return Box::new([]);
+            }
+            if let [m] = maximal[..]
+                && !self.negative(st, lits[m])
+            {
+                cands.push(m);
+            }
+        }
+        if cands.len() > 1 {
+            self.stats.lookahead += 1;
+            let mut fewest = usize::MAX;
+            let mut counts = Vec::with_capacity(cands.len());
+            for &i in &cands {
+                let n = self.resolvents(st, g, lits[i], fewest);
+                fewest = fewest.min(n);
+                counts.push(n);
+            }
+            let quality: Vec<[u32; 4]> = lits.iter().map(|&l| self.quality(st, l)).collect();
+            let best = (cands.iter().copied().zip(counts))
+                .filter(|&(_, n)| n == fewest)
+                .map(|(i, _)| i)
+                .max_by(|&i, &j| quality[i].cmp(&quality[j]).then_with(|| lex(st, lits[i], lits[j])));
+            cands = best.into_iter().collect();
+        }
+        cands.iter().map(|&i| i as u32).collect()
+    }
+
+    /// How many literals of the active clauses literal `l` of clause `g`
+    /// resolves with: its partners in the index that unify with it.
+    /// Counting stops above `limit`.
+    fn resolvents(&mut self, st: &Store, g: u32, (a, s): Lit, limit: usize) -> usize {
+        let na = self.clauses[g as usize].nvars as usize;
+        let mut n = 0;
+        for (c, j) in self.partners(st, a, !s) {
+            let x = &self.clauses[c as usize];
+            self.u.reset(na, x.nvars as usize);
+            if unify_atoms(st, &mut self.u, a, 0, x.lits[j as usize].0, 1) {
+                n += 1;
+                if n > limit {
+                    break;
+                }
+            }
+        }
+        n
+    }
+
     /// What selection 2, 3, 4 or 10 (and 1002 ...) looks at in a literal,
-    /// criterion after criterion: greater is better.
+    /// criterion after criterion: greater is better. 11 and 1011 break
+    /// ties as 3.
     fn quality(&self, st: &Store, l: Lit) -> [u32; 4] {
         let atom = &st.atoms[l.0 as usize];
         let eq = Some(atom.pred) == self.eq_pred();
@@ -125,7 +205,7 @@ impl Eres {
         let weight = lit_weight(st, l.0);
         match self.opts.selection % 1000 {
             2 => [weight, 0, 0, 0],
-            3 => {
+            3 | 11 => {
                 let mut vars = Vec::new();
                 atom.args.iter().for_each(|&t| vars_of(st, t, &mut vars));
                 [!(eq && l.1) as u32, top, fewest(vars.len()), 0]

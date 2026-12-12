@@ -103,8 +103,9 @@ struct Clause {
     fv: [u8; 32],
     /// The selected literals: the clause infers on them alone. Empty when
     /// none is selected: it infers on its maximal literals. Of a
-    /// definition, the literal it defines; every literal of an input
-    /// clause outside the support with `sost`.
+    /// definition, the literal it defines. Chosen when the clause is made,
+    /// or with lookahead (`eres:s11`) when it is given; every literal of an
+    /// input clause outside the support with `sost`.
     sel: Box<[u32]>,
     /// Does it define its selected literal (see `beta`)?
     definition: bool,
@@ -150,6 +151,9 @@ struct Stats {
     pub factors: usize,
     pub sup_tries: usize,
     pub superpositions: usize,
+    /// Clauses whose selection was decided by counting the partners of
+    /// their candidate literals (`eres:s11`, `eres:s1011`).
+    pub lookahead: usize,
     /// Clauses with literals unfolded by their definitions.
     pub unfolded: usize,
     /// Lambda terms made.
@@ -202,6 +206,12 @@ eres:sN     literal selection N, numbered as in
             10 a negative equation, heavier, negative
             1002, 1003, 1004, 1010: the best literal
                alone, as 2, 3, 4, 10 rank them; not
+               complete
+            11 the negative literal that resolves with
+               the fewest active literals when the
+               clause is given (or the maximal one,
+               if alone and positive), ties as 3
+            1011 the same among all literals; not
                complete
             -N as N, positive literals in place of
                negative ones (not equations);
@@ -701,6 +711,10 @@ impl Eres {
             let (a, s) = lits[0];
             let pred = st.atoms[a as usize].pred;
             self.units.entry((pred, s)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
+        }
+        let c = &self.clauses[g as usize];
+        if self.opts.selection % 1000 == 11 && !c.definition && c.sel.is_empty() {
+            self.clauses[g as usize].sel = self.lookahead(st, g);
         }
         let eq = self.eq_pred();
         let elig = self.eligible(st, g);

@@ -99,6 +99,11 @@ selection-positive.p         Unsatisfiable        --strategies eres:s-22
 selection-positive.p         Unsatisfiable        --strategies eres:s-1
 selection-positive.p         Unsatisfiable        --strategies eres:s-10
 selection-positive.p         Unsatisfiable        --strategies eres:s-1010
+selection-lookahead.p        Unsatisfiable        --strategies eres:s11
+selection-lookahead.p        Unsatisfiable        --strategies eres:s1011
+selection-lookahead.p        Unsatisfiable        --strategies eres:s-11
+selection-lookahead.p        Unsatisfiable        --strategies eres:s-1011
+eps-equality.p               Theorem              --strategies eres:s11
 cd.p                         Unsatisfiable        --strategies unit:neg:w48:r8
 counter.p                    Unsatisfiable        --strategies unit
 counter.p                    Unsatisfiable        --strategies eres
