@@ -87,53 +87,54 @@ pub struct Strategy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    InstGen { cheapest_first: bool, axioms: bool },
+    InstGen(instgen::Settings),
     Unit(unit::Options),
     Eres(eres::Options),
+}
+
+/// A setting of a strategy string as its name and its number: `w48` is
+/// (`w`, 48) and `nosel` is (`nosel`, no number). The number starts at the
+/// first digit.
+pub fn setting(s: &str) -> (&str, Option<u32>) {
+    match s.find(|c: char| c.is_ascii_digit()) {
+        Some(i) => match s[i..].parse() {
+            Ok(n) => (&s[..i], Some(n)),
+            Err(_) => (s, None),
+        },
+        None => (s, None),
+    }
 }
 
 impl Strategy {
     pub fn parse(name: &str) -> Option<Self> {
         let (base, settings) = name.split_once(':').map_or((name, None), |(b, s)| (b, Some(s)));
         let mut kind = match base {
-            "fifo" => Kind::InstGen { cheapest_first: false, axioms: false },
-            "cost" => Kind::InstGen { cheapest_first: true, axioms: false },
+            "fifo" => Kind::InstGen(instgen::Settings { cheapest_first: false, axioms: false }),
+            "cost" => Kind::InstGen(instgen::Settings { cheapest_first: true, axioms: false }),
             "unit" => Kind::Unit(unit::Options::default()),
             "eres" => Kind::Eres(eres::Options::default()),
             _ => return None,
         };
         let (mut lambdas, mut noext) = (false, false);
+        // each search reads its own settings
         for s in settings.into_iter().flat_map(|s| s.split(':')) {
-            if s == "lam" {
-                lambdas = true;
-                continue;
-            }
-            if s == "noext" {
-                noext = true;
-                continue;
-            }
-            let number = s.get(1..).and_then(|n| n.parse::<u32>().ok());
-            match (&mut kind, s.chars().next()?, number) {
-                (Kind::InstGen { axioms, .. }, _, None) if s == "axioms" => *axioms = true,
-                (Kind::Unit(o), _, None) => match s {
-                    "neg" => o.negative = true,
-                    "axioms" => o.axioms = true,
-                    _ => return None,
+            let known = match s {
+                "lam" => {
+                    lambdas = true;
+                    true
+                }
+                "noext" => {
+                    noext = true;
+                    true
+                }
+                _ => match &mut kind {
+                    Kind::InstGen(o) => o.set(s),
+                    Kind::Unit(o) => o.set(s),
+                    Kind::Eres(o) => o.set(s),
                 },
-                (Kind::Unit(o), 'w', Some(n)) => o.max_weight = n,
-                (Kind::Unit(o), 'r', Some(n)) => o.ratio = n as usize,
-                (Kind::Unit(o), 'v', Some(n)) => o.max_vars = n,
-                (Kind::Eres(o), _, None) => match s {
-                    "nosel" => o.select = false,
-                    "head" => o.head = true,
-                    "depth" => o.depth = true,
-                    "pattern" => o.pattern = true,
-                    "axioms" => o.axioms = true,
-                    _ => return None,
-                },
-                (Kind::Eres(o), 'w', Some(n)) => o.max_weight = n,
-                (Kind::Eres(o), 'a', Some(n)) => o.age = (n as u64).min(9),
-                _ => return None,
+            };
+            if !known {
+                return None;
             }
         }
         Some(Strategy { name: name.to_string(), kind, lambdas, noext })
@@ -148,10 +149,10 @@ impl Strategy {
         options: instgen::Options,
     ) -> Option<Box<dyn Search<'a> + 'a>> {
         match self.kind {
-            Kind::InstGen { cheapest_first, axioms } => {
+            Kind::InstGen(s) => {
                 let r = Refutation::new(st, problem, config);
-                let using = problem.using(r.st, axioms, self.lambdas, self.noext);
-                let options = instgen::Options { cheapest_first, ..options };
+                let using = problem.using(r.st, s.axioms, self.lambdas, self.noext);
+                let options = instgen::Options { cheapest_first: s.cheapest_first, ..options };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
             Kind::Unit(o) => {

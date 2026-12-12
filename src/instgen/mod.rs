@@ -73,6 +73,27 @@ pub struct Options {
     pub cheapest_first: bool,
 }
 
+/// What the strategy string sets: `fifo` or `cost`, and their settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// `cost`: see `Options::cheapest_first`.
+    pub cheapest_first: bool,
+    /// Reason about equality with its axioms, not natively.
+    pub axioms: bool,
+}
+
+impl Settings {
+    /// Reads a setting of the strategy string (`axioms`); false if it is
+    /// not one of `fifo` and `cost`.
+    pub fn set(&mut self, s: &str) -> bool {
+        match s {
+            "axioms" => self.axioms = true,
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[derive(Default, Debug)]
 struct Stats {
     scanned: usize,

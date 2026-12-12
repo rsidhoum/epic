@@ -197,6 +197,24 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// Reads a setting of the strategy string (`nosel`, `w48`); false if
+    /// it is not one of `eres`.
+    pub fn set(&mut self, s: &str) -> bool {
+        match crate::strategy::setting(s) {
+            ("nosel", None) => self.select = false,
+            ("head", None) => self.head = true,
+            ("depth", None) => self.depth = true,
+            ("pattern", None) => self.pattern = true,
+            ("axioms", None) => self.axioms = true,
+            ("w", Some(n)) => self.max_weight = n,
+            ("a", Some(n)) => self.age = (n as u64).min(9),
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// An inference queued by `given`.
 #[derive(Clone, Copy)]
 enum Task {

@@ -168,6 +168,22 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// Reads a setting of the strategy string (`neg`, `w48`); false if it
+    /// is not one of `unit`.
+    pub fn set(&mut self, s: &str) -> bool {
+        match crate::strategy::setting(s) {
+            ("neg", None) => self.negative = true,
+            ("axioms", None) => self.axioms = true,
+            ("w", Some(n)) => self.max_weight = n,
+            ("r", Some(n)) => self.ratio = n as usize,
+            ("v", Some(n)) => self.max_vars = n,
+            _ => return false,
+        }
+        true
+    }
+}
+
 pub struct Units {
     rules: Vec<Rule>,
     gvars: Vec<Vec<(u32, TermId)>>,
