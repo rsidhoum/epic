@@ -319,6 +319,7 @@ impl Eres {
         }
         for c in rewritten {
             self.stats.back_rewritten += 1;
+            self.kill_orphans(c);
             let (n, lits) = (self.clauses[c as usize].nvars, self.clauses[c as usize].lits.to_vec());
             let vals = (0..n).map(|j| st.var(j)).collect();
             self.derive(st, lits, vec![(c, vals)], n);

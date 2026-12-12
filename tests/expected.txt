@@ -79,6 +79,7 @@ fsr.p                        Unsatisfiable        --strategies eres:fsr
 condense.p                   Unsatisfiable        --strategies eres:cond
 backsub.p                    Unsatisfiable        --strategies eres:bs
 backcut.p                    Unsatisfiable        --strategies eres:bsr
+orphans.p                    Unsatisfiable        --strategies eres:bsr:orphans
 factor.p                     Unsatisfiable
 unitdel.p                    Unsatisfiable
 planning.p                   Unsatisfiable        --strategies eres:nosel

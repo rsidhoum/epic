@@ -418,12 +418,30 @@ impl Eres {
         for (c, k, vals) in cuts {
             self.clauses[c as usize].dead = true;
             self.stats.back_cut += 1;
+            // before `C` without the literal is derived: not one of them
+            self.kill_orphans(c);
             let n = self.clauses[c as usize].nvars;
             let mut lits = self.clauses[c as usize].lits.to_vec();
             lits.remove(k);
             let mut pv: Vec<Premise> = vec![(c, (0..n).map(|j| st.var(j)).collect()), (g, vals)];
             let n = renumber(st, &mut lits, &mut pv);
             self.derive(st, lits, pv, n);
+        }
+    }
+
+    /// Orphan deletion (`orphans`): active clause `c` was deleted by a
+    /// backward simplification, so the waiting clauses inferred from it go
+    /// too. The clause that replaces it (or subsumes it) infers them again
+    /// if need be. Those already active stay. Deletion only.
+    pub(super) fn kill_orphans(&mut self, c: u32) {
+        let Some(kids) = self.children.remove(&c) else { return };
+        for k in kids {
+            let x = &mut self.clauses[k as usize];
+            if !x.active && !x.dead {
+                x.dead = true;
+                x.active = true; // not to be picked
+                self.stats.orphans += 1;
+            }
         }
     }
 
@@ -482,6 +500,7 @@ impl Eres {
         for c in victims {
             self.clauses[c as usize].dead = true;
             self.stats.back_subsumed += 1;
+            self.kill_orphans(c);
         }
     }
 

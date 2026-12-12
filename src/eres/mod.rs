@@ -54,8 +54,11 @@
 //! that becomes active deletes the active clauses it subsumes. With `bsr`,
 //! backward subsumption resolution: an active clause `C` that a clause `D`
 //! becoming active resolves a literal away from (as `fsr` does) is replaced
-//! by `C` without it, from `C` and `D` at its values. On problems with
-//! equality, superposition and rewriting (`equality`).
+//! by `C` without it, from `C` and `D` at its values. With `orphans`, when
+//! an active clause is deleted so (or rewritten), the waiting clauses
+//! inferred from it are deleted too: what replaces it infers them again if
+//! need be. On problems with equality, superposition and rewriting
+//! (`equality`).
 
 mod abstraction;
 mod beta;
@@ -169,6 +172,9 @@ struct Stats {
     /// Active clauses that a new active clause resolved a literal away
     /// from (`bsr`).
     pub back_cut: usize,
+    /// Waiting clauses deleted with the active clause they were inferred
+    /// from (`orphans`).
+    pub orphans: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -303,6 +309,10 @@ eres:bsr    backward subsumption resolution: a
             clause that becomes active cuts a
             literal from active clauses, as fsr
             does from new ones
+eres:orphans
+            when bs, bsr or rewriting deletes an
+            active clause, the waiting clauses
+            inferred from it go too
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +375,9 @@ pub struct Options {
     /// becoming active resolves a literal away from is replaced by the
     /// clause without it.
     pub bsr: bool,
+    /// Orphan deletion: when backward simplification deletes an active
+    /// clause, the waiting clauses inferred from it go too.
+    pub orphans: bool,
 }
 
 /// The set of support of `eres`.
@@ -400,6 +413,7 @@ impl Default for Options {
             cond: false,
             bs: false,
             bsr: false,
+            orphans: false,
         }
     }
 }
@@ -438,6 +452,7 @@ impl Options {
             ("cond", None) => self.cond = true,
             ("bs", None) => self.bs = true,
             ("bsr", None) => self.bsr = true,
+            ("orphans", None) => self.orphans = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -538,6 +553,9 @@ pub struct Eres {
     /// bit set, and its index.
     mcands: Vec<(u64, u8)>,
     sub_steps: usize,
+    /// With `orphans`, the clauses inferred from each clause (by
+    /// resolution, factoring, superposition), for orphan deletion.
+    children: FxHashMap<u32, Vec<u32>>,
     stats: Stats,
 }
 
@@ -661,6 +679,7 @@ impl Eres {
             mtrail: Vec::new(),
             mcands: Vec::new(),
             sub_steps: 0,
+            children: FxHashMap::default(),
             stats: Stats::default(),
         };
         for (i, l) in lifted.iter().enumerate() {
@@ -1046,7 +1065,14 @@ impl Eres {
                 (p, vals)
             })
             .collect();
+        let first = self.clauses.len() as u32;
         self.derive(st, lits, pv, n0);
+        // the clauses kept (several if it was unfolded) are its children
+        if self.opts.orphans {
+            for &(p, _) in prem {
+                self.children.entry(p).or_default().extend(first..self.clauses.len() as u32);
+            }
+        }
     }
 
     /// A derived clause from its premises at the values of their variables,
