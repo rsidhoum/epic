@@ -43,6 +43,8 @@
 mod abstraction;
 mod beta;
 mod equality;
+mod given;
+mod select;
 mod subsume;
 
 use crate::clausify::{Defs, Lit, clause_form, clausify_from, distribute, expand_defs};
@@ -500,24 +502,7 @@ impl Eres {
         just: Option<Box<[Pair]>>,
     ) -> u32 {
         let weight = clause_weight(st, &lits);
-        // with `head`, a positive literal greater and heavier than every
-        // other one is the only maximal one: the clause resolves on it alone
-        let eq = self.eq_pred();
-        let head = self.opts.head
-            && lits.iter().enumerate().any(|(i, &x)| {
-                x.1 && lits.iter().enumerate().all(|(j, &y)| {
-                    j == i || crate::order::lit_gt(st, eq, x, y) && lit_weight(st, x.0) > lit_weight(st, y.0)
-                })
-            });
-        let sel = if !self.opts.select || head {
-            NONE
-        } else {
-            lits.iter()
-                .enumerate()
-                .filter(|(_, l)| !l.1)
-                .max_by_key(|(_, l)| (!self.flexible(st, l.0), lit_weight(st, l.0)))
-                .map_or(NONE, |(i, _)| i as u32)
-        };
+        let sel = self.select(st, &lits);
         let id = self.clauses.len() as u32;
         let mask = clause_mask(st, &lits);
         let fv = features(st, &lits);
@@ -539,31 +524,6 @@ impl Eres {
             dead: false,
         });
         id
-    }
-
-    fn pick(&mut self) -> Option<u32> {
-        while let Some(c) = self.inputs_left.pop_front() {
-            if !self.clauses[c as usize].active {
-                return Some(c);
-            }
-        }
-        for _ in 0..9 {
-            let part = self.picks % 9;
-            self.picks += 1;
-            let c = if part < self.opts.age && self.opts.depth {
-                pop_live(&self.clauses, |q| q.pop().map(|r| r.0.2), &mut self.shallow)
-            } else if part < self.opts.age {
-                pop_live(&self.clauses, |q| q.pop_front(), &mut self.fifo)
-            } else if part < self.opts.age + (9 - self.opts.age).div_ceil(2) {
-                pop_live(&self.clauses, |q| q.pop().map(|r| r.0.1), &mut self.neg)
-            } else {
-                pop_live(&self.clauses, |q| q.pop().map(|r| r.0.1), &mut self.other)
-            };
-            if c.is_some() {
-                return c;
-            }
-        }
-        None
     }
 
     /// Take clause `g`: make it, index the literals it infers on, and
@@ -604,13 +564,8 @@ impl Eres {
             self.units.entry((pred, s)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
         }
         let sel = self.clauses[g as usize].sel;
-        // the literals it infers on: the selected one, else the maximal ones
         let eq = self.eq_pred();
-        let elig: Vec<usize> = if sel != NONE {
-            vec![sel as usize]
-        } else {
-            (0..lits.len()).filter(|&i| crate::order::maximal(st, eq, &lits, i)).collect()
-        };
+        let elig = self.eligible(st, g);
         self.abstract_given(st, g, &elig);
         if self.clauses[g as usize].definition && sel != NONE {
             self.given_definition(st, g);
@@ -845,7 +800,6 @@ impl Eres {
             self.stats.subsumed += 1;
             return;
         }
-        let negative = lits.iter().all(|l| !l.1);
         let guesses = pv.iter().map(|p| self.clauses[p.0 as usize].guesses).max().unwrap_or(0);
         let guesses = guesses + self.guess as u32;
         let depth = pv.iter().map(|p| self.clauses[p.0 as usize].depth).max().unwrap_or(0) + 1;
@@ -860,17 +814,7 @@ impl Eres {
         );
         self.clauses[id as usize].guesses = guesses;
         self.clauses[id as usize].depth = depth;
-        let w = self.clauses[id as usize].weight + GUESS_COST * guesses;
-        if self.opts.depth {
-            self.shallow.push(Reverse((depth, w, id)));
-        } else {
-            self.fifo.push_back(id);
-        }
-        if negative {
-            self.neg.push(Reverse((w, id)));
-        } else {
-            self.other.push(Reverse((w, id)));
-        }
+        self.enqueue(id);
         self.stats.kept += 1;
     }
 
@@ -995,14 +939,4 @@ impl Eres {
         x.own = own.into_boxed_slice();
         x.just = Some(pairs.into_boxed_slice());
     }
-}
-
-/// The first entry of a queue whose clause is still waiting.
-fn pop_live<Q>(clauses: &[Clause], mut pop: impl FnMut(&mut Q) -> Option<u32>, q: &mut Q) -> Option<u32> {
-    while let Some(c) = pop(q) {
-        if !clauses[c as usize].active {
-            return Some(c);
-        }
-    }
-    None
 }
