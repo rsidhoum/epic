@@ -63,8 +63,9 @@
 //! an active clause is deleted so (or rewritten), the waiting clauses
 //! inferred from it are deleted too: what replaces it infers them again if
 //! need be. With `pure`, the input clauses with a predicate of one sign
-//! only are left out before the search (`crate::prune`). On problems with
-//! equality, superposition and rewriting (`equality`).
+//! only are left out before the search, with `bce` the blocked ones
+//! (`crate::prune`). On problems with equality, superposition and
+//! rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -199,8 +200,9 @@ struct Stats {
     /// from (`orphans`).
     pub orphans: usize,
     /// Input clauses left out before the search: with a pure predicate
-    /// (`pure`).
+    /// (`pure`), blocked (`bce`).
     pub pure: usize,
+    pub blocked: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -229,6 +231,8 @@ struct Stats {
     /// in forward subsumption (and subsumption resolution).
     pub us_make: u64,
     pub us_subsume: u64,
+    /// Time (µs) leaving input clauses out (`pure`, `bce`).
+    pub us_prune: u64,
     /// Full subsumption tests, after the prefilters.
     pub sub_tests: u64,
     /// New clauses of at most `PAIR_MAX` literals subsumed by a unit or
@@ -371,6 +375,10 @@ eres:orphans
 eres:pure   leave out the input clauses with a
             predicate of one sign only in the
             clauses left (not equality)
+eres:bce    leave out the blocked input clauses,
+            those with a literal whose resolvents
+            are all tautologies (not with native
+            equality)
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,6 +471,9 @@ pub struct Options {
     /// Leave out the input clauses with a pure predicate, one that occurs
     /// with one sign only in the clauses left.
     pub pure: bool,
+    /// Leave out the blocked input clauses: those with a literal on which
+    /// every resolvent is a tautology.
+    pub bce: bool,
 }
 
 /// The set of support of `eres`.
@@ -507,6 +518,7 @@ impl Default for Options {
             bsr: false,
             orphans: false,
             pure: false,
+            bce: false,
         }
     }
 }
@@ -555,6 +567,7 @@ impl Options {
             ("bsr", None) => self.bsr = true,
             ("orphans", None) => self.orphans = true,
             ("pure", None) => self.pure = true,
+            ("bce", None) => self.bce = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -881,7 +894,7 @@ impl Eres {
             }
             fixed.resize(me.clauses.len(), using.own[i]);
         }
-        if opts.pure {
+        if opts.pure || opts.bce {
             me.prune(st, &fixed);
         }
         let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);

@@ -4,6 +4,7 @@ use super::Eres;
 use crate::clausify::Lit;
 use crate::prune;
 use crate::store::Store;
+use std::time::Instant;
 
 impl Eres {
     /// Leave out input clauses, as the settings say, before the first
@@ -11,6 +12,7 @@ impl Eres {
     /// input clauses; `fixed[c]`: clause `c` stays (an axiom of εpic's
     /// own), as the definitions do.
     pub(super) fn prune(&mut self, st: &mut Store, fixed: &[bool]) {
+        let t0 = Instant::now();
         let n = fixed.len();
         let fixed: Vec<bool> = (0..n).map(|c| fixed[c] || self.clauses[c].definition).collect();
         let clauses: Vec<&[Lit]> = self.clauses[..n].iter().map(|c| &c.lits[..]).collect();
@@ -18,11 +20,16 @@ impl Eres {
         if self.opts.pure {
             self.stats.pure = prune::pure(st, &clauses, &fixed, &mut out);
         }
+        // equality is not a predicate that a model may flip
+        if self.opts.bce && self.eq.is_none() {
+            self.stats.blocked = prune::blocked(st, &clauses, &fixed, &mut out);
+        }
         for (c, _) in out.iter().enumerate().filter(|x| *x.1) {
             self.clauses[c].dead = true;
             self.clauses[c].active = true; // not to be picked
         }
         let clauses = &self.clauses;
         self.inputs_left.retain(|&c| !clauses[c as usize].dead);
+        self.stats.us_prune = t0.elapsed().as_micros() as u64;
     }
 }

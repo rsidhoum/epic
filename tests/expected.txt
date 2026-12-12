@@ -325,3 +325,11 @@ pure.p                       Unsatisfiable        --strategies unit:neg:pure
 equality.p                   Theorem              --strategies eres:pure
 equality.p                   Theorem              --strategies eres:axioms:pure
 ho-choice.p                  Theorem              --strategies eres:lam:pure
+# blocked clauses; with native equality nothing is left out
+blocked.p                    Unsatisfiable        --strategies eres:bce
+blocked.p                    Unsatisfiable        --strategies eres:nosel:pure:bce
+pelletier/p33.p              Theorem              --strategies eres:bce
+goal.p                       Theorem              --strategies eres:sost:bce
+equality.p                   Theorem              --strategies eres:bce
+equality.p                   Theorem              --strategies eres:axioms:bce
+ho-choice.p                  Theorem              --strategies eres:lam:bce
