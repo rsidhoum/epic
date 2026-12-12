@@ -1,6 +1,6 @@
 //! What εpic prints beside the status: the answers to questions and
 //! existential conjectures, the proof as a graph, the figures of the
-//! proof.
+//! proof; and what it prints instead of searching: the translation.
 
 use std::path::Path;
 use std::process::Command;
@@ -87,4 +87,23 @@ fn proof_line() {
     assert!(matches!(rup, Some(Ok(_))), "{line}");
     // not without -v
     assert!(!run(&["-s", "eres"], "epr.p").contains("% proof: "));
+}
+
+/// --print-translation prints the formulas of the problem and their
+/// translation, as a proof would, and stops: no status, no `$false`.
+/// Each formula is translated, but a ground one without quantifiers,
+/// which is its own translation (the four ground clauses of epr.p).
+#[test]
+fn translation() {
+    for (file, formulas, translated) in [("drinker.p", 1, 1), ("epr.p", 6, 2)] {
+        let out = run(&["--print-translation"], file);
+        let name = file.trim_end_matches(".p");
+        assert!(out.starts_with(&format!("% SZS output start ListOfFOF for {name}\n")), "{out}");
+        assert!(out.ends_with(&format!("% SZS output end ListOfFOF for {name}\n")), "{out}");
+        let leaves = out.lines().filter(|l| l.contains(",file(")).count();
+        assert_eq!(leaves, formulas, "{out}");
+        let steps = out.lines().filter(|l| l.contains("inference(epsilon_translation,")).count();
+        assert_eq!(steps, translated, "{out}");
+        assert!(!out.contains("$false") && !out.contains("SZS status"), "{out}");
+    }
 }

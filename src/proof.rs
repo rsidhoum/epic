@@ -525,28 +525,8 @@ impl<'a> Printer<'a> {
 /// Print the proof between the SZS output lines; with `graph`, then also
 /// as a DOT graph.
 pub fn print(st: &Store, problem: &Problem, proof: &Proof, graph: bool) {
-    let Problem { name, statements: stmts, inputs, .. } = problem;
-    // names the problem does not use
-    let mut syms = symbol_names(st);
-    let eps = fresh_prefix(&["eps", "epsilon", "sK_eps"], &syms);
-    syms.insert(eps.as_str());
-    let tdef = fresh_prefix(&["t", "sT", "epsterm"], &syms);
-    let taken: FxHashSet<&str> = stmts.iter().map(|s| s.name.as_str()).collect();
-    let rname = fresh_prefix(&["f", "e", "epic"], &taken);
-
-    let mut p = Printer {
-        st,
-        eps,
-        tdef,
-        named: FxHashSet::default(),
-        names: FxHashMap::default(),
-        defs: Vec::new(),
-        recs: Vec::new(),
-        choice: FxHashMap::default(),
-        leaves: FxHashMap::default(),
-        first_order: FxHashMap::default(),
-    };
-    p.plan_names(&printed_formulas(st, inputs, proof));
+    let name = &problem.name;
+    let mut p = Printer::new(st, problem, proof);
     let mut negated = Vec::new();
     let premises = p.premises(problem, proof, &mut negated);
     let root = p.add(Rec {
@@ -559,33 +539,13 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof, graph: bool) {
         uses: Uses::default(),
     });
     let order = p.output_order(root, &negated);
-    let mut names: Vec<String> = vec![String::new(); p.recs.len()];
-    let mut count = 0;
-    for &r in &order {
-        names[r] = match &p.recs[r].name {
-            Some(s) => s.clone(),
-            None => {
-                count += 1;
-                format!("{}{}", rname, count)
-            }
-        };
-    }
+    let names = p.record_names(&problem.statements, &order);
     println!("% SZS output start Proof for {}", name);
-    for &r in &order {
-        let rec = &p.recs[r];
-        let source = match &rec.source {
-            Source::Fixed(s) => s.clone(),
-            Source::Inference(rule, info) => {
-                let ps: Vec<&str> = rec.parents.iter().map(|&q| names[q].as_str()).collect();
-                format!("inference({},[{}],[{}])", rule, info, ps.join(","))
-            }
-        };
-        println!("{}({},{},{},{}).", rec.lang, names[r], rec.role, rec.formula, source);
-    }
+    p.print_records(&order, &names);
     println!(
         "% The refutation uses {} of the {} input formulas and {} of the {} critical instances generated.",
         proof.inputs.len(),
-        inputs.len(),
+        problem.inputs.len(),
         proof.core.len(),
         proof.generated
     );
@@ -605,6 +565,44 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof, graph: bool) {
     if graph {
         print_graph(&p.recs, &order, &names);
     }
+}
+
+/// Print the epsilon translation of the problem (`--print-translation`):
+/// the records that a proof with every input formula prints before its
+/// critical formulas. They are the formulas of the problem, the choice
+/// axioms of the epsilon symbols that the translation relies on, and the
+/// translation of each input formula (a ground formula without
+/// quantifiers is its own translation).
+pub fn print_translation(st: &Store, problem: &Problem) {
+    let all = Proof {
+        inputs: (0..problem.inputs.len()).collect(),
+        defined: Vec::new(),
+        core: Vec::new(),
+        lemmas: Vec::new(),
+        generated: 0,
+        clauses: 0,
+        checked: None,
+    };
+    let mut p = Printer::new(st, problem, &all);
+    let mut negated = Vec::new();
+    let premises = p.premises(problem, &all, &mut negated);
+    // a last record, not printed, so that the order has every premise
+    let root = p.add(Rec {
+        lang: "fof",
+        name: None,
+        role: "plain",
+        formula: String::new(),
+        source: Source::Fixed(String::new()),
+        parents: premises,
+        uses: Uses::default(),
+    });
+    let mut order = p.output_order(root, &negated);
+    order.retain(|&r| r != root);
+    let names = p.record_names(&problem.statements, &order);
+    let list = if problem.sorts.is_some() { "ListOfFormulae" } else { "ListOfFOF" };
+    println!("% SZS output start {list} for {}", problem.name);
+    p.print_records(&order, &names);
+    println!("% SZS output end {list} for {}", problem.name);
 }
 
 /// The records of a proof as a DOT graph: a node for each, with its name
@@ -863,7 +861,66 @@ fn printed_formulas(st: &Store, inputs: &[Input], proof: &Proof) -> Vec<(FId, u6
     roots
 }
 
-impl Printer<'_> {
+impl<'a> Printer<'a> {
+    /// A printer for the formulas of a proof, with prefixes for the epsilon
+    /// symbols and the named terms that the problem does not use, and the
+    /// terms to name.
+    fn new(st: &'a Store, problem: &Problem, proof: &Proof) -> Self {
+        let mut syms = symbol_names(st);
+        let eps = fresh_prefix(&["eps", "epsilon", "sK_eps"], &syms);
+        syms.insert(eps.as_str());
+        let tdef = fresh_prefix(&["t", "sT", "epsterm"], &syms);
+        let mut p = Printer {
+            st,
+            eps,
+            tdef,
+            named: FxHashSet::default(),
+            names: FxHashMap::default(),
+            defs: Vec::new(),
+            recs: Vec::new(),
+            choice: FxHashMap::default(),
+            leaves: FxHashMap::default(),
+            first_order: FxHashMap::default(),
+        };
+        p.plan_names(&printed_formulas(st, &problem.inputs, proof));
+        p
+    }
+
+    /// The names of the records in `order`: their own for the formulas of
+    /// the problem, the others numbered with a prefix that none of those
+    /// uses.
+    fn record_names(&self, stmts: &[Statement], order: &[usize]) -> Vec<String> {
+        let taken: FxHashSet<&str> = stmts.iter().map(|s| s.name.as_str()).collect();
+        let rname = fresh_prefix(&["f", "e", "epic"], &taken);
+        let mut names: Vec<String> = vec![String::new(); self.recs.len()];
+        let mut count = 0;
+        for &r in order {
+            names[r] = match &self.recs[r].name {
+                Some(s) => s.clone(),
+                None => {
+                    count += 1;
+                    format!("{}{}", rname, count)
+                }
+            };
+        }
+        names
+    }
+
+    /// Print the records in `order`, one annotated formula each.
+    fn print_records(&self, order: &[usize], names: &[String]) {
+        for &r in order {
+            let rec = &self.recs[r];
+            let source = match &rec.source {
+                Source::Fixed(s) => s.clone(),
+                Source::Inference(rule, info) => {
+                    let ps: Vec<&str> = rec.parents.iter().map(|&q| names[q].as_str()).collect();
+                    format!("inference({},[{}],[{}])", rule, info, ps.join(","))
+                }
+            };
+            println!("{}({},{},{},{}).", rec.lang, names[r], rec.role, rec.formula, source);
+        }
+    }
+
     /// The premises of the propositional refutation: the translated input
     /// formulas and the critical formulas. `negated` gets the negated
     /// conjectures.

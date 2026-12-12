@@ -96,6 +96,17 @@ fn prove(mut args: Args) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if args.print_translation {
+        let mut st = Store::new();
+        st.def_weights = tptp::definition_weights(&statements, &|_, _| 1);
+        return match Problem::new(name.clone(), statements, sorts, &mut st) {
+            Ok(problem) => {
+                proof::print_translation(&st, &problem);
+                ExitCode::SUCCESS
+            }
+            Err(e) => reject(&name, e),
+        };
+    }
     let features = features::Features::new(&statements, sorts.is_some());
     let class = features.class();
     let rule = args.choose(&class).to_string();

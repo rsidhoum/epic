@@ -596,3 +596,6 @@ cax-core.p                   Theorem              --strategies fifo
 drinker.p                    Theorem              --proof-graph
 # -v: the figures of the proof after the statistics (tests/output.rs)
 epr.p                        Unsatisfiable        -v
+# --print-translation: the formulas and their epsilon translation, as a
+# proof prints them, then stop without a status (tests/output.rs)
+drinker.p                    <none>               --print-translation

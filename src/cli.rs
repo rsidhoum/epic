@@ -36,6 +36,10 @@ or THF without type variables.
                         problem and its class
       --trace           print every critical formula as it is added (stderr)
       --print-tptp      print the problem, includes expanded, and stop
+      --print-translation
+                        print the epsilon translation of the problem, as
+                        a proof would (the formulas, the choice axioms,
+                        the translation of each), and stop
       --print-strategies
                         print the strategies that a run would use on the
                         problem, one per line, their settings in a fixed
@@ -212,6 +216,7 @@ pub struct Args {
     pub verbose: bool,
     pub trace: bool,
     pub print_tptp: bool,
+    pub print_translation: bool,
     pub print_strategies: bool,
     /// Read questions as conjectures.
     pub answers: bool,
@@ -284,6 +289,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         verbose: false,
         trace: false,
         print_tptp: false,
+        print_translation: false,
         print_strategies: false,
         answers: false,
         cax: false,
@@ -333,6 +339,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "-v" | "--verbose" => a.verbose = true,
             "--trace" => a.trace = true,
             "--print-tptp" => a.print_tptp = true,
+            "--print-translation" => a.print_translation = true,
             "--print-strategies" => a.print_strategies = true,
             "--answers" => a.answers = true,
             "--cax" => a.cax = true,
