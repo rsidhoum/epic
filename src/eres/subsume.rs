@@ -15,7 +15,8 @@
 //! Also subsumption resolution (`fsr`), with the same matcher, and
 //! condensation (`cond`), a clause subsumed by an instance of itself.
 //! Backward subsumption (`bs`) deletes the active clauses that a clause
-//! subsumes when it becomes active; the waiting ones stay, unindexed.
+//! subsumes when it becomes active, and backward subsumption resolution
+//! (`bsr`) cuts a literal from them; the waiting ones stay, unindexed.
 
 use super::*;
 use crate::rewrite::{Premise, tidy};
@@ -263,10 +264,7 @@ impl Eres {
     /// deletion. The candidates are the clauses of `by_lit` under a literal
     /// more general than a literal of `lits` or than its complement: every
     /// clause is there under one of its literals, which `s` maps into
-    /// `lits` with one literal complemented. Each literal of a candidate
-    /// is matched once against every literal of `lits`, with either sign;
-    /// only the `L` that some literal of `D` matches complemented are then
-    /// tried, by the search of `subsumes_ordered`.
+    /// `lits` with one literal complemented. The test is `cut`.
     pub(super) fn resolved_literal(&mut self, st: &Store, lits: &[Lit]) -> Option<(usize, Premise)> {
         let n = lits.len();
         if !(2..=64).contains(&n) {
@@ -293,73 +291,26 @@ impl Eres {
             return None;
         }
         let weight = clause_weight(st, lits);
-        let flipped: Vec<Lit> = lits.iter().map(|&(a, s)| (a, !s)).collect();
-        let mask = clause_mask(st, lits) | clause_mask(st, &flipped);
+        let mask = either_sign(clause_mask(st, lits));
         let fv = features(st, lits);
-        // per literal of `D`: the literals of `lits` it matches with its own
-        // sign, and those it matches with the other sign
-        let mut both: Vec<(u64, u64)> = Vec::new();
-        'cands: for &d in &found {
+        let mut both = Vec::new();
+        for &d in &found {
             let dc = &self.clauses[d as usize];
-            if dc.weight > weight || dc.lits.len() > n || dc.mask & !mask != 0 || !may_cut(&dc.fv, &fv) {
+            if !may_cut(dc, n, weight, mask, &fv) {
                 continue;
             }
-            let (bind, trail) = (&mut self.mbind, &mut self.mtrail);
-            bind.clear();
-            bind.resize(dc.nvars as usize, None);
-            trail.clear();
-            both.clear();
-            let mut cut = 0u64;
-            for &(da, ds) in dc.lits.iter() {
-                let (mut same, mut other) = (0u64, 0u64);
-                for (i, &(ca, cs)) in lits.iter().enumerate() {
-                    self.sub_steps += 1;
-                    if match_atom(st, da, ca, bind, trail) {
-                        if cs == ds {
-                            same |= 1 << i;
-                        } else {
-                            other |= 1 << i;
-                        }
-                    }
-                    undo(bind, trail, 0);
+            let (bind, trail, cands, steps) =
+                (&mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps);
+            match cut(st, dc, lits, bind, trail, cands, &mut both, steps, &mut self.stats.sub_tests) {
+                Cut::No => {}
+                // `D s` lies in `lits` itself: forward subsumption deletes
+                // the whole clause, so do not cut it here one literal at a
+                // time
+                Cut::Subsumes => return None,
+                Cut::Literal(k) => {
+                    let bot = self.bot;
+                    return Some((k, (d, self.mbind.iter().map(|b| b.unwrap_or(bot)).collect())));
                 }
-                if same | other == 0 {
-                    continue 'cands;
-                }
-                cut |= other;
-                both.push((same, other));
-            }
-            while cut != 0 {
-                let k = cut.trailing_zeros() as usize;
-                cut &= cut - 1;
-                let bit = 1u64 << k;
-                self.mcands.clear();
-                for (j, &(same, other)) in both.iter().enumerate() {
-                    let m = (same & !bit) | (other & bit);
-                    if m == 0 {
-                        break;
-                    }
-                    self.mcands.push((m, j as u8));
-                }
-                if self.mcands.len() < both.len() {
-                    continue;
-                }
-                self.mcands.sort_unstable_by_key(|&(m, _)| m.count_ones());
-                self.stats.sub_tests += 1;
-                let (bind, trail, steps) = (&mut self.mbind, &mut self.mtrail, &mut self.sub_steps);
-                if !match_rest(st, dc, lits, &self.mcands, 0, 0, bind, trail, steps) {
-                    continue;
-                }
-                // the variables of `D` are all bound: this only compares
-                let l = flipped[k];
-                if !dc.lits.iter().any(|&(da, ds)| ds == l.1 && match_atom(st, da, l.0, bind, trail)) {
-                    // `D s` lies in `lits` itself: forward subsumption
-                    // deletes the whole clause, so do not cut it here one
-                    // literal at a time
-                    return None;
-                }
-                let bot = self.bot;
-                return Some((k, (d, self.mbind.iter().map(|b| b.unwrap_or(bot)).collect())));
             }
         }
         None
@@ -447,32 +398,70 @@ impl Eres {
         false
     }
 
-    /// Backward subsumption (`bs`): clause `g`, which becomes active,
-    /// kills the active clauses it subsumes (definitions stay), then joins
-    /// `back`. Each literal of `g` goes to an instance in such a clause:
-    /// the candidates are those of `back` with a literal that may be an
-    /// instance of one literal of `g`. That literal is one of the
-    /// predicate and sign with the fewest entries, the heaviest of them.
-    /// Deletion only: no justification.
-    pub(super) fn backward_subsume(&mut self, st: &Store, g: u32) {
+    /// Backward simplification by clause `g`, which becomes active and is
+    /// made: backward subsumption (`bs`), then subsumption resolution
+    /// (`bsr`); then `g` joins `back`. An active clause `C` that `g`
+    /// resolves a literal away from is dead, and `C` without it is a new
+    /// clause from `C` at its own variables and `g` at its values.
+    pub(super) fn backward(&mut self, st: &mut Store, g: u32) {
         let t0 = Instant::now();
-        let lits = self.clauses[g as usize].lits.clone();
-        let entries = |l: Lit| self.back.get(&lit_key(st, l)).map_or(0, |b| b.0);
-        let &(qa, qs) = lits.iter().min_by_key(|&&l| (entries(l), Reverse(lit_weight(st, l.0)))).unwrap();
-        let mut cands = Vec::new();
-        if let Some((_, idx)) = self.back.get_mut(&lit_key(st, (qa, qs))) {
-            idx.instances(st, &st.atoms[qa as usize].args, &mut cands);
+        if self.opts.bs {
+            self.backward_subsume(st, g);
         }
+        let cuts = if self.opts.bsr { self.backward_cuts(st, g) } else { Vec::new() };
+        for &(a, s) in self.clauses[g as usize].lits.iter() {
+            let e = self.back.entry(lit_key(st, (a, s))).or_insert_with(|| (0, DTree::new()));
+            e.0 += 1;
+            e.1.insert(st, &st.atoms[a as usize].args, g);
+        }
+        self.stats.us_subsume += t0.elapsed().as_micros() as u64;
+        for (c, k, vals) in cuts {
+            self.clauses[c as usize].dead = true;
+            self.stats.back_cut += 1;
+            let n = self.clauses[c as usize].nvars;
+            let mut lits = self.clauses[c as usize].lits.to_vec();
+            lits.remove(k);
+            let mut pv: Vec<Premise> = vec![(c, (0..n).map(|j| st.var(j)).collect()), (g, vals)];
+            let n = renumber(st, &mut lits, &mut pv);
+            self.derive(st, lits, pv, n);
+        }
+    }
+
+    /// The clauses of `back` with a literal that may be an instance of a
+    /// literal `M` of clause `g` of the same sign (with `either`, of
+    /// either sign), each once. `M` is one whose predicate and sign (or
+    /// signs) have the fewest entries, the heaviest of those.
+    fn back_candidates(&mut self, st: &Store, g: u32, either: bool) -> Vec<u32> {
+        let signs = |s: bool| [s, !s].into_iter().take(1 + either as usize);
+        let entries = |&(a, s): &Lit| -> usize {
+            let p = st.atoms[a as usize].pred;
+            signs(s).map(|t| self.back.get(&(p, t)).map_or(0, |b| b.0)).sum()
+        };
+        let lits = &self.clauses[g as usize].lits;
+        let &(qa, qs) = lits.iter().min_by_key(|l| (entries(l), Reverse(lit_weight(st, l.0)))).unwrap();
+        let mut cands = Vec::new();
+        for s in signs(qs) {
+            if let Some((_, idx)) = self.back.get_mut(&(st.atoms[qa as usize].pred, s)) {
+                idx.instances(st, &st.atoms[qa as usize].args, &mut cands);
+            }
+        }
+        // a clause may be there under several literals
         self.round = self.round.wrapping_add(1);
         self.stamp.resize(self.clauses.len(), 0);
+        let (stamp, round) = (&mut self.stamp, self.round);
+        cands.retain(|&c| std::mem::replace(&mut stamp[c as usize], round) != round);
+        cands
+    }
+
+    /// Backward subsumption (`bs`): clause `g`, which becomes active, kills
+    /// the active clauses it subsumes (definitions stay). Each literal of
+    /// `g` goes to an instance in such a clause, of the same sign.
+    /// Deletion only: no justification.
+    fn backward_subsume(&mut self, st: &Store, g: u32) {
+        let cands = self.back_candidates(st, g, false);
         let d = &self.clauses[g as usize];
         let mut victims = Vec::new();
         for c in cands {
-            // a clause may be there under several literals
-            if self.stamp[c as usize] == self.round {
-                continue;
-            }
-            self.stamp[c as usize] = self.round;
             let x = &self.clauses[c as usize];
             if x.dead || x.definition || !may_subsume(d, x.lits.len(), x.weight, x.mask, &x.fv) {
                 continue;
@@ -494,12 +483,42 @@ impl Eres {
             self.clauses[c as usize].dead = true;
             self.stats.back_subsumed += 1;
         }
-        for &(a, s) in lits.iter() {
-            let e = self.back.entry(lit_key(st, (a, s))).or_insert_with(|| (0, DTree::new()));
-            e.0 += 1;
-            e.1.insert(st, &st.atoms[a as usize].args, g);
+    }
+
+    /// Backward subsumption resolution (`bsr`): the active clauses `C`
+    /// (not definitions) that clause `g`, which becomes active, resolves a
+    /// literal `L` away from, as `g s` lies in `C` with `L` complemented
+    /// (and not in `C`): each with the index of `L` and the values of the
+    /// variables of `g` under `s`, over those of `C` (`bot` for those `s`
+    /// leaves unbound). Each literal of `g` goes to an instance in `C`, of
+    /// either sign.
+    fn backward_cuts(&mut self, st: &Store, g: u32) -> Vec<(u32, usize, Box<[TermId]>)> {
+        if self.clauses[g as usize].lits.len() > 64 {
+            return Vec::new();
         }
-        self.stats.us_subsume += t0.elapsed().as_micros() as u64;
+        let cands = self.back_candidates(st, g, true);
+        let d = &self.clauses[g as usize];
+        let bot = self.bot;
+        let mut both = Vec::new();
+        let mut out = Vec::new();
+        for c in cands {
+            let x = &self.clauses[c as usize];
+            if x.dead
+                || x.definition
+                || x.lits.len() > 64
+                || !may_cut(d, x.lits.len(), x.weight, either_sign(x.mask), &x.fv)
+            {
+                continue;
+            }
+            let (bind, trail, cands, steps) =
+                (&mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps);
+            if let Cut::Literal(k) =
+                cut(st, d, &x.lits, bind, trail, cands, &mut both, steps, &mut self.stats.sub_tests)
+            {
+                out.push((c, k, self.mbind.iter().map(|b| b.unwrap_or(bot)).collect()));
+            }
+        }
+        out
     }
 
     /// Clause `d` subsumed a new clause: it goes first among the recent
@@ -538,13 +557,108 @@ fn may_subsume(d: &Clause, n: usize, weight: u32, mask: u64, fv: &[u8; 32]) -> b
         && d.fv.iter().zip(fv.iter()).all(|(x, y)| x <= y)
 }
 
-/// The prefilter of features for subsumption resolution: can a clause of
-/// features `d` subsume one of features `c` with one literal complemented?
-/// That literal adds one to one bucket of literal counts (0-15) and takes
-/// one from another; the symbol counts (16-31) stay.
-fn may_cut(d: &[u8; 32], c: &[u8; 32]) -> bool {
-    let over: u32 = (0..16).map(|b| d[b].saturating_sub(c[b]) as u32).sum();
-    over <= 1 && (16..32).all(|b| d[b] <= c[b])
+/// The prefilters of subsumption resolution: can clause `d` subsume a
+/// clause of `n` literals, of weight `weight` and features `fv`, with one
+/// literal complemented? `mask` is the mask of the clause with every
+/// literal of either sign (`either_sign`). The complemented literal adds
+/// one to one bucket of literal counts (0-15) and takes one from another;
+/// the symbol counts (16-31) stay.
+fn may_cut(d: &Clause, n: usize, weight: u32, mask: u64, fv: &[u8; 32]) -> bool {
+    let over: u32 = (0..16).map(|b| d.fv[b].saturating_sub(fv[b]) as u32).sum();
+    d.weight <= weight
+        && d.lits.len() <= n
+        && d.mask & !mask == 0
+        && over <= 1
+        && (16..32).all(|b| d.fv[b] <= fv[b])
+}
+
+/// The mask of a clause (`clause_mask`) with its literals of either sign:
+/// the two signs of a predicate are neighbouring bits of the low half.
+fn either_sign(mask: u64) -> u64 {
+    const EVEN: u64 = 0x5555_5555;
+    mask | (mask & EVEN) << 1 | (mask >> 1) & EVEN
+}
+
+/// What `cut` finds.
+enum Cut {
+    No,
+    /// `D s` lies in the clause itself: `D` subsumes it.
+    Subsumes,
+    /// `D s` lies in the clause with this literal complemented, and not in
+    /// the clause: it goes. `s` is left in the bindings.
+    Literal(usize),
+}
+
+/// Subsumption resolution of the literals `c` (at most 64) by clause `d`.
+/// Each literal of `d` is matched once against every literal of `c`, with
+/// either sign; only the literals of `c` that some literal of `d` matches
+/// complemented are then tried, by the search of `subsumes_ordered`.
+#[allow(clippy::too_many_arguments)]
+fn cut(
+    st: &Store,
+    d: &Clause,
+    c: &[Lit],
+    bind: &mut Vec<Option<TermId>>,
+    trail: &mut Vec<u32>,
+    cands: &mut Vec<(u64, u8)>,
+    both: &mut Vec<(u64, u64)>,
+    steps: &mut usize,
+    tests: &mut u64,
+) -> Cut {
+    bind.clear();
+    bind.resize(d.nvars as usize, None);
+    trail.clear();
+    // per literal of `d`: the literals of `c` it matches with its own sign,
+    // and those it matches with the other sign
+    both.clear();
+    let mut cut = 0u64;
+    for &(da, ds) in d.lits.iter() {
+        let (mut same, mut other) = (0u64, 0u64);
+        for (i, &(ca, cs)) in c.iter().enumerate() {
+            *steps += 1;
+            if match_atom(st, da, ca, bind, trail) {
+                if cs == ds {
+                    same |= 1 << i;
+                } else {
+                    other |= 1 << i;
+                }
+            }
+            undo(bind, trail, 0);
+        }
+        if same | other == 0 {
+            return Cut::No;
+        }
+        cut |= other;
+        both.push((same, other));
+    }
+    while cut != 0 {
+        let k = cut.trailing_zeros() as usize;
+        cut &= cut - 1;
+        let bit = 1u64 << k;
+        cands.clear();
+        for (j, &(same, other)) in both.iter().enumerate() {
+            let m = (same & !bit) | (other & bit);
+            if m == 0 {
+                break;
+            }
+            cands.push((m, j as u8));
+        }
+        if cands.len() < both.len() {
+            continue;
+        }
+        cands.sort_unstable_by_key(|&(m, _)| m.count_ones());
+        *tests += 1;
+        if !match_rest(st, d, c, cands, 0, 0, bind, trail, steps) {
+            continue;
+        }
+        // the variables of `d` are all bound: this only compares
+        let (a, s) = c[k];
+        if !d.lits.iter().any(|&(da, ds)| ds != s && match_atom(st, da, a, bind, trail)) {
+            return Cut::Subsumes;
+        }
+        return Cut::Literal(k);
+    }
+    Cut::No
 }
 
 /// Does clause `d` subsume the literals `c`: does some substitution map the

@@ -51,8 +51,11 @@
 //! premise. With `cond`, condensation: a new clause `C` becomes `C s` when
 //! that is a part of `C` (so it subsumes `C`); its premises are those of
 //! `C` at their values under `s`. With `bs`, backward subsumption: a clause
-//! that becomes active deletes the active clauses it subsumes. On problems
-//! with equality, superposition and rewriting (`equality`).
+//! that becomes active deletes the active clauses it subsumes. With `bsr`,
+//! backward subsumption resolution: an active clause `C` that a clause `D`
+//! becoming active resolves a literal away from (as `fsr` does) is replaced
+//! by `C` without it, from `C` and `D` at its values. On problems with
+//! equality, superposition and rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -163,6 +166,9 @@ struct Stats {
     pub condensed: usize,
     /// Active clauses subsumed by a new active clause (`bs`).
     pub back_subsumed: usize,
+    /// Active clauses that a new active clause resolved a literal away
+    /// from (`bsr`).
+    pub back_cut: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -293,6 +299,10 @@ eres:cond   condensation: a new clause becomes an
 eres:bs     backward subsumption: a clause that
             becomes active deletes the active
             clauses it subsumes
+eres:bsr    backward subsumption resolution: a
+            clause that becomes active cuts a
+            literal from active clauses, as fsr
+            does from new ones
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -351,6 +361,10 @@ pub struct Options {
     /// Backward subsumption: a clause that becomes active deletes the
     /// active clauses it subsumes.
     pub bs: bool,
+    /// Backward subsumption resolution: an active clause that a clause
+    /// becoming active resolves a literal away from is replaced by the
+    /// clause without it.
+    pub bsr: bool,
 }
 
 /// The set of support of `eres`.
@@ -385,6 +399,7 @@ impl Default for Options {
             fsr: false,
             cond: false,
             bs: false,
+            bsr: false,
         }
     }
 }
@@ -422,6 +437,7 @@ impl Options {
             ("fsr", None) => self.fsr = true,
             ("cond", None) => self.cond = true,
             ("bs", None) => self.bs = true,
+            ("bsr", None) => self.bsr = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -485,9 +501,9 @@ pub struct Eres {
     queries: FxHashMap<(SymId, bool), u64>,
     /// Active unit clauses, for unit deletion.
     units: FxHashMap<(SymId, bool), DTree>,
-    /// With `bs`, the active clauses under each of their literals, by
-    /// predicate and sign, with the number of entries, for backward
-    /// subsumption. Dead ones stay, and are skipped.
+    /// With `bs` or `bsr`, the active clauses under each of their
+    /// literals, by predicate and sign, with the number of entries, for
+    /// backward simplification. Dead ones stay, and are skipped.
     back: FxHashMap<(SymId, bool), (usize, DTree)>,
     inputs_left: VecDeque<u32>,
     /// The kept clauses that wait to be given (`given.rs`), and their
@@ -816,9 +832,10 @@ impl Eres {
             let pred = st.atoms[a as usize].pred;
             self.units.entry((pred, s)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
         }
-        // backward subsumption: the active clauses it subsumes are dead
-        if self.opts.bs {
-            self.backward_subsume(st, g);
+        // backward subsumption, and subsumption resolution, of the active
+        // clauses
+        if self.opts.bs || self.opts.bsr {
+            self.backward(st, g);
         }
         let c = &self.clauses[g as usize];
         if self.opts.selection % 1000 == 11
