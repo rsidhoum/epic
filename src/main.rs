@@ -31,6 +31,7 @@ mod translate;
 mod under;
 mod unify;
 mod unit;
+mod weights;
 
 use cli::{Args, Command};
 use problem::{Problem, Rejected};

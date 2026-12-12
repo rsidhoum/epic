@@ -12,17 +12,20 @@ impl Units {
     /// `leaf` weighed its result.
     pub(super) fn enqueue(&mut self, st: &Store, recipe: Recipe, key: u32) {
         let id = self.recipes.len() as u32;
-        let mut f = Features { id, w: key, lits: 1, maxlit: key, ..Features::default() };
+        let mut f = Features { id, w: key, sym: key, lits: 1, maxlit: key, ..Features::default() };
         match recipe {
             Recipe::Step { rule, res, start, .. } => {
                 let x = &self.rules[rule as usize];
                 let facts = &self.rprem[start as usize..start as usize + x.lits.len() - 1];
-                f.plits = x.lits[res as usize].1 as u32;
+                let (a, s) = x.lits[res as usize];
+                f.w = self.weigher.lit_under(st, &self.u, a, s, 0, key);
+                f.plits = s as u32;
                 f.vars = self.hvars.len() as u32;
                 f.depth = self.depth(rule, facts.iter().copied());
             }
             Recipe::Fact(g) => {
                 let x = &self.facts[g as usize];
+                f.w = self.weigher.clause(st, &[(x.atom, x.val)], key);
                 (f.plits, f.vars, f.depth) = (x.val as u32, x.nvars, x.depth);
             }
             Recipe::Rule(r) => {
@@ -31,6 +34,7 @@ impl Units {
                 for &(a, _) in x.lits.iter() {
                     st.atoms[a as usize].args.iter().for_each(|&t| vars_of(st, t, &mut vars));
                 }
+                f.w = self.weigher.clause(st, &x.lits, key);
                 f.lits = x.lits.len() as u32;
                 f.plits = x.lits.iter().filter(|l| l.1).count() as u32;
                 f.vars = vars.len() as u32;

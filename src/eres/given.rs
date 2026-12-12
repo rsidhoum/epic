@@ -12,9 +12,11 @@ impl Eres {
             true => c.lits.iter().map(|l| lit_weight(st, l.0)).max().unwrap_or(0),
             false => 0,
         };
+        let w = self.weigher.clause(st, &c.lits, c.weight);
         let f = Features {
             id,
-            w: c.weight.saturating_add(penalty),
+            w: w.saturating_add(penalty),
+            sym: c.weight.saturating_add(penalty),
             depth: c.depth,
             lits: c.lits.len() as u32,
             plits: c.lits.iter().filter(|l| l.1).count() as u32,
@@ -56,6 +58,7 @@ impl Eres {
 mod tests {
     use super::super::Options;
     use crate::queues::Plan;
+    use crate::weights::Weights;
 
     fn options(settings: &str) -> Option<Options> {
         let mut o = Options::default();
@@ -71,5 +74,13 @@ mod tests {
         for mixed in ["a3:q=1w", "q=1w:a3", "depth:q=1w", "q=1w:depth", "q=1x"] {
             assert!(options(mixed).is_none(), "{mixed}");
         }
+    }
+
+    #[test]
+    fn weights_are_read() {
+        let w = options("fw2:vw0:w30:ew3:pm15:ml20").unwrap();
+        assert_eq!(w.weights, Weights { fw: 2, vw: 0, ew: 3, pm: 15, ml: 20 });
+        assert_eq!(w.max_weight, 30);
+        assert!(options("fw").is_none() && options("fx2").is_none());
     }
 }

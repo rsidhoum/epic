@@ -45,6 +45,7 @@ use crate::strategy::{Saturate, Status};
 use crate::translate::Lifted;
 use crate::under::{MAX_SIZE, canon_under, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
+use crate::weights::{Weigher, Weights};
 use equality::Equality;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -162,6 +163,8 @@ unit:rN     lightest facts taken per oldest one (4)
 unit:q=PLAN queues of facts, as eres:q=, in place of
             rN (default 4w/1age); @neg: only negative
             facts
+unit:fwN    the weight w of the queues, as eres:fwN;
+            also unit:vwN ewN pmN mlN
 unit:neg    derive negative facts too
 unit:axioms equality by its axioms
 ";
@@ -180,6 +183,8 @@ pub struct Options {
     pub axioms: bool,
     /// The queues of facts, if set: in place of `ratio`.
     pub plan: Option<Plan>,
+    /// The parameters of the weight `w` of the queues.
+    pub weights: Weights,
 }
 
 impl Default for Options {
@@ -191,6 +196,7 @@ impl Default for Options {
             negative: false,
             axioms: false,
             plan: None,
+            weights: Weights::default(),
         }
     }
 }
@@ -204,7 +210,13 @@ impl Options {
             self.plan = Plan::parse(plan).filter(|_| self.ratio.is_none());
             return self.plan.is_some();
         }
-        match crate::strategy::setting(s) {
+        let (name, n) = crate::strategy::setting(s);
+        if let Some(n) = n
+            && self.weights.set(name, n)
+        {
+            return true;
+        }
+        match (name, n) {
             ("neg", None) => self.negative = true,
             ("axioms", None) => self.axioms = true,
             ("w", Some(n)) => self.max_weight = n,
@@ -237,6 +249,8 @@ pub struct Units {
     recipes: Vec<Recipe>,
     rprem: Vec<u32>,
     queues: Queues,
+    /// The weight `w` of recipes for the queues.
+    weigher: Weigher,
     /// Which recipes were taken already (from any queue).
     taken: Vec<bool>,
     /// Hashes of the active facts, up to the names of their variables: a
@@ -304,6 +318,7 @@ impl Units {
             recipes: Vec::new(),
             rprem: Vec::new(),
             queues: Queues::new(opts.plan()),
+            weigher: Weigher::new(opts.weights),
             taken: Vec::new(),
             seen: FxHashSet::default(),
             ghash: Vec::new(),

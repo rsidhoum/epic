@@ -50,8 +50,11 @@ impl Class {
 pub enum Crit {
     /// The number of the clause: the oldest first.
     Age,
-    /// The weight.
+    /// The weight, with the parameters of the strategy
+    /// (`crate::weights`).
     W,
+    /// The weight in symbols, whatever the parameters.
+    Sym,
     /// Inference steps from the input on the longest path of the
     /// derivation.
     Depth,
@@ -72,6 +75,7 @@ impl Crit {
         match name {
             "age" => Some(Crit::Age),
             "w" => Some(Crit::W),
+            "sym" => Some(Crit::Sym),
             "depth" => Some(Crit::Depth),
             "lits" => Some(Crit::Lits),
             "plits" => Some(Crit::PLits),
@@ -203,6 +207,7 @@ pub struct Features {
     /// pushed in that order.
     pub id: u32,
     pub w: u32,
+    pub sym: u32,
     pub depth: u32,
     /// Its literals, and the positive ones among them.
     pub lits: u32,
@@ -218,6 +223,7 @@ impl Features {
         match c {
             Crit::Age => self.id,
             Crit::W => self.w,
+            Crit::Sym => self.sym,
             Crit::Depth => self.depth,
             Crit::Lits => self.lits,
             Crit::PLits => self.plits,
@@ -466,11 +472,11 @@ mod tests {
 
     #[test]
     fn classes_and_shapes() {
-        let p = Plan::parse("1age/2unit.w/2horn.lits.w/1-depth.w/1-ground.vars@-pos").unwrap();
+        let p = Plan::parse("1age/2unit.w/2horn.lits.w/1-depth.sym/1-ground.vars@-pos").unwrap();
         assert_eq!(p.queues()[1].order(), [(Crit::Is(Class::Unit), false), (Crit::W, false)]);
         assert_eq!(p.queues()[4].order(), [(Crit::Is(Class::Ground), true), (Crit::Vars, false)]);
         assert_eq!(p.queues()[4].only, Some((Class::Pos, true)));
-        assert!(p.uses(Crit::Lits) && !p.uses(Crit::MaxLit));
+        assert!(p.uses(Crit::Lits) && p.uses(Crit::Sym) && !p.uses(Crit::MaxLit));
         let f = |lits, plits, vars| Features { lits, plits, vars, ..Features::default() };
         let is =
             |x: Features| [Class::Neg, Class::Pos, Class::Unit, Class::Ground, Class::Horn].map(|c| x.is(c));

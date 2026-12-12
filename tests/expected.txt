@@ -130,3 +130,8 @@ queues.p                     Unsatisfiable        --strategies eres:wait:q=1maxl
 queues.p                     GaveUp               --strategies eres:wait:q=1w@horn
 cd.p                         Unsatisfiable        --strategies unit:q=2ground.w/2vars.w/1depth.w/1age
 cd.p                         Unsatisfiable        --strategies unit:neg:q=1maxlit/1-horn.w
+# a weight with parameters for the queues; sym is the plain weight
+queues.p                     Unsatisfiable        --strategies eres:fw2:vw1:pm15:ml20
+group.p                      Unsatisfiable        --strategies eres:fw2:vw0:ew3:q=1age/4w/4sym
+cd.p                         Unsatisfiable        --strategies unit:fw2:vw1:ew3
+group.p                      Unsatisfiable        --strategies unit:pm5:ml30

@@ -64,6 +64,7 @@ use crate::subsume::{clause_mask, features, match_atom, match_term};
 use crate::translate::Lifted;
 use crate::under::{MAX_SIZE, resolve_atom, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
+use crate::weights::{Weigher, Weights};
 use abstraction::Abstraction;
 use beta::Beta;
 use equality::{Equality, Simplified};
@@ -180,12 +181,20 @@ eres:q=PLAN queues of given clauses, in place of aN
             per round, its order (criteria joined
             by .; -: largest first), maybe @C or
             @-C: only the clauses of class C, or
-            only the others. Criteria: age w depth
-            lits plits (positive literals) vars
-            maxlit (heaviest literal), or a class:
-            0 in it, 1 out. Classes: neg pos (no
+            only the others. Criteria: age w sym
+            (symbols, whatever fw..ml) depth lits
+            plits (positive literals) vars maxlit
+            (heaviest literal), or a class: 0 in
+            it, 1 out. Classes: neg pos (no
             positive, no negative literal) unit
             ground horn
+eres:fwN    in the weight w of the queues, function
+            and predicate symbols weigh N (1)
+eres:vwN    variables weigh N in w (1)
+eres:ewN    epsilon symbols weigh N in w (as fw)
+eres:pmN    positive literals weigh N/10 in w (10)
+eres:mlN    the heaviest literal weighs N/10 in w
+            (10); wN still limits the symbols
 eres:wait   the input clauses wait in the queues as
             derived ones do, instead of being given
             first
@@ -221,6 +230,8 @@ pub struct Options {
     /// wait in the queues, instead of being given before any other, as in
     /// Vampire and E.
     pub wait: bool,
+    /// The parameters of the weight `w` of the queues.
+    pub weights: Weights,
 }
 
 impl Default for Options {
@@ -235,6 +246,7 @@ impl Default for Options {
             depth: false,
             plan: None,
             wait: false,
+            weights: Weights::default(),
         }
     }
 }
@@ -248,7 +260,13 @@ impl Options {
             self.plan = Plan::parse(plan).filter(|_| self.age.is_none() && !self.depth);
             return self.plan.is_some();
         }
-        match crate::strategy::setting(s) {
+        let (name, n) = crate::strategy::setting(s);
+        if let Some(n) = n
+            && self.weights.set(name, n)
+        {
+            return true;
+        }
+        match (name, n) {
             ("nosel", None) => self.select = false,
             ("head", None) => self.head = true,
             ("depth", None) if self.plan.is_none() => self.depth = true,
@@ -319,8 +337,10 @@ pub struct Eres {
     /// Active unit clauses, for unit deletion.
     units: FxHashMap<(SymId, bool), DTree>,
     inputs_left: VecDeque<u32>,
-    /// The kept clauses that wait to be given (`given.rs`).
+    /// The kept clauses that wait to be given (`given.rs`), and their
+    /// weight `w` for the queues.
     queues: Queues,
+    weigher: Weigher,
     opts: Options,
     bot: TermId,
     u: Unifier,
@@ -424,6 +444,7 @@ impl Eres {
             units: FxHashMap::default(),
             inputs_left: VecDeque::new(),
             queues: Queues::new(opts.plan()),
+            weigher: Weigher::new(opts.weights),
             opts,
             bot,
             u: Unifier::default(),
