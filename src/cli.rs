@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 const USAGE: &str = "\
-usage: epic [options] FILE
+usage: epic [options] FILE...
 
 FILE is a TPTP problem: FOF or CNF, which may have epsilon terms @+[X] : F,
-or THF without type variables.
+or THF without type variables. With several problems, each runs in a
+process of its own with the same options (the time limit is that of each
+problem), one after the other, and a last line counts their statuses.
 
   -t, --time SECONDS    time limit (default 300; 0: none)
       --soft-time SECONDS
@@ -205,7 +207,10 @@ Instance generation:
 ";
 
 pub struct Args {
-    pub file: PathBuf,
+    /// The problems: with more than one, each runs in a child process.
+    pub files: Vec<PathBuf>,
+    /// The arguments without the problems: those of each child process.
+    pub child_args: Vec<String>,
     /// Seconds; 0: no limit.
     pub time: f64,
     /// Seconds: when the searches stop, if before 95% of `time`.
@@ -282,7 +287,8 @@ pub fn usage() -> String {
 /// Parse the arguments (without the program's name).
 pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut a = Args {
-        file: PathBuf::new(),
+        files: Vec::new(),
+        child_args: Vec::new(),
         time: 300.0,
         soft_time: None,
         root: None,
@@ -325,12 +331,17 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             model: false,
         },
     };
-    let mut file = None;
     let mut strategies = "default".to_string();
     let mut table = None;
     let mut args = args;
+    let mut kept = Vec::new();
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+        kept.push(arg.clone());
+        let mut value = || {
+            let v = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+            kept.push(v.clone());
+            Ok::<String, String>(v)
+        };
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
@@ -364,11 +375,16 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--max-weight" => a.instgen.max_weight = parse_value(&arg, &value()?)?,
             "--age-ratio" => a.instgen.age_ratio = parse_value(&arg, &value()?)?,
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
-            _ if file.is_some() => return Err("more than one file".into()),
-            _ => file = Some(PathBuf::from(arg)),
+            _ => {
+                kept.pop();
+                a.files.push(PathBuf::from(arg));
+            }
         }
     }
-    a.file = file.ok_or("no file")?;
+    if a.files.is_empty() {
+        return Err("no file".into());
+    }
+    a.child_args = kept;
     if !(a.time >= 0.0 && a.time.is_finite()) {
         return Err("the time limit must not be negative".into());
     }

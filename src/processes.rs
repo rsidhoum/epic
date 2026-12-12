@@ -205,7 +205,7 @@ fn spawn(
     c.arg("--batch").arg(o.batch.to_string());
     c.arg("--max-weight").arg(o.max_weight.to_string());
     c.arg("--age-ratio").arg(o.age_ratio.to_string());
-    c.arg(&args.file);
+    c.arg(&args.files[0]);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()
 }
 

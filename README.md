@@ -19,7 +19,7 @@ cargo test --release
 ## Usage
 
 ```
-target/release/epic [options] FILE
+target/release/epic [options] FILE...
 ```
 
 | Option | |

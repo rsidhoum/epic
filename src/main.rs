@@ -21,6 +21,7 @@ mod herbrand;
 mod hol;
 mod index;
 mod instgen;
+mod many;
 mod model;
 mod order;
 mod problem;
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
             println!("epic {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Ok(Command::Run(args)) if args.files.len() > 1 => many::run(&args),
         // terms and formulas are walked recursively
         Ok(Command::Run(args)) => std::thread::Builder::new()
             .stack_size(run::STACK)
@@ -78,12 +80,13 @@ fn main() -> ExitCode {
 
 fn prove(mut args: Args) -> ExitCode {
     let start = Instant::now();
-    let name = args.file.file_stem().map_or_else(|| "problem".into(), |s| s.to_string_lossy().into_owned());
+    let file = args.files[0].clone();
+    let name = many::name(&file);
     let limited = args.time > 0.0;
     if limited {
         run::watchdog(name.clone(), Duration::from_secs_f64(args.time));
     }
-    let (mut statements, sorts) = match problem::load(&args.file, args.root.clone(), args.answers) {
+    let (mut statements, sorts) = match problem::load(&file, args.root.clone(), args.answers) {
         Ok(s) => s,
         Err(e) => return reject(&name, e),
     };

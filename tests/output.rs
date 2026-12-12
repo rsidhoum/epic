@@ -1,7 +1,7 @@
 //! What εpic prints beside the status: the answers to questions and
 //! existential conjectures, the proof as a graph, the figures of the
 //! proof; and what it prints instead of searching: the translation, the
-//! clauses.
+//! clauses; and what it prints for several problems.
 
 use std::path::Path;
 use std::process::Command;
@@ -136,4 +136,24 @@ fn clauses() {
     assert!(run(&["--print-clauses"], "named-clauses.p").contains(" | ~ def4(X0)),inference("));
     let out = run(&["--print-clauses"], "eps-critical.p");
     assert_eq!(out, "% --print-clauses: not for this problem (it has epsilon terms of its own)\n");
+}
+
+/// With several problems, each runs in a process of its own, in order,
+/// with the same options; a last line counts the statuses.
+#[test]
+fn batch() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let out = Command::new(env!("CARGO_BIN_EXE_epic"))
+        .args(["-t", "5"])
+        .args([root.join("epr.p"), root.join("drinker.p")])
+        .output()
+        .expect("cannot run epic");
+    assert!(out.status.success());
+    let out = String::from_utf8_lossy(&out.stdout);
+    let statuses: Vec<&str> = out.lines().filter(|l| l.starts_with("% SZS status ")).collect();
+    assert_eq!(statuses, ["% SZS status Unsatisfiable for epr", "% SZS status Theorem for drinker"], "{out}");
+    // each with its proof, checked
+    assert_eq!(out.matches("checked by reverse unit propagation").count(), 2, "{out}");
+    let last = out.lines().last().unwrap_or("");
+    assert!(last.starts_with("% problems: 2, Unsatisfiable 1, Theorem 1, "), "{out}");
 }
