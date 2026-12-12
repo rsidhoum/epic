@@ -11,13 +11,21 @@
 //! a longer one has two literals matching at once before it is matched
 //! whole; a longer new clause asks a discrimination tree by one literal, as
 //! the pairs grow as the square of its length.
+//!
+//! Also subsumption resolution (`fsr`), with the same matcher, and
+//! condensation (`cond`), a clause subsumed by an instance of itself.
 
 use super::*;
+use crate::rewrite::{Premise, tidy};
 use crate::subsume::undo;
 use std::cmp::Reverse;
 
 /// How many recent subsumers are tested first.
 const RECENT: usize = 8;
+
+/// The most literal matches the search for a condensation of one clause
+/// makes: it may try every map of the literals into themselves.
+const COND_STEPS: u32 = 2000;
 
 /// New clauses of at most this many literals look for subsumers by pairs
 /// of their literals, longer ones by single literals: the pairs grow as the
@@ -257,11 +265,7 @@ impl Eres {
     /// is matched once against every literal of `lits`, with either sign;
     /// only the `L` that some literal of `D` matches complemented are then
     /// tried, by the search of `subsumes_ordered`.
-    pub(super) fn resolved_literal(
-        &mut self,
-        st: &Store,
-        lits: &[Lit],
-    ) -> Option<(usize, (u32, Box<[TermId]>))> {
+    pub(super) fn resolved_literal(&mut self, st: &Store, lits: &[Lit]) -> Option<(usize, Premise)> {
         let n = lits.len();
         if !(2..=64).contains(&n) {
             return None;
@@ -357,6 +361,88 @@ impl Eres {
             }
         }
         None
+    }
+
+    /// Condensation (`cond`): if a substitution `s` maps a literal of
+    /// `lits` onto another one and every literal of `lits` onto a literal
+    /// of `lits`, with fewer literals in all, `lits` becomes `lits s`
+    /// (which subsumes it) and the values in `pv` get `s` too: `lits s`
+    /// follows from the same premises at those values. Is there one?
+    pub(super) fn condense(&mut self, st: &mut Store, lits: &mut Vec<Lit>, pv: &mut [Premise]) -> bool {
+        if !self.condensation(st, lits) {
+            return false;
+        }
+        let bind = &self.mbind;
+        let env = |v: u32| bind.get(v as usize).copied().flatten();
+        let mut memo = FxHashMap::default();
+        for l in lits.iter_mut() {
+            l.0 = st.subst_atom(l.0, &env, &mut memo);
+        }
+        let tautology = tidy(lits);
+        debug_assert!(!tautology, "a condensation is a subset of the clause");
+        for (_, vals) in pv.iter_mut() {
+            for t in vals.iter_mut() {
+                *t = st.subst_term(*t, &env, &mut memo);
+            }
+        }
+        true
+    }
+
+    /// The substitution of a condensation of `lits`, into `mbind` (over
+    /// the variables of `lits`; unbound ones stay). `lits s` is a proper
+    /// part of `lits` exactly when it leaves out some literal `L`: so for
+    /// each `L` that matches another literal, the search maps every
+    /// literal onto a literal other than `L`, as subsumption of `lits`
+    /// without `L` by `lits` would (but two literals may go onto one).
+    /// Each literal first gets the literals it matches on its own; the
+    /// search takes those with the fewest first, and tries a literal onto
+    /// itself first. At most `COND_STEPS` matches.
+    fn condensation(&mut self, st: &Store, lits: &[Lit]) -> bool {
+        let n = lits.len();
+        if !(2..=64).contains(&n) {
+            return false;
+        }
+        let mut vars = Vec::new();
+        for &(a, _) in lits {
+            for &t in st.atoms[a as usize].args.iter() {
+                vars_of(st, t, &mut vars);
+            }
+        }
+        let nv = vars.iter().max().map_or(0, |&v| v as usize + 1);
+        let (bind, trail, cands) = (&mut self.mbind, &mut self.mtrail, &mut self.mcands);
+        bind.clear();
+        bind.resize(nv, None);
+        trail.clear();
+        cands.clear();
+        // the literals that match another one: those that may be left out
+        let mut movable = 0u64;
+        for (k, &(a, s)) in lits.iter().enumerate() {
+            let mut m = 1u64 << k;
+            for (l, &(b, t)) in lits.iter().enumerate() {
+                if l != k && t == s && match_atom(st, a, b, bind, trail) {
+                    m |= 1 << l;
+                }
+                undo(bind, trail, 0);
+            }
+            if m != 1 << k {
+                movable |= 1 << k;
+            }
+            cands.push((m, k as u8));
+        }
+        cands.sort_unstable_by_key(|&(m, _)| m.count_ones());
+        let mut budget = COND_STEPS;
+        while movable != 0 {
+            let i = movable.trailing_zeros();
+            movable &= movable - 1;
+            undo(bind, trail, 0);
+            if condense_rest(st, lits, cands, !(1 << i), 0, bind, trail, &mut budget) {
+                return true;
+            }
+            if budget == 0 {
+                return false;
+            }
+        }
+        false
     }
 
     /// Clause `d` subsumed a new clause: it goes first among the recent
@@ -469,6 +555,42 @@ fn match_rest(
         *steps += 1;
         if match_atom(st, da, c[i].0, bind, trail)
             && match_rest(st, d, c, cands, k + 1, used | 1 << i, bind, trail, steps)
+        {
+            return true;
+        }
+        undo(bind, trail, mark);
+    }
+    false
+}
+
+/// The search of `condensation`, from its `k`-th literal on: `cands` are
+/// the literals of `c` with the literals each matches (a bit set), of
+/// which those in `onto` may be images.
+#[allow(clippy::too_many_arguments)]
+fn condense_rest(
+    st: &Store,
+    c: &[Lit],
+    cands: &[(u64, u8)],
+    onto: u64,
+    k: usize,
+    bind: &mut [Option<TermId>],
+    trail: &mut Vec<u32>,
+    budget: &mut u32,
+) -> bool {
+    let Some(&(m, j)) = cands.get(k) else { return true };
+    let (a, me) = (c[j as usize].0, 1u64 << j);
+    let mut free = m & onto;
+    while free != 0 {
+        // itself first
+        let l = if free & me != 0 { j as usize } else { free.trailing_zeros() as usize };
+        free &= !(1 << l);
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let mark = trail.len();
+        if match_atom(st, a, c[l].0, bind, trail)
+            && condense_rest(st, c, cands, onto, k + 1, bind, trail, budget)
         {
             return true;
         }

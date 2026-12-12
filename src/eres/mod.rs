@@ -48,8 +48,10 @@
 //! counts as a premise). With `fsr`, subsumption resolution, its
 //! generalization to any active clause `D`: a literal goes when `D s` lies
 //! in the new clause with that literal complemented, and `D` counts as a
-//! premise. On problems with equality, superposition and rewriting
-//! (`equality`).
+//! premise. With `cond`, condensation: a new clause `C` becomes `C s` when
+//! that is a part of `C` (so it subsumes `C`); its premises are those of
+//! `C` at their values under `s`. On problems with equality, superposition
+//! and rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -156,6 +158,8 @@ struct Stats {
     pub deleted_lits: usize,
     /// Literals deleted by subsumption resolution (`fsr`).
     pub resolved_lits: usize,
+    /// Condensation steps (`cond`).
+    pub condensed: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -281,6 +285,8 @@ eres:axioms equality by its axioms
 eres:fsr    subsumption resolution: a literal of a
             new clause goes when an active clause
             resolves it away
+eres:cond   condensation: a new clause becomes an
+            instance of it with fewer literals
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +339,9 @@ pub struct Options {
     /// Forward subsumption resolution: a literal of a new clause goes when
     /// an active clause and the rest of the new clause resolve it away.
     pub fsr: bool,
+    /// Condensation: a new clause becomes an instance of itself with fewer
+    /// literals, which subsumes it.
+    pub cond: bool,
 }
 
 /// The set of support of `eres`.
@@ -365,6 +374,7 @@ impl Default for Options {
             weights: Weights::default(),
             sos: Sos::Off,
             fsr: false,
+            cond: false,
         }
     }
 }
@@ -400,6 +410,7 @@ impl Options {
             ("sos", None) => self.sos = Sos::On,
             ("sost", None) => self.sos = Sos::Total,
             ("fsr", None) => self.fsr = true,
+            ("cond", None) => self.cond = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -1029,6 +1040,14 @@ impl Eres {
                     self.stats.deleted_lits += 1;
                 }
                 None => k += 1,
+            }
+        }
+        // condensation: an instance of the clause with fewer literals that
+        // subsumes it replaces it
+        if self.opts.cond {
+            while self.condense(st, &mut lits, &mut pv) {
+                deleted = true;
+                self.stats.condensed += 1;
             }
         }
         let mut n = if deleted { renumber(st, &mut lits, &mut pv) } else { n0 };
