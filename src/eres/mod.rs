@@ -63,9 +63,9 @@
 //! an active clause is deleted so (or rewritten), the waiting clauses
 //! inferred from it are deleted too: what replaces it infers them again if
 //! need be. With `pure`, the input clauses with a predicate of one sign
-//! only are left out before the search, with `bce` the blocked ones
-//! (`crate::prune`). On problems with equality, superposition and
-//! rewriting (`equality`).
+//! only are left out before the search, with `bce` the blocked ones, with
+//! `semf` those that the semantic filter takes out (`crate::prune`). On
+//! problems with equality, superposition and rewriting (`equality`).
 
 mod abstraction;
 mod beta;
@@ -200,9 +200,10 @@ struct Stats {
     /// from (`orphans`).
     pub orphans: usize,
     /// Input clauses left out before the search: with a pure predicate
-    /// (`pure`), blocked (`bce`).
+    /// (`pure`), blocked (`bce`), by the semantic filter (`semf`).
     pub pure: usize,
     pub blocked: usize,
+    pub filtered: usize,
     pub kept: usize,
     pub res_tries: usize,
     pub res_unified: usize,
@@ -231,7 +232,7 @@ struct Stats {
     /// in forward subsumption (and subsumption resolution).
     pub us_make: u64,
     pub us_subsume: u64,
-    /// Time (µs) leaving input clauses out (`pure`, `bce`).
+    /// Time (µs) leaving input clauses out (`pure`, `bce`, `semf`).
     pub us_prune: u64,
     /// Full subsumption tests, after the prefilters.
     pub sub_tests: u64,
@@ -379,6 +380,10 @@ eres:bce    leave out the blocked input clauses,
             those with a literal whose resolvents
             are all tautologies (not with native
             equality)
+eres:semf   semantic filter: read as false every
+            predicate that no kept input clause
+            needs true, and leave out the input
+            clauses that this makes true
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +479,8 @@ pub struct Options {
     /// Leave out the blocked input clauses: those with a literal on which
     /// every resolvent is a tautology.
     pub bce: bool,
+    /// Leave out the input clauses that the semantic filter makes true.
+    pub semf: bool,
 }
 
 /// The set of support of `eres`.
@@ -519,6 +526,7 @@ impl Default for Options {
             orphans: false,
             pure: false,
             bce: false,
+            semf: false,
         }
     }
 }
@@ -568,6 +576,7 @@ impl Options {
             ("orphans", None) => self.orphans = true,
             ("pure", None) => self.pure = true,
             ("bce", None) => self.bce = true,
+            ("semf", None) => self.semf = true,
             ("w", Some(n)) => self.max_weight = n,
             ("a", Some(n)) if self.plan.is_none() => self.age = Some((n as u64).min(9)),
             _ => return false,
@@ -894,7 +903,7 @@ impl Eres {
             }
             fixed.resize(me.clauses.len(), using.own[i]);
         }
-        if opts.pure || opts.bce {
+        if opts.pure || opts.bce || opts.semf {
             me.prune(st, &fixed);
         }
         let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);

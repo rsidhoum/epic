@@ -1,5 +1,7 @@
 //! Input clauses that a search may leave out before it starts: settings
-//! of `eres` and `unit`, on the clauses they make of the input formulas.
+//! of `eres` and `unit`, on the clauses they make of the input formulas:
+//! those with a pure predicate, the blocked ones, those that the semantic
+//! filter takes out.
 //!
 //! Leaving input clauses out needs no justification: a refutation of the
 //! others refutes the input. Nor does it lose the refutation of a set of
@@ -10,8 +12,12 @@
 //!
 //! The clauses of εpic's own axioms (equality, the encoding of a
 //! higher-order problem) and the definitions of a higher-order problem
-//! stay (`fixed`), and count as the others do. Equality cannot be read as
-//! true or false at will: it is never pure, and never blocks a clause.
+//! stay (`fixed`), and count as the others do. The argument needs every
+//! clause of the search to be there from the start: a search that makes
+//! definitions as it goes (lambda terms in `eres:pattern`) leaves nothing
+//! out. Equality cannot be read as
+//! true or false at will: it is never pure, never blocks a clause, and is
+//! never read as false by the filter.
 
 use crate::clausify::Lit;
 use crate::store::{Store, SymId};
@@ -142,6 +148,62 @@ pub fn blocked(st: &mut Store, clauses: &[&[Lit]], fixed: &[bool], out: &mut [bo
         n += 1;
         for k in std::mem::take(&mut waiting[c]) {
             queue.push(Reverse((cands[k].left, k)));
+        }
+    }
+    n
+}
+
+/// The semantic filter of iProver, on top symbols: every predicate is
+/// read as false, but those that a clause kept needs true. A clause with
+/// a negative literal of a predicate read as false is true; one without
+/// is kept, and the predicates of its positive literals are no longer
+/// read as false, which may keep others. The clauses true at the end go:
+/// with the predicates read as false made false, a model of the clauses
+/// kept, which have none of them, is one of those left out. Equality is
+/// never read as false; the clauses that stay (`fixed`) are kept first.
+pub fn semantic(st: &Store, clauses: &[&[Lit]], fixed: &[bool], out: &mut [bool]) -> usize {
+    // per clause left, the predicates of its negative literals still read
+    // as false; per predicate, the clauses with it negative
+    let mut waits = vec![0usize; clauses.len()];
+    let mut negative: FxHashMap<SymId, Vec<usize>> = FxHashMap::default();
+    for (i, c) in clauses.iter().enumerate().filter(|&(i, _)| !out[i]) {
+        let mut preds: Vec<SymId> = c.iter().filter(|l| !l.1).map(|l| st.atoms[l.0 as usize].pred).collect();
+        preds.retain(|&p| !equality(st, p));
+        preds.sort_unstable();
+        preds.dedup();
+        waits[i] = preds.len();
+        for p in preds {
+            negative.entry(p).or_default().push(i);
+        }
+    }
+    let mut kept = vec![false; clauses.len()];
+    let mut needed: FxHashSet<SymId> = FxHashSet::default();
+    let mut todo: Vec<SymId> = Vec::new();
+    let mut keep = |i: usize, kept: &mut [bool], todo: &mut Vec<SymId>| {
+        kept[i] = true;
+        for &(a, s) in clauses[i] {
+            let p = st.atoms[a as usize].pred;
+            if s && needed.insert(p) {
+                todo.push(p);
+            }
+        }
+    };
+    for i in (0..clauses.len()).filter(|&i| !out[i] && (fixed[i] || waits[i] == 0)) {
+        keep(i, &mut kept, &mut todo);
+    }
+    while let Some(p) = todo.pop() {
+        for &i in negative.get(&p).map_or(&[][..], |v| &v[..]) {
+            waits[i] -= 1;
+            if waits[i] == 0 && !kept[i] {
+                keep(i, &mut kept, &mut todo);
+            }
+        }
+    }
+    let mut n = 0;
+    for (o, k) in out.iter_mut().zip(kept) {
+        if !*o && !k {
+            *o = true;
+            n += 1;
         }
     }
     n
@@ -306,5 +368,25 @@ mod tests {
         let mut u = Unifier::default();
         assert!(!resolves_to_tautology(&mut st, &mut u, (&cs[0], 0, 0), (&cs[1], 0, 1)));
         assert_eq!(bce(&["p(a) q(b)", "-p(Y) -p(a)", "-q(b)"]), [false; 3]);
+    }
+
+    #[test]
+    fn the_filter_keeps_what_the_facts_reach() {
+        let semf = |cs: &[&str], fixed: &[bool]| left_out(cs, |st, cs, out| semantic(st, cs, fixed, out));
+        // p, then q, then r are needed true; s never is
+        let cs = ["-p q", "-q r", "-s t", "p", "-r"];
+        assert_eq!(semf(&cs, &[false; 5]), [false, false, true, false, false]);
+        // a clause that stays is kept: t is needed true
+        assert_eq!(semf(&["-s t", "-t"], &[false, false]), [true, true]);
+        assert_eq!(semf(&["-s t", "-t"], &[true, false]), [false, false]);
+        // a negative equation does not wait: p is needed true
+        let mut st = Store::new();
+        let cs = clauses(&mut st, &["p", "-p"]);
+        let (eq, c) = (st.sym("=", 2, true), st.sym("c", 0, false));
+        let c = st.app(c, Vec::new());
+        let e = st.atom(eq, vec![c, c]);
+        let all: [&[Lit]; 2] = [&[(e, false), cs[0][0]], &cs[1]];
+        let mut out = [false; 2];
+        assert_eq!(semantic(&st, &all, &[false; 2], &mut out), 0);
     }
 }

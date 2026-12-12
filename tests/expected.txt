@@ -333,3 +333,10 @@ goal.p                       Theorem              --strategies eres:sost:bce
 equality.p                   Theorem              --strategies eres:bce
 equality.p                   Theorem              --strategies eres:axioms:bce
 ho-choice.p                  Theorem              --strategies eres:lam:bce
+# the semantic filter; nothing is left out when eres makes lambda terms
+semantic.p                   Unsatisfiable        --strategies eres:semf
+semantic.p                   Unsatisfiable        --strategies eres:axioms:pure:bce:semf
+pelletier/p28.p              Theorem              --strategies eres:semf
+equality.p                   Theorem              --strategies eres:semf
+ho-choice.p                  Theorem              --strategies eres:lam:semf
+ho-induction.p               Theorem              --strategies eres:pattern:pure:bce:semf
