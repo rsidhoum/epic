@@ -193,3 +193,89 @@ fn form<'a>(f: &'a PForm, ids: &mut FxHashMap<Key<'a>, u32>, out: &mut Vec<u32>)
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `p(a, X)`: names in capitals are variables.
+    fn atom(p: &str, args: &[&str]) -> PForm {
+        let term = |a: &&str| {
+            if a.starts_with(char::is_uppercase) {
+                PTerm::Var(a.to_string())
+            } else {
+                PTerm::App(a.to_string(), Vec::new())
+            }
+        };
+        PForm::Atom(p.into(), args.iter().map(term).collect())
+    }
+
+    fn rule(p: &str, q: &str) -> PForm {
+        PForm::Imp(Box::new(atom(p, &["X"])), Box::new(atom(q, &["X"])))
+    }
+
+    fn statement(role: Role, form: PForm, file: &str) -> Statement {
+        let (role_name, file) = (String::new(), Arc::from(file));
+        Statement { name: String::new(), role, form, role_name, cnf: false, file, thf: None }
+    }
+
+    fn levels(forms: Vec<(Role, PForm)>, settings: Settings) -> Vec<u32> {
+        let statements: Vec<_> = forms.into_iter().map(|(r, f)| statement(r, f, "p")).collect();
+        Symbols::new(&statements).levels(&settings)
+    }
+
+    const U: u32 = UNREACHED;
+
+    #[test]
+    fn rounds_follow_the_rarest_symbols() {
+        let chain = || {
+            vec![
+                (Role::Conjecture, atom("a3", &["k"])),
+                (Role::Axiom, rule("a2", "a3")),
+                (Role::Axiom, rule("a1", "a2")),
+                (Role::Axiom, atom("a1", &["k"])),
+                (Role::Axiom, atom("b", &["k"])),
+            ]
+        };
+        // `b(k)` is triggered by `b` alone, which nothing reaches
+        assert_eq!(levels(chain(), Settings::default()), [0, 1, 2, 1, U]);
+        assert_eq!(levels(chain(), Settings { depth: 1, ..Settings::default() }), [0, 1, U, 1, U]);
+        // without a conjecture nothing is selected
+        let mut axioms = chain();
+        axioms[0].0 = Role::Axiom;
+        assert_eq!(levels(axioms, Settings::default()), [0; 5]);
+    }
+
+    #[test]
+    fn tolerance_and_threshold_let_common_symbols_trigger() {
+        // `mortal` and `socrates` are in three axioms each, `human` in two
+        let socrates = || {
+            vec![
+                (Role::Conjecture, atom("mortal", &["socrates"])),
+                (Role::Axiom, rule("human", "mortal")),
+                (Role::Axiom, atom("human", &["socrates"])),
+                (Role::Axiom, atom("mortal", &["fido"])),
+                (Role::Axiom, atom("mortal", &["tom"])),
+                (Role::Axiom, atom("greek", &["socrates"])),
+                (Role::Axiom, atom("bald", &["socrates"])),
+            ]
+        };
+        assert_eq!(levels(socrates(), Settings::default()), [0, U, U, U, U, U, U]);
+        let tolerance = Settings { tolerance: 15, ..Settings::default() };
+        assert_eq!(levels(socrates(), tolerance), [0, 1, 1, U, U, U, U]);
+        let threshold = Settings { threshold: 3, ..Settings::default() };
+        assert_eq!(levels(socrates(), threshold), [0, 1, 1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn own_axioms_are_kept_and_not_counted() {
+        let statements = [
+            statement(Role::Conjecture, atom("p", &["c"]), "p"),
+            statement(Role::Axiom, atom("r", &["c"]), "p"),
+            // counted, it would make `c` more common than `r`
+            statement(Role::Axiom, atom("s", &["c"]), EQUALITY_AXIOMS),
+        ];
+        assert_eq!(Symbols::new(&statements).levels(&Settings::default()), [0, 1, 0]);
+    }
+}

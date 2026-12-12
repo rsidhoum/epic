@@ -90,6 +90,8 @@ pub struct Stats {
     /// The input formulas the search uses (some are left out by the axiom
     /// selection, or by native equality).
     pub kept: usize,
+    /// The rounds of the axiom selection that reach an input.
+    pub levels: u32,
     pub rounds: usize,
     pub sat_ms: u128,
     pub certify_ms: u128,

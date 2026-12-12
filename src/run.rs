@@ -126,7 +126,7 @@ impl Run<'_> {
             "% search: {statistics}\n\
              % stats: rounds {} instances {} core {} types {} atoms {} clauses {} terms {} checked {}\n\
              % time(ms): total {} sat {} certify {}\n\
-             % inputs: kept {} of {}",
+             % inputs: kept {} of {}, levels {}",
             r.stats.rounds,
             r.instances(),
             proof.as_ref().map_or(0, |p| p.core.len()),
@@ -140,6 +140,7 @@ impl Run<'_> {
             r.stats.certify_ms,
             r.stats.kept,
             self.problem.inputs.len(),
+            r.stats.levels,
         );
         Answer { outcome, proof, statistics }
     }

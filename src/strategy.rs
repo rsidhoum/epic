@@ -162,7 +162,7 @@ impl Strategy {
             Kind::InstGen(s) => {
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, s.axioms, self.lambdas, self.noext, self.sine);
-                r.stats.kept = using.kept();
+                (r.stats.kept, r.stats.levels) = (using.kept(), using.levels());
                 let options = instgen::Options { cheapest_first: s.cheapest_first, ..options };
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
@@ -170,7 +170,7 @@ impl Strategy {
                 let lifted = problem.lift(st)?;
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.sine);
-                r.stats.kept = using.kept();
+                (r.stats.kept, r.stats.levels) = (using.kept(), using.levels());
                 let units = Units::new(r.st, &lifted, r.bot, o, &using);
                 Some(Box::new(Saturation::new(r, units)))
             }
@@ -178,7 +178,7 @@ impl Strategy {
                 let lifted = problem.lift(st)?;
                 let mut r = Refutation::new(st, problem, config);
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.sine);
-                r.stats.kept = using.kept();
+                (r.stats.kept, r.stats.levels) = (using.kept(), using.levels());
                 let eres = Eres::new(r.st, &lifted, r.bot, o, &using);
                 Some(Box::new(Saturation::new(r, eres)))
             }

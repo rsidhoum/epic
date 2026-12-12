@@ -33,12 +33,23 @@ pub struct Using<'a> {
     /// In a higher-order problem, the types of its symbols; per input
     /// formula, what it defines.
     pub higher: Option<(&'a Sorts, Vec<Option<Head>>)>,
+    /// Per input formula, the round of the axiom selection that reaches
+    /// it: 0 for the conjecture, `UNREACHED` if none does (see `sine`).
+    /// With the strategy's selection settings, or the default ones, even
+    /// if nothing is left out.
+    pub level: Vec<u32>,
 }
 
 impl Using<'_> {
     /// The number of input formulas used.
     pub fn kept(&self) -> usize {
         self.left_out.iter().filter(|&&x| !x).count()
+    }
+
+    /// The number of rounds of the selection that reach an input, the
+    /// conjecture's included.
+    pub fn levels(&self) -> u32 {
+        self.level.iter().filter(|&&l| l != UNREACHED).max().map_or(0, |&l| l + 1)
     }
 }
 
@@ -106,16 +117,18 @@ impl Problem {
         // equality stays a predicate if the problem has none, or if it has
         // epsilon terms, which equality does not see through
         let native = !axioms && !st.per_occurrence && self.statements.iter().any(eq);
-        let selected = sine.map(|s| self.symbols.levels(&s));
+        let levels = self.symbols.levels(&sine.unwrap_or_default());
         let left_out = |k: usize| {
             let s = &self.statements[k];
             // (the inequality of distinct objects is no theorem)
             native && eq(s) && !s.name.starts_with("epic_equality_distinct")
                 || !lambdas && &*s.file == TEMPLATES
                 || noext && &*s.file == EXTENSIONALITY
-                || selected.as_ref().is_some_and(|l| l.get(k) == Some(&UNREACHED))
+                || sine.is_some() && levels.get(k) == Some(&UNREACHED)
         };
         let all = |i: &Input| i.sources.iter().all(|&k| left_out(k));
+        let reached =
+            |i: &Input| i.sources.iter().map(|&k| levels.get(k).copied().unwrap_or(0)).min().unwrap_or(0);
         let higher = self.sorts.as_ref().map(|sorts| {
             let definition = |i: &Input| {
                 let s = &self.statements[i.sources[0]];
@@ -125,7 +138,9 @@ impl Problem {
         });
         let goal = |i: &Input| matches!(i.role, Role::Conjecture | Role::NegatedConjecture);
         let goal = self.inputs.iter().map(goal).collect();
-        Using { native, left_out: self.inputs.iter().map(all).collect(), goal, higher }
+        let (left_out, level) =
+            (self.inputs.iter().map(all).collect(), self.inputs.iter().map(reached).collect());
+        Using { native, left_out, goal, higher, level }
     }
 
     /// The problem with the definitions of some lambda terms, if any.
