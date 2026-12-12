@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Benchmark εpic on the TPTP library: the problems that are theorems or
 unsatisfiable, in first-order logic (FOF and CNF) or in higher-order logic
-(THF without type variables). Ctrl-C any time: the same command resumes.
+(THF without type variables), or those that are satisfiable, where a model
+is the answer. Ctrl-C any time: the same command resumes.
 
   tools/bench.py                         first-order, 10 s each
   tools/bench.py --equality no           only the problems without equality
@@ -9,6 +10,8 @@ unsatisfiable, in first-order logic (FOF and CNF) or in higher-order logic
   tools/bench.py --max-rating 0.3        only the easier ones
   tools/bench.py -t 30 --limit 100       30 s each, 100 problems evenly spread
   tools/bench.py --strategies eres,unit  these strategies, not epic's choice
+  tools/bench.py --status sat --strategies models
+                                         the satisfiable problems (SAT, CSA)
   tools/bench.py --list                  count the problems, run nothing
 
 The TPTP library is at --tptp, or $TPTP. Each problem runs in its own systemd
@@ -21,8 +24,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-GOOD = {"Theorem", "Unsatisfiable", "ContradictoryAxioms"}
-BAD = {"CounterSatisfiable", "Satisfiable"}
+PROOF = {"Theorem", "Unsatisfiable", "ContradictoryAxioms"}
+MODEL = {"CounterSatisfiable", "Satisfiable"}
+# the statuses of the SPC (its second part) in each selection
+KINDS = {"thm": "(THM|UNS|CAX)", "sat": "(SAT|CSA)", "any": "(THM|UNS|CAX|SAT|CSA)"}
 FIELDS = ["problem", "spc", "rating", "status", "wall", "strategy", "checked"]
 
 
@@ -41,6 +46,17 @@ def header(path):
     return None, None
 
 
+def good(spc):
+    """The statuses that answer a problem of this SPC: a model for a
+    satisfiable one, a proof for the others."""
+    return MODEL if spc.split("_")[1] in ("SAT", "CSA") else PROOF
+
+
+def bad(spc):
+    """The statuses that contradict the SPC."""
+    return PROOF if good(spc) is MODEL else MODEL
+
+
 def spc_class(row):
     """The class of a result row: the form, status and fragment of its SPC."""
     return "_".join(row["spc"].split("_")[:3])
@@ -51,12 +67,12 @@ def problems(a):
     if a.logic == "thf":
         form = r"\d\^\d"  # the file names of THF problems
         eq = {"any": "(EQU|NEQ)", "yes": "EQU", "no": "NEQ"}[a.equality]
-        spc_re = rf"TH0_(THM|UNS|CAX)_{eq}"
+        spc_re = rf"TH0_{KINDS[a.status]}_{eq}"
     else:
         form = r"\d[-+]\d"  # CNF (-) and FOF (+)
         # SEQ, PEQ: some equality, only equality
         eq = {"any": "(NEQ|SEQ|PEQ)", "yes": "(SEQ|PEQ)", "no": "NEQ"}[a.equality]
-        spc_re = rf"(FOF|CNF)_(THM|UNS|CAX)_(RFO|EPR)_{eq}"
+        spc_re = rf"(FOF|CNF)_{KINDS[a.status]}_(RFO|EPR)_{eq}"
     out = []
     for p in sorted((a.tptp / "Problems").glob("*/*.p")):
         if not re.search(form, p.name):
@@ -70,8 +86,9 @@ def problems(a):
     return out
 
 
-def run(a, epic, out, p):
-    """Run one problem; its exit code, status, time, winning strategy and proof check."""
+def run(a, epic, out, p, spc):
+    """Run one problem; its exit code, status, time, winning strategy and the
+    check of its proof or model."""
     cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={a.mem}", "-p", "MemorySwapMax=0"]
     cmd += [str(epic), "-t", str(a.time), "-v", "--tptp-root", str(a.tptp)]
     if not a.proofs:
@@ -93,8 +110,11 @@ def run(a, epic, out, p):
     status = m.group(1) if m else "MemoryOut" if rc in (-9, 137) else "Timeout" if rc is None else f"Error({rc})"
     w = re.search(r"% strategy: ([\w:]+)", s)
     c = re.search(r"^% stats: .*checked (\w+)", s, re.M)
-    ok = status in GOOD
-    return rc, status, wall, w.group(1) if ok and w else "", c.group(1) if ok and c else ""
+    checked = c.group(1) if c else ""
+    if status in MODEL:
+        checked = "yes" if "checked by evaluation" in s else "no"
+    ok = status in good(spc)
+    return rc, status, wall, w.group(1) if ok and w else "", checked if ok else ""
 
 
 def summary(rows, out):
@@ -103,12 +123,12 @@ def summary(rows, out):
     if not rows:
         return
     n = len(rows)
-    good = [r for r in rows if r["status"] in GOOD]
-    print(f"\n{len(good)} of {n} proved ({100 * len(good) / n:.1f}%)\n")
+    good_rows = [r for r in rows if r["status"] in good(r["spc"])]
+    print(f"\n{len(good_rows)} of {n} solved ({100 * len(good_rows) / n:.1f}%)\n")
 
     def table(title, key):
-        tot, ok = Counter(map(key, rows)), Counter(map(key, good))
-        print(f"{title:<20}{'proved':>8}{'of':>7}{'%':>8}")
+        tot, ok = Counter(map(key, rows)), Counter(map(key, good_rows))
+        print(f"{title:<20}{'solved':>8}{'of':>7}{'%':>8}")
         for k in sorted(tot):
             print(f"{k:<20}{ok[k]:>8}{tot[k]:>7}{100 * ok[k] / tot[k]:>8.1f}")
         print()
@@ -123,14 +143,14 @@ def summary(rows, out):
     table("rating", bucket)
     table("class", spc_class)
     print("status:  ", ", ".join(f"{k} {v}" for k, v in Counter(r["status"] for r in rows).most_common()))
-    print("first:   ", ", ".join(f"{k} {v}" for k, v in Counter(r["strategy"] for r in good).most_common()))
-    print("within:  ", ", ".join(f"{t} s {sum(float(r['wall']) <= t for r in good)}" for t in (0.1, 1, 2, 5, 10)))
-    wrong = [r["problem"] for r in rows if r["status"] in BAD]
+    print("first:   ", ", ".join(f"{k} {v}" for k, v in Counter(r["strategy"] for r in good_rows).most_common()))
+    print("within:  ", ", ".join(f"{t} s {sum(float(r['wall']) <= t for r in good_rows)}" for t in (0.1, 1, 2, 5, 10)))
+    wrong = [r["problem"] for r in rows if r["status"] in bad(r["spc"])]
     if wrong:
-        print("WRONG? (called satisfiable):", " ".join(wrong))
-    unchecked = [r["problem"] for r in good if r["checked"] != "yes"]
+        print("WRONG? (the answer contradicts the SPC):", " ".join(wrong))
+    unchecked = [r["problem"] for r in good_rows if r["checked"] != "yes"]
     if unchecked:
-        print("proved but not checked:", " ".join(unchecked))
+        print("solved but not checked:", " ".join(unchecked))
     print(f"\n{out}/results.csv")
 
 
@@ -145,6 +165,9 @@ def main():
                     help="first-order (FOF and CNF) or higher-order problems (fof)")
     ap.add_argument("--equality", choices=["any", "yes", "no"], default="any",
                     help="only the problems with equality, or without (any)")
+    ap.add_argument("--status", choices=["thm", "sat", "any"], default="thm",
+                    help="the theorems and unsatisfiable problems (THM, UNS, CAX), the satisfiable ones, "
+                         "whose answer is a model (SAT, CSA), or both (thm)")
     ap.add_argument("--min-rating", type=float, default=0.0, help="lowest TPTP rating (0)")
     ap.add_argument("--max-rating", type=float, default=1.0, help="highest TPTP rating (1)")
     ap.add_argument("--limit", type=int, help="only this many, evenly spread over the ratings")
@@ -170,6 +193,8 @@ def main():
     # the same command finds its results again
     commit = git("rev-parse", "--short", "HEAD") + ("-dirty" if git("status", "--porcelain", "src") else "")
     selection = a.logic + {"any": "", "yes": "-eq", "no": "-noeq"}[a.equality]
+    if a.status != "thm":
+        selection += f"-{a.status}"
     if (a.min_rating, a.max_rating) != (0.0, 1.0):
         selection += f"-r{a.min_rating:g}-{a.max_rating:g}"
     if a.limit:
@@ -200,7 +225,7 @@ def main():
         p, spc, rating = x
         if stop.is_set():
             return
-        rc, status, wall, strat, checked = run(a, epic, out, p)
+        rc, status, wall, strat, checked = run(a, epic, out, p, spc)
         with lock:
             if stop.is_set() or rc in (-2, 130):  # interrupted: not a result
                 return
@@ -209,8 +234,8 @@ def main():
             w.writerow(row)
             f.flush()
             k = sum(q.stem in done for q, _, _ in ps)
-            g = sum(done[q.stem]["status"] in GOOD for q, _, _ in ps if q.stem in done)
-            print(f"[{k}/{len(ps)}] {g} proved  {p.stem:<16} {rating:.2f}  {status:<14} {wall:5.1f} s  {strat}",
+            g = sum(done[q.stem]["status"] in good(s) for q, s, _ in ps if q.stem in done)
+            print(f"[{k}/{len(ps)}] {g} solved  {p.stem:<16} {rating:.2f}  {status:<14} {wall:5.1f} s  {strat}",
                   flush=True)
 
     with ThreadPoolExecutor(a.jobs) as ex:
