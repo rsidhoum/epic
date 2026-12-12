@@ -4,6 +4,7 @@ use super::{Eres, GUESS_COST, Origin, Sos, Task, clause_weight, lit_weight};
 use crate::clausify::Lit;
 use crate::queues::{Crit, Features, Queues};
 use crate::store::{Store, TermId};
+use crate::subsume::clause_mask;
 use crate::weights::Weigher;
 use std::time::Instant;
 
@@ -12,7 +13,9 @@ impl Eres {
     pub(super) fn enqueue(&mut self, st: &Store, id: u32, penalty: u32) {
         let c = &self.clauses[id as usize];
         let f = features(&mut self.weigher, &self.queues, st, &c.lits, c.weight, c.goal, penalty);
-        let f = Features { id, depth: c.depth, vars: c.nvars, ..f };
+        let hint = !self.hints.is_empty() && self.hints.aims(st, &c.lits, c.nvars, c.weight, c.mask, &c.fv);
+        self.stats.hinted += hint as usize;
+        let f = Features { id, depth: c.depth, vars: c.nvars, hint, ..f };
         if !self.queues.push(&f) {
             self.stats.unqueued += 1;
         }
@@ -28,8 +31,12 @@ impl Eres {
         let goal = premises().any(|c| c.goal);
         let (weight, penalty) = (clause_weight(st, lits), GUESS_COST * guesses);
         let f = features(&mut self.weigher, &self.queues, st, lits, weight, goal, penalty);
+        let hint = !self.hints.is_empty() && {
+            let (mask, fv) = (clause_mask(st, lits), crate::subsume::features(st, lits));
+            self.hints.aims(st, lits, n, weight, mask, &fv)
+        };
         let id = self.clauses.len() as u32;
-        self.queues.beyond(&Features { id, depth, vars: n, ..f })
+        self.queues.beyond(&Features { id, depth, vars: n, hint, ..f })
     }
 
     /// With `lrs`, when an update is due: set the limits of the queues to

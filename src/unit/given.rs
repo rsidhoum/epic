@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(options("w32:r8").unwrap().plan(), Plan::unit(8));
         assert_eq!(Some(options("neg:q=2w@neg/1age").unwrap().plan()), Plan::parse("2w@neg/1age"));
         assert!(options("q=1depth.w").is_some());
-        for refused in ["r4:q=1w", "q=1w:r4", "q=1x"] {
+        for refused in ["r4:q=1w", "q=1w:r4", "q=1x", "q=1hint.w", "q=1w@-hint"] {
             assert!(options(refused).is_none(), "{refused}");
         }
     }

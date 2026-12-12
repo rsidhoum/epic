@@ -35,6 +35,8 @@ pub enum Class {
     Horn,
     /// Descends from the goal: from the negated conjecture.
     Goal,
+    /// Subsumes a hint (`--hints`) that no given clause subsumed yet.
+    Hint,
 }
 
 impl Class {
@@ -46,6 +48,7 @@ impl Class {
             "ground" => Some(Class::Ground),
             "horn" => Some(Class::Horn),
             "goal" => Some(Class::Goal),
+            "hint" => Some(Class::Hint),
             _ => None,
         }
     }
@@ -216,6 +219,12 @@ impl Plan {
         self.queues().iter().any(|q| q.order().iter().any(|&(x, _)| x == c))
     }
 
+    /// Does a queue order by class `c`, or take only the clauses in it or
+    /// only those out of it?
+    pub fn uses_class(&self, c: Class) -> bool {
+        self.uses(Crit::Is(c)) || self.queues().iter().any(|q| q.only.is_some_and(|(x, _)| x == c))
+    }
+
     /// The queue of pick `part` of a round, and its picks from there to the
     /// end of its turn.
     fn queue_of(&self, mut part: u64) -> (usize, u64) {
@@ -250,6 +259,8 @@ pub struct Features {
     pub far: u32,
     /// It descends from the goal.
     pub goal: bool,
+    /// It subsumes a hint.
+    pub hint: bool,
 }
 
 /// Mixes the bits of `x` (the output function of splitmix64).
@@ -291,6 +302,7 @@ impl Features {
             Class::Ground => self.vars == 0,
             Class::Horn => self.plits <= 1,
             Class::Goal => self.goal,
+            Class::Hint => self.hint,
         }
     }
 }
@@ -766,6 +778,10 @@ mod tests {
         assert_eq!(is(f(3, 2, 1)), [false, false, false, false, false]);
         assert_eq!(is(f(2, 2, 0)), [false, true, false, true, false]);
         assert!(Features { goal: true, ..f(1, 1, 1) }.is(Class::Goal) && !f(1, 1, 1).is(Class::Goal));
+        assert!(Features { hint: true, ..f(1, 1, 1) }.is(Class::Hint) && !f(1, 1, 1).is(Class::Hint));
+        assert!(Plan::parse("1age/4hint.w").unwrap().uses_class(Class::Hint));
+        assert!(Plan::parse("1age/4w@-hint").unwrap().uses_class(Class::Hint));
+        assert!(!p.uses_class(Class::Hint) && p.uses_class(Class::Pos) && p.uses_class(Class::Goal));
         // units first, the lightest of them; then the others by weight
         let spec = [QueueSpec::new(1, &[(Crit::Is(Class::Unit), false), (Crit::W, false)], None)];
         let mut q = Queues::new(Plan::new(&spec));

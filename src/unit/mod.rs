@@ -38,7 +38,7 @@ use crate::clausify::{Lit, clause_form, distribute};
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
 use crate::problem::Using;
-use crate::queues::{Lrs, Plan, Queues};
+use crate::queues::{Class, Lrs, Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{Premise, closed_values};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -173,7 +173,7 @@ unit:vN     most distinct variables in a fact
 unit:rN     lightest facts taken per oldest one (4)
 unit:q=PLAN queues of facts, as eres:q=, in place of
             rN (default 4w/1age); @neg: only negative
-            facts
+            facts; no class hint
 unit:fwN    the weight w of the queues, as eres:fwN;
             also unit:vwN ewN pmN mlN cmN nwcN
 unit:seedN  the seed of rnd and rq, as eres:seedN
@@ -244,11 +244,13 @@ impl Default for Options {
 
 impl Options {
     /// Reads a setting of the strategy string (`neg`, `w48`); false if it
-    /// is not one of `unit`, or if it mixes `q=` with `rN`.
+    /// is not one of `unit`, if it mixes `q=` with `rN`, or if the plan
+    /// uses the class `hint`.
     pub fn set(&mut self, s: &str) -> bool {
         // a plan has digits, which `setting` would split at
         if let Some(plan) = s.strip_prefix("q=") {
-            self.plan = Plan::parse(plan).filter(|_| self.ratio.is_none());
+            // facts are never compared with hints
+            self.plan = Plan::parse(plan).filter(|p| self.ratio.is_none() && !p.uses_class(Class::Hint));
             return self.plan.is_some();
         }
         let (name, n) = crate::strategy::setting(s);

@@ -20,8 +20,8 @@ or THF without type variables.
       --print-tptp      print the problem, includes expanded, and stop
       --shuffle SEED    put the formulas, and the operands of &, | and <=> in
                         them, in an order drawn from SEED
-      --hints FILE      formulas (fof or cnf) that the search may aim at; they
-                        are never inputs
+      --hints FILE      formulas (fof or cnf) that the search may aim at, never
+                        inputs: see the class hint of eres:q=
   -h, --help            print this
   -V, --version         print the version
 

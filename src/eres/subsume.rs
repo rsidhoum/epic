@@ -667,7 +667,7 @@ fn cut(
         }
         cands.sort_unstable_by_key(|&(m, _)| m.count_ones());
         *tests += 1;
-        if !match_rest(st, d, c, cands, 0, 0, bind, trail, steps) {
+        if !match_rest(st, &d.lits, c, cands, 0, 0, bind, trail, steps) {
             continue;
         }
         // the variables of `d` are all bound: this only compares
@@ -681,9 +681,7 @@ fn cut(
 }
 
 /// Does clause `d` subsume the literals `c`: does some substitution map the
-/// literals of `d` to different literals of `c`? Each literal of `d` first
-/// gets the literals of `c` it matches on its own; the search then binds the
-/// literals with the fewest such matches first.
+/// literals of `d` to different literals of `c`? (`subsumes_lits`.)
 fn subsumes_ordered(
     st: &Store,
     d: &Clause,
@@ -693,14 +691,32 @@ fn subsumes_ordered(
     cands: &mut Vec<(u64, u8)>,
     steps: &mut usize,
 ) -> bool {
-    if d.lits.len() > c.len() || c.len() > 64 {
+    subsumes_lits(st, &d.lits, d.nvars, c, bind, trail, cands, steps)
+}
+
+/// Do the literals `d`, over the variables `0..nvars`, subsume the literals
+/// `c`? Each literal of `d` first gets the literals of `c` it matches on
+/// its own; the search then binds the literals with the fewest such
+/// matches first.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn subsumes_lits(
+    st: &Store,
+    d: &[Lit],
+    nvars: u32,
+    c: &[Lit],
+    bind: &mut Vec<Option<TermId>>,
+    trail: &mut Vec<u32>,
+    cands: &mut Vec<(u64, u8)>,
+    steps: &mut usize,
+) -> bool {
+    if d.len() > c.len() || c.len() > 64 {
         return false;
     }
     bind.clear();
-    bind.resize(d.nvars as usize, None);
+    bind.resize(nvars as usize, None);
     trail.clear();
     cands.clear();
-    for (j, &(da, ds)) in d.lits.iter().enumerate() {
+    for (j, &(da, ds)) in d.iter().enumerate() {
         let mut m = 0u64;
         for (i, &(ca, cs)) in c.iter().enumerate() {
             if cs == ds {
@@ -726,7 +742,7 @@ fn subsumes_ordered(
 #[allow(clippy::too_many_arguments)]
 fn match_rest(
     st: &Store,
-    d: &Clause,
+    d: &[Lit],
     c: &[Lit],
     cands: &[(u64, u8)],
     k: usize,
@@ -736,7 +752,7 @@ fn match_rest(
     steps: &mut usize,
 ) -> bool {
     let Some(&(m, j)) = cands.get(k) else { return true };
-    let da = d.lits[j as usize].0;
+    let da = d[j as usize].0;
     let mut free = m & !used;
     while free != 0 {
         let i = free.trailing_zeros() as usize;

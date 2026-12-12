@@ -273,3 +273,10 @@ ho-choice.p                  Theorem              --strategies eres:lam:updr
 # hints (--hints FILE): formulas that the search may aim at, never inputs
 # (-v: hints 2)
 lrs.p                        Unsatisfiable        --hints examples/hints/lrs.p --strategies eres
+# with the class hint in q=, the clauses that subsume a hint not met yet
+# come first: 11 given clauses instead of 28 (-v: hinted 2, hints_met 2);
+# without hints the class is empty
+lrs.p                        Unsatisfiable        --hints examples/hints/lrs.p --strategies eres:act14:q=1age/4hint.w
+lrs.p                        GaveUp               --strategies eres:act14:q=1age/4hint.w
+lrs.p                        Unsatisfiable        --hints examples/hints/lrs.p --strategies eres:act30:lrs1:q=1age/4hint.w
+lrs.p                        Unsatisfiable        --hints examples/hints/lrs.p --strategies eres:keep10:q=1w@hint/1age

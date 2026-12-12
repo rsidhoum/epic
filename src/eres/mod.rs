@@ -42,7 +42,8 @@
 //! times; with `depth`, the oldest clause is the one fewest inference steps
 //! from the input, the lightest of those, as Vampire's age is. Those are
 //! queues of a plan, which `q=` replaces (`crate::queues`); with `wait`,
-//! the input clauses wait in the queues too. With `lrs`, a new clause that
+//! the input clauses wait in the queues too; a plan may give first the
+//! clauses that subsume a hint (`hints`). With `lrs`, a new clause that
 //! the queues will not give before the end of the search (as the picks so
 //! far let one estimate) is dropped at once. Forward subsumption against
 //! the active clauses (`subsume`). Unit deletion by the active unit clauses
@@ -66,6 +67,7 @@ mod abstraction;
 mod beta;
 mod equality;
 mod given;
+mod hints;
 mod select;
 mod subsume;
 
@@ -76,7 +78,7 @@ use crate::index::fingerprint::{Index, fingerprint};
 use crate::index::pdtree::PDTree;
 use crate::order::{lit_gt, maximal};
 use crate::problem::Using;
-use crate::queues::{Lrs, Plan, Queues};
+use crate::queues::{Class, Lrs, Plan, Queues};
 use crate::refutation::{Pair, chain, own_terms};
 use crate::rewrite::{closed_values, tidy};
 use crate::store::{AtomId, Store, SymId, TermId};
@@ -89,6 +91,7 @@ use crate::weights::{Weigher, Weights, goal_symbols};
 use abstraction::Abstraction;
 use beta::Beta;
 use equality::{Equality, Simplified};
+use hints::Hints;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -167,6 +170,10 @@ struct Stats {
     pub limited: usize,
     /// Waiting clauses deleted by `keepN`.
     pub pruned: usize,
+    /// Clauses put in the queues that subsume a hint not met yet.
+    pub hinted: usize,
+    /// Hints met: subsumed by a given clause.
+    pub hints_met: usize,
     /// Literals deleted by unit clauses.
     pub deleted_lits: usize,
     /// Literals deleted by subsumption resolution (`fsr`).
@@ -283,6 +290,8 @@ eres:q=PLAN queues of given clauses, in place of aN
             neg pos (no positive, no negative
             literal) unit ground horn goal
             (descends from the negated conjecture)
+            hint (subsumes a clause of --hints that
+            no given clause subsumes yet)
 eres:seedN  the seed of rnd and rq (0)
 eres:rq     the queue of each pick is drawn at
             random, with the odds of its picks
@@ -575,6 +584,8 @@ pub struct Eres {
     queues: Queues,
     /// With `lrs`, when to set the limits of the queues.
     lrs: Option<Lrs>,
+    /// The hints, if a queue uses the class `hint`.
+    hints: Hints,
     weigher: Weigher,
     opts: Options,
     bot: TermId,
@@ -616,6 +627,22 @@ fn lit_weight(st: &Store, a: AtomId) -> u32 {
 
 fn clause_weight(st: &Store, lits: &[Lit]) -> u32 {
     lits.iter().fold(0u32, |w, &(a, _)| w.saturating_add(lit_weight(st, a)))
+}
+
+/// The literals `lits` with their variables numbered `0..` in order of
+/// occurrence, and those variables in that order.
+fn numbered(st: &mut Store, lits: &[Lit]) -> (Vec<Lit>, Vec<u32>) {
+    let mut order: Vec<u32> = Vec::new();
+    for &(a, _) in lits {
+        for &t in st.atoms[a as usize].args.clone().iter() {
+            vars_of(st, t, &mut order);
+        }
+    }
+    let map: FxHashMap<u32, TermId> = order.iter().enumerate().map(|(j, &v)| (v, st.var(j as u32))).collect();
+    let env = |v: u32| map.get(&v).copied();
+    let mut memo = FxHashMap::default();
+    let lits = lits.iter().map(|&(a, s)| (st.subst_atom(a, &env, &mut memo), s)).collect();
+    (lits, order)
 }
 
 /// Renumber the variables of a derived clause after some of its literals
@@ -719,6 +746,7 @@ impl Eres {
             inputs_left: VecDeque::new(),
             queues: Queues::new(opts.plan()),
             lrs: (opts.lrs != 0).then(|| Lrs::new(opts.lrs, opts.act)),
+            hints: Hints::default(),
             weigher: Weigher::new(opts.weights, None),
             opts,
             bot,
@@ -796,6 +824,9 @@ impl Eres {
         if opts.sos != Sos::Off {
             me.support();
         }
+        if opts.plan().uses_class(Class::Hint) {
+            me.hints = Hints::new(st, using.hints);
+        }
         if opts.wait {
             me.wait_inputs(st);
         }
@@ -808,18 +839,7 @@ impl Eres {
         if tree_size(st, &lits) > MAX_SIZE {
             return None;
         }
-        // number its variables in order of occurrence
-        let mut order: Vec<u32> = Vec::new();
-        for &(a, _) in &lits {
-            for &t in st.atoms[a as usize].args.clone().iter() {
-                vars_of(st, t, &mut order);
-            }
-        }
-        let map: FxHashMap<u32, TermId> =
-            order.iter().enumerate().map(|(j, &v)| (v, st.var(j as u32))).collect();
-        let env = |v: u32| map.get(&v).copied();
-        let mut memo = FxHashMap::default();
-        let lits: Vec<Lit> = lits.iter().map(|&(a, s)| (st.subst_atom(a, &env, &mut memo), s)).collect();
+        let (lits, order) = numbered(st, &lits);
         let gv = &self.gvars[input as usize];
         let ids: Box<[u32]> = order.iter().map(|&v| gv[v as usize].0).collect();
         let own = gv.clone().into_boxed_slice();
@@ -903,6 +923,10 @@ impl Eres {
         self.stats.us_make += t0.elapsed().as_micros() as u64;
         self.stats.given += 1;
         self.clauses[g as usize].active = true;
+        if !self.hints.is_empty() {
+            let c = &self.clauses[g as usize];
+            self.stats.hints_met += self.hints.meet(st, &c.lits, c.nvars, c.weight, c.mask, &c.fv);
+        }
         let lits = self.clauses[g as usize].lits.clone();
         if lits.len() == 1 {
             let (a, s) = lits[0];

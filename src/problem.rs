@@ -42,6 +42,8 @@ pub struct Using<'a> {
     /// strategy's selection settings, or the default ones, even if nothing
     /// is left out.
     pub level: Vec<u32>,
+    /// The formulas of `--hints`.
+    pub hints: &'a [Statement],
 }
 
 impl Using<'_> {
@@ -166,7 +168,7 @@ impl Problem {
         let goal = self.goals(select.guess);
         let (left_out, level) =
             (self.inputs.iter().map(all).collect(), self.inputs.iter().map(reached).collect());
-        Using { native, left_out, goal, higher, level }
+        Using { native, left_out, goal, higher, level, hints: &self.hints }
     }
 
     /// The problem with the definitions of some lambda terms, if any.
