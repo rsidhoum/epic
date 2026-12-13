@@ -44,9 +44,11 @@ const CHECK_CONFLICTS: usize = 10_000;
 
 /// The most steps of the walks of one input formula, beyond one per node
 /// of its statements: past them, or past the deadline, the input keeps
-/// its formula. A universal quantifier with copies walks its body once per
-/// copy, and the quantifiers that float out of the copies beside one of
-/// them under a disjunction with each copy: with such quantifiers nested,
+/// its formula. A step is a node of F with a quantifier of M left to place
+/// in it: each copy of a universal quantifier walks only the parts of its
+/// body where it places some, so many copies over a large body stay cheap.
+/// But the quantifiers that float out of the copies beside one of them
+/// under a disjunction go with each copy: with such quantifiers nested,
 /// the walk grows exponentially.
 const WALK_STEPS: usize = 10_000;
 
@@ -692,7 +694,7 @@ fn certify(
                         &mut steps,
                         config,
                     );
-                    walk.is_some_and(|mut w| w.run(&before[k].form, pol).is_some())
+                    walk.is_some_and(|mut w| w.run().is_some())
                 });
             if walked && certified(st, f.form, &mine.all, m.form, config) {
                 search[i] = m.form;
@@ -859,9 +861,44 @@ fn nodes(f: &PForm, pol: i8, parent: Option<usize>, out: &mut Vec<Node>, of: &mu
     out[me].quantifiers.1 = of.len();
 }
 
+/// A subformula of F, for `Walk::form`.
+struct Part<'a> {
+    form: &'a PForm,
+    /// The first subformula outside it, after it in preorder.
+    next: usize,
+    /// The quantifiers in it, in the preorder of `quantifiers`: their
+    /// start and end.
+    quantifiers: (usize, usize),
+}
+
+/// The subformulas of `f`, `f` included, in preorder in `out`, where
+/// `count` is the number of quantifiers before `f`.
+fn parts<'a>(f: &'a PForm, out: &mut Vec<Part<'a>>, count: &mut usize) {
+    let me = out.len();
+    out.push(Part { form: f, next: 0, quantifiers: (*count, 0) });
+    match f {
+        PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => {}
+        PForm::Not(a) => parts(a, out, count),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| parts(x, out, count)),
+        PForm::Imp(a, b) | PForm::Iff(a, b) => {
+            parts(a, out, count);
+            parts(b, out, count);
+        }
+        PForm::Forall(vs, body) | PForm::Exists(vs, body) => {
+            *count += vs.len();
+            parts(body, out, count);
+        }
+    }
+    out[me].next = out.len();
+    out[me].quantifiers.1 = *count;
+}
+
 /// The walk down a statement F that gives the links to its rewriting M.
 struct Walk<'a> {
     st: &'a mut Store,
+    /// The subformulas of F, in preorder (see `parts`), and its polarity.
+    f_parts: Vec<Part<'a>>,
+    pol: i8,
     /// The records of the translations of F and of M, by name.
     f_records: &'a FxHashMap<String, (u32, TermId)>,
     m_records: &'a FxHashMap<String, (u32, TermId)>,
@@ -872,8 +909,8 @@ struct Walk<'a> {
     m_quantifiers: Vec<Quantifier>,
     /// Per quantifier of M, the place of the quantifier of F it comes from.
     from: Vec<usize>,
-    /// Per quantifier of F, by name: its occurrences in M, in order.
-    occurrences: FxHashMap<String, Vec<usize>>,
+    /// Per quantifier of F, in preorder: its occurrences in M, in order.
+    occurrences: Vec<Vec<usize>>,
     /// The values of the variables of F, and of those of M: the two
     /// translations number their variables alike, so they need two maps.
     f_values: FxHashMap<u32, TermId>,
@@ -899,7 +936,7 @@ impl<'a> Walk<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         st: &'a mut Store,
-        f: &PForm,
+        f: &'a PForm,
         m: &PForm,
         pol: i8,
         origin: &FxHashMap<String, String>,
@@ -911,22 +948,26 @@ impl<'a> Walk<'a> {
     ) -> Option<Self> {
         let mut fq = Vec::new();
         quantifiers(f, pol, &mut fq);
+        let mut occurrences = vec![Vec::new(); fq.len()];
         let f_place: FxHashMap<String, (usize, usize)> =
             fq.into_iter().enumerate().map(|(i, q)| (q.name, (i, q.end))).collect();
+        let mut f_parts = Vec::new();
+        parts(f, &mut f_parts, &mut 0);
         let mut m_quantifiers = Vec::new();
         quantifiers(m, pol, &mut m_quantifiers);
         let mut from = Vec::with_capacity(m_quantifiers.len());
-        let mut occurrences: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         for (j, q) in m_quantifiers.iter().enumerate() {
-            let name = origin.get(&q.name).unwrap_or(&q.name);
-            from.push(f_place.get(name)?.0);
-            occurrences.entry(name.clone()).or_default().push(j);
+            let place = f_place.get(origin.get(&q.name).unwrap_or(&q.name))?.0;
+            from.push(place);
+            occurrences[place].push(j);
         }
         let (mut m_nodes, mut node_of) = (Vec::new(), Vec::new());
         nodes(m, pol, None, &mut m_nodes, &mut node_of);
         let met = vec![false; m_quantifiers.len()];
         Some(Walk {
             st,
+            f_parts,
+            pol,
             f_records,
             m_records,
             f_place,
@@ -944,12 +985,11 @@ impl<'a> Walk<'a> {
         })
     }
 
-    /// Walk down `f`, of polarity `pol`; `None` if the walk fails, runs
-    /// out of steps or past the deadline, or leaves a quantifier of M
-    /// unmet.
-    fn run(&mut self, f: &PForm, pol: i8) -> Option<()> {
+    /// Walk down F; `None` if the walk fails, runs out of steps or past
+    /// the deadline, or leaves a quantifier of M unmet.
+    fn run(&mut self) -> Option<()> {
         let all = vec![true; self.m_quantifiers.len()];
-        self.form(f, pol, &all)?;
+        self.form(0, self.pol, &all)?;
         self.met.iter().all(|&m| m).then_some(())
     }
 
@@ -961,38 +1001,55 @@ impl<'a> Walk<'a> {
         self.st.is_ground(t).then_some(t)
     }
 
-    /// Walk down `f`, of polarity `pol`, where `may` marks the quantifiers
-    /// of M that the quantifiers of `f` may meet.
-    fn form(&mut self, f: &PForm, pol: i8, may: &[bool]) -> Option<()> {
+    /// Walk down the subformula `i` of F (see `parts`), of polarity `pol`,
+    /// where `may` marks the quantifiers of M that its quantifiers may
+    /// meet. A subformula where they meet none gives no link and meets
+    /// nothing: the walk skips it, without a step.
+    fn form(&mut self, i: usize, pol: i8, may: &[bool]) -> Option<()> {
+        let (start, end) = self.f_parts[i].quantifiers;
+        if !self.occurrences[start..end].iter().flatten().any(|&m| may[m]) {
+            return Some(());
+        }
         if *self.steps == 0 || self.config.expired() {
             return None;
         }
         *self.steps -= 1;
+        // the first operand is the subformula after f, and each other one
+        // the first after the subformulas of the one before
+        let (f, a) = (self.f_parts[i].form, i + 1);
         match f {
             PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => Some(()),
-            PForm::Not(a) => self.form(a, -pol, may),
-            PForm::And(xs) | PForm::Or(xs) => xs.iter().try_for_each(|x| self.form(x, pol, may)),
-            PForm::Imp(a, b) => {
+            PForm::Not(_) => self.form(a, -pol, may),
+            PForm::And(xs) | PForm::Or(xs) => {
+                let mut j = a;
+                for _ in xs {
+                    self.form(j, pol, may)?;
+                    j = self.f_parts[j].next;
+                }
+                Some(())
+            }
+            PForm::Imp(..) => {
                 self.form(a, -pol, may)?;
-                self.form(b, pol, may)
+                self.form(self.f_parts[a].next, pol, may)
             }
-            PForm::Iff(a, b) => {
+            PForm::Iff(..) => {
                 self.form(a, 0, may)?;
-                self.form(b, 0, may)
+                self.form(self.f_parts[a].next, 0, may)
             }
-            PForm::Forall(vs, body) | PForm::Exists(vs, body) => {
+            PForm::Forall(vs, _) | PForm::Exists(vs, _) => {
                 let [x] = &vs[..] else { return None };
-                self.quantifier(x, matches!(f, PForm::Exists(..)), body, pol, may)
+                self.quantifier(x, matches!(f, PForm::Exists(..)), a, pol, may)
             }
         }
     }
 
-    /// The quantifier of F on `x`, as `form`.
-    fn quantifier(&mut self, x: &str, exists: bool, body: &PForm, pol: i8, may: &[bool]) -> Option<()> {
+    /// The quantifier of F on `x`, whose body is the subformula `body`, as
+    /// `form`.
+    fn quantifier(&mut self, x: &str, exists: bool, body: usize, pol: i8, may: &[bool]) -> Option<()> {
         let &(v, open) = self.f_records.get(x)?;
         let phi = self.value(open, true)?;
-        let occ: Vec<usize> =
-            self.occurrences.get(x).map_or(Vec::new(), |o| o.iter().copied().filter(|&m| may[m]).collect());
+        let place = *self.f_place.get(x)?;
+        let occ: Vec<usize> = self.occurrences[place.0].iter().copied().filter(|&m| may[m]).collect();
         if occ.is_empty() {
             // the rewriting dropped it (a quantifier without its variable),
             // or its occurrences go with another copy (`once`)
@@ -1009,7 +1066,6 @@ impl<'a> Walk<'a> {
         for &m in &occ {
             rest[m] = false;
         }
-        let place = *self.f_place.get(x)?;
         let pols: Vec<i8> = occ.iter().map(|&m| self.m_quantifiers[m].pol).collect();
         if pol == 0 && pols.iter().all(|&p| p == 0) {
             // under an equivalence in F and in M: of both forces, so the
@@ -1096,14 +1152,15 @@ impl<'a> Walk<'a> {
         once
     }
 
-    /// Walk down `body`, the body of the quantifier of F at `place` (see
-    /// `f_place`) whose occurrences in M are `occ`; but with one occurrence
-    /// whose term is that of F (`same`), and no quantifier of M from inside
-    /// F's quantifier outside it, the bodies are the same formula: no links
-    /// are needed below, and the quantifiers inside the occurrence are met.
+    /// Walk down the subformula `body` of F, the body of the quantifier of
+    /// F at `place` (see `f_place`) whose occurrences in M are `occ`; but
+    /// with one occurrence whose term is that of F (`same`), and no
+    /// quantifier of M from inside F's quantifier outside it, the bodies
+    /// are the same formula: no links are needed below, and the
+    /// quantifiers inside the occurrence are met.
     fn below(
         &mut self,
-        body: &PForm,
+        body: usize,
         pol: i8,
         may: &[bool],
         place: (usize, usize),
@@ -1317,6 +1374,29 @@ mod tests {
         assert_eq!(counts(14, &config()), Counts { changed: 1, fallback: 1, links: 0 });
         let late = Config { deadline: Some(Instant::now()), ..config() };
         assert_eq!(counts(3, &late), Counts { changed: 1, fallback: 1, links: 0 });
+    }
+
+    /// Each copy walks only the subformulas with a quantifier left to
+    /// place: many copies of a quantifier over a large body fit the steps.
+    /// (Walked whole per copy, these took 22651, 10201 and 18013 steps, for
+    /// 10152, 10103 and 16005 allowed.)
+    #[test]
+    fn many_copies_fit_the_steps() {
+        let counts = |f: &str| {
+            let (mut st, problem) = problem(&[f], None);
+            let ms = Settings { ms: true, ..Settings::default() };
+            rewrite(&mut st, &problem, ms, &config()).expect("first-order").counts
+        };
+        let join = |n: usize, atom: &dyn Fn(usize) -> String, op: &str| {
+            (1..=n).map(atom).collect::<Vec<_>>().join(op)
+        };
+        let dist = format!("! [X] : ({})", join(150, &|i| format!("a{i}(X)"), " & "));
+        assert_eq!(counts(&dist), Counts { changed: 1, fallback: 0, links: 150 });
+        let dist2 = format!("! [X,Y] : ({})", join(100, &|i| format!("a{i}(X,Y)"), " & "));
+        assert_eq!(counts(&dist2), Counts { changed: 1, fallback: 0, links: 200 });
+        let wide = |j: usize| format!("({})", join(2000, &|i| format!("q{j}_{i}(X)"), " | "));
+        let wide = format!("! [X] : ({})", join(3, &wide, " & "));
+        assert_eq!(counts(&wide), Counts { changed: 1, fallback: 0, links: 3 });
     }
 
     /// A rewriting that does not follow falls back to the input formula.
