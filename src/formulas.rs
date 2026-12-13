@@ -53,6 +53,23 @@ const CHECK_CONFLICTS: usize = 10_000;
 /// exponentially.
 const WALK_STEPS: usize = 10_000;
 
+/// The most size of the links of one input formula, beyond the size of its
+/// statements: each link counts the size of the body that its critical
+/// formula instantiates (see `size`). Past it, the input keeps its
+/// formula. The steps do not bound this size: a copy of a universal
+/// quantifier may take a single step, but its link instantiates the whole
+/// body, so n copies over a body of size n make links of size n^2, all of
+/// which the store keeps and the check encodes.
+const LINK_SIZE: usize = 100_000;
+
+/// What the walks of one input formula may still spend.
+struct Budget {
+    /// The steps left (`WALK_STEPS`).
+    steps: usize,
+    /// The size left to the links (`LINK_SIZE`).
+    size: usize,
+}
+
 /// The settings that rewrite the input formulas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -676,7 +693,8 @@ fn certify(
             let i = input_of[sub[f.sources[0]]];
             let mut mine = Links::default();
             // the walks of the statements of an input share its budget
-            let mut steps = WALK_STEPS + f.sources.iter().map(|&j| size(&before[sub[j]].form)).sum::<usize>();
+            let n: usize = f.sources.iter().map(|&j| size(&before[sub[j]].form)).sum();
+            let mut budget = Budget { steps: WALK_STEPS + n, size: LINK_SIZE + n };
             // the renamed statements must give the input formula itself
             let walked = f.form == problem.inputs[i].form
                 && f.sources.iter().all(|&j| {
@@ -692,7 +710,7 @@ fn certify(
                         &f_records,
                         &m_records,
                         &mut mine,
-                        &mut steps,
+                        &mut budget,
                         config,
                     );
                     walk.is_some_and(|mut w| w.run().is_some())
@@ -760,12 +778,17 @@ struct Links {
 }
 
 impl Links {
-    /// The critical formula of `e` at `t`, unless the terms are the same.
-    fn add(&mut self, st: &mut Store, e: TermId, t: TermId) {
-        if e != t && self.seen.insert((e, t)) {
+    /// The critical formula of `e` at `t`, unless the terms are the same or
+    /// it is already made. Its body has size `size`, which it takes from
+    /// `left`: `None` past it.
+    fn add(&mut self, st: &mut Store, e: TermId, t: TermId, size: usize, left: &mut usize) -> Option<()> {
+        if e != t && !self.seen.contains(&(e, t)) {
+            *left = left.checked_sub(size)?;
+            self.seen.insert((e, t));
             let f = st.critical(e, t);
             self.all.push((e, t, f));
         }
+        Some(())
     }
 
     fn extend(&mut self, other: Links) {
@@ -785,29 +808,30 @@ struct Quantifier {
     pol: i8,
     /// The end of the quantifiers inside it, which follow it in preorder.
     end: usize,
+    /// The size of its body (see `size`).
+    size: usize,
 }
 
-/// The quantifiers of `f` in preorder, where `f` has polarity `pol`.
-fn quantifiers(f: &PForm, pol: i8, out: &mut Vec<Quantifier>) {
-    match f {
-        PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => {}
+/// The quantifiers of `f` in preorder, where `f` has polarity `pol`; the
+/// size of `f` (see `size`).
+fn quantifiers(f: &PForm, pol: i8, out: &mut Vec<Quantifier>) -> usize {
+    1 + match f {
+        PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => 0,
         PForm::Not(a) => quantifiers(a, -pol, out),
-        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| quantifiers(x, pol, out)),
-        PForm::Imp(a, b) => {
-            quantifiers(a, -pol, out);
-            quantifiers(b, pol, out);
-        }
-        PForm::Iff(a, b) => {
-            quantifiers(a, 0, out);
-            quantifiers(b, 0, out);
-        }
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().map(|x| quantifiers(x, pol, out)).sum(),
+        PForm::Imp(a, b) => quantifiers(a, -pol, out) + quantifiers(b, pol, out),
+        PForm::Iff(a, b) => quantifiers(a, 0, out) + quantifiers(b, 0, out),
         PForm::Forall(vs, body) | PForm::Exists(vs, body) => {
             let start = out.len();
             let exists = matches!(f, PForm::Exists(..));
-            out.extend(vs.iter().map(|v| Quantifier { name: v.clone(), exists, pol, end: 0 }));
-            quantifiers(body, pol, out);
+            out.extend(vs.iter().map(|v| Quantifier { name: v.clone(), exists, pol, end: 0, size: 0 }));
+            let size = quantifiers(body, pol, out);
             let end = out.len();
-            out[start..start + vs.len()].iter_mut().for_each(|q| q.end = end);
+            for q in &mut out[start..start + vs.len()] {
+                q.end = end;
+                q.size = size;
+            }
+            size
         }
     }
 }
@@ -957,16 +981,16 @@ struct Walk<'a> {
     /// Per quantifier of M: has the walk met it?
     met: Vec<bool>,
     links: &'a mut Links,
-    /// The steps left to the walks of the input formula (`WALK_STEPS`),
-    /// and the deadline.
-    steps: &'a mut usize,
+    /// What the walks of the input formula may still spend, and the
+    /// deadline.
+    budget: &'a mut Budget,
     config: &'a Config,
 }
 
 impl<'a> Walk<'a> {
     /// The walk from `f`, of polarity `pol`, to `m`, where `origin` gives
-    /// the quantifier of F of each renamed quantifier of M, with the steps
-    /// left (`WALK_STEPS`) and the deadline of `config`. `None` if some
+    /// the quantifier of F of each renamed quantifier of M, with what is
+    /// left of `budget` and the deadline of `config`. `None` if some
     /// quantifier of M comes from none of F.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -978,7 +1002,7 @@ impl<'a> Walk<'a> {
         f_records: &'a FxHashMap<String, (u32, TermId)>,
         m_records: &'a FxHashMap<String, (u32, TermId)>,
         links: &'a mut Links,
-        steps: &'a mut usize,
+        budget: &'a mut Budget,
         config: &'a Config,
     ) -> Option<Self> {
         let mut fq = Vec::new();
@@ -1016,13 +1040,13 @@ impl<'a> Walk<'a> {
             node_of,
             met,
             links,
-            steps,
+            budget,
             config,
         })
     }
 
-    /// Walk down F; `None` if the walk fails, runs out of steps or past
-    /// the deadline, or leaves a quantifier of M unmet.
+    /// Walk down F; `None` if the walk fails, runs out of its budget or
+    /// past the deadline, or leaves a quantifier of M unmet.
     fn run(&mut self) -> Option<()> {
         let all = self.may(vec![true; self.m_quantifiers.len()], (0, self.occurrences.len()));
         self.form(0, self.pol, &all)?;
@@ -1065,10 +1089,10 @@ impl<'a> Walk<'a> {
         if may.first(start, end).is_none() {
             return Some(());
         }
-        if *self.steps == 0 || self.config.expired() {
+        if self.budget.steps == 0 || self.config.expired() {
             return None;
         }
-        *self.steps -= 1;
+        self.budget.steps -= 1;
         // the first operand is the subformula after f, and the second one
         // the first after the subformulas of the first
         let (f, a) = (self.f_parts[i].form, i + 1);
@@ -1155,9 +1179,11 @@ impl<'a> Walk<'a> {
             // first copy takes every float, the others only the floats that
             // they share a disjunction with (see `shared`)
             let floats = if occ.len() > 1 { self.floats(&occ, &rest) } else { Vec::new() };
+            // the critical formulas of F's term instantiate F's body
+            let size = self.f_parts[body].next - body;
             for (k, &m) in occ.iter().enumerate() {
                 let (w, mu) = mus[k];
-                self.links.add(self.st, phi, mu);
+                self.links.add(self.st, phi, mu, size, &mut self.budget.size)?;
                 self.f_values.insert(v, mu);
                 self.m_values.insert(w, mu);
                 let mut mine = rest.clone();
@@ -1176,8 +1202,9 @@ impl<'a> Walk<'a> {
             Some(())
         } else {
             self.f_values.insert(v, phi);
-            for &(w, mu) in &mus {
-                self.links.add(self.st, mu, phi);
+            // those of M's terms instantiate M's bodies
+            for (&(w, mu), &m) in mus.iter().zip(&occ) {
+                self.links.add(self.st, mu, phi, self.m_quantifiers[m].size, &mut self.budget.size)?;
                 self.m_values.insert(w, phi);
             }
             let rest = self.may(rest, inner);
@@ -1489,6 +1516,26 @@ mod tests {
         let wide = |j: usize| format!("({})", join(2000, &|i| format!("q{j}_{i}(X)"), " | "));
         let wide = format!("! [X] : ({})", join(3, &wide, " & "));
         assert_eq!(counts(&wide), Counts { changed: 1, fallback: 0, links: 3 });
+    }
+
+    /// The link of each copy of a universal quantifier instantiates F's
+    /// whole body: on n conjuncts, n links of size n + 1, for `LINK_SIZE`
+    /// and the size of the statement, n + 2. Past it, the input keeps its
+    /// formula, though the walk takes a single step. The link of each copy
+    /// of an existential quantifier instantiates M's body only: on n
+    /// disjuncts, n links of size 1.
+    #[test]
+    fn the_links_have_a_budget() {
+        let counts = |n: usize, op: &str| {
+            let body: Vec<String> = (1..=n).map(|i| format!("a{i}(X)")).collect();
+            let q = if op == "&" { "!" } else { "?" };
+            let (mut st, problem) = problem(&[&format!("{q} [X] : ({})", body.join(op))], None);
+            let ms = Settings { ms: true, ..Settings::default() };
+            rewrite(&mut st, &problem, ms, &config()).expect("first-order").counts
+        };
+        assert_eq!(counts(316, "&"), Counts { changed: 1, fallback: 0, links: 316 });
+        assert_eq!(counts(317, "&"), Counts { changed: 1, fallback: 1, links: 0 });
+        assert_eq!(counts(1000, "|"), Counts { changed: 1, fallback: 0, links: 1000 });
     }
 
     /// A rewriting that does not follow falls back to the input formula.
