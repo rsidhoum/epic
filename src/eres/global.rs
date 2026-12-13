@@ -106,10 +106,13 @@ impl Ground {
     }
 
     /// The literals that hold without assumptions, but those that a unit
-    /// clause states: each with the `eres` clauses that imply it. None once
-    /// the clauses held conflict, as with `probe`: that happens only when
-    /// their refutation was dropped, its equality lemmas out of reach.
-    pub fn root_units(&mut self) -> Vec<(Lit, Vec<u32>)> {
+    /// clause states: each with the `eres` clauses that imply it, if they
+    /// are at most `most`. The walk for each stops past `most` clauses, so
+    /// that the time is linear in the literals (a long chain of
+    /// implications would make it quadratic). None once the clauses held
+    /// conflict, as with `probe`: that happens only when their refutation
+    /// was dropped, its equality lemmas out of reach.
+    pub fn root_units(&mut self, most: usize) -> Vec<(Lit, Vec<u32>)> {
         if self.conflict {
             return Vec::new();
         }
@@ -117,8 +120,9 @@ impl Ground {
         for i in 0..self.root {
             let l = self.trail[i];
             let v = l >> 1;
-            if self.clauses[self.reason[v as usize] as usize].len() > 1 {
-                let cone = self.explain_var(v).1;
+            if self.clauses[self.reason[v as usize] as usize].len() > 1
+                && let Some((_, cone)) = self.explain_within(vec![v], None, most)
+            {
                 out.push(((self.atoms[v as usize], l & 1 == 0), cone));
             }
         }
@@ -396,7 +400,19 @@ impl Ground {
 
     /// Why the variables `todo` have their values, with clause `first`:
     /// the assumed variables they rest on, and the `eres` clauses used.
-    fn explain_vars(&mut self, mut todo: Vec<u32>, first: Option<u32>) -> (Vec<u32>, Vec<u32>) {
+    fn explain_vars(&mut self, todo: Vec<u32>, first: Option<u32>) -> (Vec<u32>, Vec<u32>) {
+        self.explain_within(todo, first, usize::MAX).expect("no limit")
+    }
+
+    /// As `explain_vars`, if it uses at most `most` clauses: the walk
+    /// stops past them. Each variable met adds its own reason, so without
+    /// `first` the clauses counted are distinct.
+    fn explain_within(
+        &mut self,
+        mut todo: Vec<u32>,
+        first: Option<u32>,
+        most: usize,
+    ) -> Option<(Vec<u32>, Vec<u32>)> {
         let mut used: Vec<u32> = first.into_iter().collect();
         let mut assumed = Vec::new();
         let mut touched = Vec::new();
@@ -410,6 +426,9 @@ impl Ground {
                 NONE => assumed.push(v),
                 c => {
                     used.push(c);
+                    if used.len() > most {
+                        break;
+                    }
                     todo.extend(self.clauses[c as usize].iter().map(|&l| l >> 1).filter(|&w| w != v));
                 }
             }
@@ -417,9 +436,12 @@ impl Ground {
         for v in touched {
             self.seen[v as usize] = false;
         }
+        if used.len() > most {
+            return None;
+        }
         used.sort_unstable();
         used.dedup();
-        (assumed, used.into_iter().map(|c| self.owner[c as usize]).collect())
+        Some((assumed, used.into_iter().map(|c| self.owner[c as usize]).collect()))
     }
 }
 
@@ -512,10 +534,27 @@ mod tests {
         let mut budget = 1000;
         assert!(g.probe(0, true, &mut budget).is_none() && g.probe(0, false, &mut budget).is_none());
         assert_eq!(g.probe(2, true, &mut budget), Some(((3, true), vec![0, 1, 2])));
-        assert!(g.root_units().is_empty());
+        assert!(g.root_units(64).is_empty());
         assert!(g.add(&lits(&[3]), 4).is_none());
-        assert_eq!(g.root_units(), vec![((4, true), vec![3, 4])]);
+        assert_eq!(g.root_units(64), vec![((4, true), vec![3, 4])]);
         assert!(g.probe(2, false, &mut budget).is_none());
+    }
+
+    /// A chain of implications from a unit: the root units with at most
+    /// `most` clauses in their cone, each found in at most `most` steps.
+    #[test]
+    fn root_units_of_a_chain() {
+        let mut g = Ground::default();
+        assert!(g.add(&lits(&[1]), 0).is_none());
+        for i in 1..20_000 {
+            assert!(g.add(&lits(&[-i, i + 1]), i as u32).is_none());
+        }
+        let units = g.root_units(64);
+        assert_eq!(units.len(), 63);
+        assert!(
+            units.iter().enumerate().all(|(k, (l, cone))| *l == (k as u32 + 2, true) && cone.len() == k + 2)
+        );
+        assert_eq!(g.root_units(3), units[..2].to_vec());
     }
 
     #[test]

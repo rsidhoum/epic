@@ -1408,7 +1408,7 @@ impl Eres {
             }
         }
         let units = match &mut self.ground {
-            Some(g) if self.refuted.is_none() => g.root_units(),
+            Some(g) if self.refuted.is_none() => g.root_units(GS_CONE),
             _ => Vec::new(),
         };
         for (lit, cone) in units {
