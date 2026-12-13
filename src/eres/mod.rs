@@ -102,6 +102,7 @@
 //! problems with equality, superposition and rewriting (`equality`).
 
 mod abstraction;
+mod ac;
 mod avatar;
 mod beta;
 mod elim;
@@ -138,6 +139,7 @@ use crate::under::{MAX_SIZE, dag_bound, resolve_atom, too_large, tree_size, unif
 use crate::unify::Unifier;
 use crate::weights::{Weigher, Weights, goal_symbols};
 use abstraction::Abstraction;
+use ac::Ac;
 use avatar::Avatar;
 use beta::Beta;
 use equality::{Equality, Simplified};
@@ -374,6 +376,9 @@ struct Stats {
     pub soft: usize,
     pub soft_failed: usize,
     pub core_kept: usize,
+    /// New clauses deleted as they hold modulo associativity and
+    /// commutativity (`ac`).
+    pub ac_tautologies: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -490,6 +495,12 @@ eres:sos    set of support: every inference has a
 eres:sost   sos, where the input clauses outside
             the support infer on all their literals
 eres:axioms equality by its axioms
+eres:ac     with native equality, delete a new
+            clause with an equation whose sides are
+            equal modulo the commutative and the
+            associative symbols of the input (unit
+            clauses state their laws, which stay),
+            as E's AC handling
 eres:fsr    subsumption resolution: a literal of a
             new clause goes when an active clause
             resolves it away
@@ -611,6 +622,9 @@ pub struct Options {
     pub after: bool,
     /// Reason about equality with its axioms, not natively.
     pub axioms: bool,
+    /// With native equality, delete the new clauses that hold modulo the
+    /// commutative and associative symbols of the input (`ac`).
+    pub ac: bool,
     /// Make lambda terms in the search (`abstraction`).
     pub pattern: bool,
     /// Of every nine clauses given, this many (1 if not set) are the
@@ -747,6 +761,7 @@ impl Default for Options {
             head: false,
             after: false,
             axioms: false,
+            ac: false,
             pattern: false,
             age: None,
             depth: false,
@@ -819,6 +834,7 @@ impl Options {
             ("depth", None) if self.plan.is_none() => self.depth = true,
             ("pattern", None) => self.pattern = true,
             ("axioms", None) => self.axioms = true,
+            ("ac", None) => self.ac = true,
             ("wait", None) => self.wait = true,
             ("lvage", None) => self.lvage = true,
             ("seed", Some(n)) => self.seed = n,
@@ -892,6 +908,7 @@ impl Options {
             (self.sos == Sos::On, "sos"),
             (self.sos == Sos::Total, "sost"),
             (self.axioms, "axioms"),
+            (self.ac, "ac"),
             (self.pattern, "pattern"),
             (self.fsr, "fsr"),
             (self.cond, "cond"),
@@ -1014,6 +1031,8 @@ pub struct Eres {
     tasks: VecDeque<Task>,
     /// Native equality, if the problem has equality.
     eq: Option<Equality>,
+    /// With `ac`, the commutative and associative symbols of the input.
+    ac: Option<Ac>,
     /// Definitions, in a higher-order problem.
     beta: Option<Beta>,
     /// Is the inference being made a primitive substitution?
@@ -1381,6 +1400,7 @@ impl Eres {
             u: Unifier::default(),
             tasks: VecDeque::new(),
             eq: using.native.then(|| Equality::new(st.sym("=", 2, true))),
+            ac: None,
             guess: false,
             abstraction: using.higher.as_ref().filter(|_| opts.pattern).map(|h| Abstraction::new(h.0)),
             beta: using.higher.as_ref().map(|(sorts, _)| Beta::new(st, sorts)),
@@ -1435,6 +1455,9 @@ impl Eres {
             fixed.push(using.own[i]);
         }
         (me.stats.names, me.stats.shared_names) = (set.names, set.shared_names);
+        if let (true, Some(eq)) = (opts.ac, me.eq_pred()) {
+            me.ac = Ac::of_inputs(st, eq, me.clauses.iter().map(|c| &c.lits[..]));
+        }
         if opts.pure || opts.bce || opts.semf {
             me.prune(st, &fixed);
         }
@@ -2023,6 +2046,12 @@ impl Eres {
         let under = self.avatar.is_some().then_some(&deps[..]);
         if let Simplified::Tautology = self.simplify(st, &mut lits, &mut pv) {
             self.stats.tautologies += 1;
+            return;
+        }
+        if let (Some(ac), Some(eq)) = (&self.ac, self.eq_pred())
+            && ac.holds(st, eq, &lits)
+        {
+            self.stats.ac_tautologies += 1;
             return;
         }
         if let Some(parts) = self.unfold(st, &lits, &pv) {

@@ -139,6 +139,10 @@ equality.p                   Theorem              --strategies eres
 equality-congruence.p        Theorem              --strategies eres
 distinct-objects.p           Theorem              --strategies eres
 group.p                      Unsatisfiable        --strategies unit
+# new clauses whose equation holds modulo associativity and commutativity
+# are deleted, the laws stay (eres:ac on ac.p, -v: ac_tautologies 16)
+ac.p                         Unsatisfiable        --strategies eres:ac
+group.p                      Unsatisfiable        --strategies eres:ac
 # Horn rules that must compose, and a definition rewritten away
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7
 principia.p                  Unsatisfiable

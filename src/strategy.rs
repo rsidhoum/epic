@@ -552,6 +552,7 @@ mod tests {
             "eres:wait:sos",
             "eres:sost:axioms:pattern",
             "eres:fsr:cond:bs:bsr:orphans",
+            "eres:ac",
             "eres:lam:noext",
             "eres:sine",
             "eres:sine15",
