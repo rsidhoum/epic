@@ -38,6 +38,7 @@ mod shuffle;
 mod sine;
 mod store;
 mod strategy;
+mod subsorts;
 mod subsume;
 mod tptp;
 mod translate;

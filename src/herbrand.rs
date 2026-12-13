@@ -23,12 +23,28 @@
 //! every tuple of HU, this is a Herbrand model of the Skolemized inputs:
 //! the statements hold in it, and `model::check` accepts it. Then the
 //! answer is satisfiable (or counter-satisfiable), on that check alone.
+//!
+//! With `herbrand:sorts`, the problem gets the sorts of `crate::subsorts`,
+//! and a quantifier takes only the closed terms of its sort: those whose
+//! symbol has its value in the sort of the variable (the first term of
+//! HU if the sort has none, to stand for its one element). Without
+//! equality, the problem with these sorts is unsatisfiable exactly when
+//! it is without them, and Herbrand's theorem for sorted logic says that
+//! these critical formulas suffice. A sort without a closed term takes
+//! one element, but the epsilon terms nested in a body are met at that
+//! element and at the generic term of the outer variable: each such
+//! variable doubles the nested terms below it. The model is that of the
+//! sorts, mapped back to HU: an argument of another sort than its place
+//! reads as the first term of the sort of the place
+//! (`subsorts::map_back`), so that every input still holds at every tuple
+//! of HU.
 
 use crate::model::{self, Checked, Structure};
 use crate::problem::Problem;
 use crate::refutation::{Config, Refutation};
-use crate::store::{AtomId, FId, FNode, Store, SymKind, TermId, TermNode};
+use crate::store::{AtomId, FId, FNode, Store, SymId, SymKind, TermId, TermNode};
 use crate::strategy::{Outcome, SLICE, Search, Step, setting};
+use crate::subsorts::{self, Subsorts};
 use crate::tptp;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Instant;
@@ -36,17 +52,23 @@ use std::time::Instant;
 pub const SETTINGS: &str = "\
 herbrand:iN at most N thousand critical formulas
             (200)
+herbrand:sorts
+            infer sorts (a variable has the sort of
+            the places it fills); a quantifier takes
+            only the closed terms of its sort
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// The most critical formulas, in thousands.
     pub max_instances: u32,
+    /// A quantifier takes only the closed terms of its inferred sort.
+    pub sorts: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_instances: 200 }
+        Options { max_instances: 200, sorts: false }
     }
 }
 
@@ -56,6 +78,7 @@ impl Options {
     pub fn set(&mut self, s: &str) -> bool {
         match setting(s) {
             ("i", Some(n)) => self.max_instances = n,
+            ("sorts", None) => self.sorts = true,
             _ => return false,
         }
         true
@@ -67,6 +90,9 @@ impl Options {
         let mut out = Vec::new();
         if self.max_instances != d.max_instances {
             out.push(format!("i{}", self.max_instances));
+        }
+        if self.sorts {
+            out.push("sorts".to_string());
         }
         out
     }
@@ -82,6 +108,39 @@ struct Stats {
     calls: usize,
 }
 
+/// HU by sort (`herbrand:sorts`).
+struct HuSorts {
+    inferred: Subsorts,
+    /// The places in `hu` of the terms of each sort; a sort without any
+    /// has the first, to stand for its one element.
+    by_sort: Vec<Vec<u32>>,
+    /// The sort of each term of `hu`, if it has one.
+    of: Vec<Option<u32>>,
+}
+
+impl HuSorts {
+    fn new(st: &Store, problem: &Problem, hu: &[TermId]) -> Self {
+        let inferred = Subsorts::of_formulas(st, problem.inputs.iter().map(|i| i.form));
+        let of: Vec<Option<u32>> = hu.iter().map(|&t| inferred.of_term(st, t)).collect();
+        let mut by_sort = vec![Vec::new(); inferred.count()];
+        for (i, s) in of.iter().enumerate() {
+            if let Some(s) = s {
+                by_sort[*s as usize].push(i as u32);
+            }
+        }
+        by_sort.iter_mut().filter(|d| d.is_empty()).for_each(|d| d.push(0));
+        HuSorts { inferred, by_sort, of }
+    }
+
+    /// Per element of HU, the element of sort `s` it reads as: itself if it
+    /// is of that sort, else the first of the sort.
+    fn map(&self, s: Option<u32>) -> Vec<u32> {
+        let own = |i: usize| s.is_none() || self.of[i] == s;
+        let first = s.map_or(0, |s| self.by_sort[s as usize][0]);
+        (0..self.of.len()).map(|i| if own(i) { i as u32 } else { first }).collect()
+    }
+}
+
 pub struct Herbrand<'a> {
     r: Refutation<'a>,
     problem: &'a Problem,
@@ -95,6 +154,8 @@ pub struct Herbrand<'a> {
     next: (usize, usize),
     opts: Options,
     stats: Stats,
+    /// With `herbrand:sorts`: HU by sort.
+    sorted: Option<HuSorts>,
     /// The model, once checked.
     model: Option<Checked>,
 }
@@ -108,6 +169,7 @@ impl<'a> Herbrand<'a> {
             hu.push(r.bot);
         }
         let atoms = r.add_inputs();
+        let sorted = opts.sorts.then(|| HuSorts::new(r.st, problem, &hu));
         let mut me = Herbrand {
             r,
             problem,
@@ -117,6 +179,7 @@ impl<'a> Herbrand<'a> {
             next: (0, 0),
             opts,
             stats: Stats::default(),
+            sorted,
             model: None,
         };
         me.note(&atoms);
@@ -130,7 +193,11 @@ impl<'a> Herbrand<'a> {
             return Step::Stopped("no refutation, and no model can be checked for this problem");
         }
         self.r.read_model();
-        let Some(m) = structure(&self.r, &self.hu) else {
+        let m = match &self.sorted {
+            Some(sorted) => structure_sorted(&self.r, &self.hu, sorted),
+            None => structure(&self.r, &self.hu),
+        };
+        let Some(m) = m else {
             return Step::Stopped("no refutation, and no model: a table is too large");
         };
         match model::check(self.r.st, self.problem, m) {
@@ -142,6 +209,19 @@ impl<'a> Herbrand<'a> {
                 eprintln!("% herbrand: {e}");
                 Step::Stopped("its model fails the check")
             }
+        }
+    }
+
+    /// The `h`-th term that the epsilon term `e` takes, and how many it
+    /// takes: every term of HU, or with sorts those of its sort.
+    fn witness(&self, e: TermId, h: usize) -> (TermId, usize) {
+        let sort = self.sorted.as_ref().and_then(|s| Some((s, s.inferred.of_term(self.r.st, e)?)));
+        match sort {
+            Some((s, k)) => {
+                let domain = &s.by_sort[k as usize];
+                (self.hu[domain[h] as usize], domain.len())
+            }
+            None => (self.hu[h], self.hu.len()),
         }
     }
 
@@ -176,8 +256,9 @@ impl<'a> Search<'a> for Herbrand<'a> {
                 break;
             }
             let (g, h) = self.next;
-            self.next = if h + 1 < self.hu.len() { (g, h + 1) } else { (g + 1, 0) };
-            let (e, d) = (self.gamma[g], self.hu[h]);
+            let e = self.gamma[g];
+            let (d, len) = self.witness(e, h);
+            self.next = if h + 1 < len { (g, h + 1) } else { (g + 1, 0) };
             if e == d || self.r.contains((e, d)) {
                 continue;
             }
@@ -208,7 +289,8 @@ impl<'a> Search<'a> for Herbrand<'a> {
     }
 
     fn statistics(&self) -> String {
-        format!("{:?} domain {}", self.stats, self.hu.len())
+        let sorts = self.sorted.as_ref().map(|s| format!(" sorts {}", s.inferred.count()));
+        format!("{:?} domain {}{}", self.stats, self.hu.len(), sorts.unwrap_or_default())
     }
 }
 
@@ -272,6 +354,43 @@ pub fn structure(r: &Refutation, hu: &[TermId]) -> Option<Structure> {
         let size = m.table_size(st.syms[info.pred as usize].arity).filter(|&s| s <= MAX_TABLE)?;
         let at = m.index(&args);
         m.preds.entry(info.pred).or_insert_with(|| vec![false; size])[at] = true;
+    }
+    Some(m)
+}
+
+/// The structure that the last SAT model gives on the domain `hu`, as
+/// `structure`, when the quantifiers took only the terms of their sorts:
+/// an argument of another sort than its place reads as the first term of
+/// that sort; `None` if a table would be too large.
+fn structure_sorted(r: &Refutation, hu: &[TermId], sorted: &HuSorts) -> Option<Structure> {
+    let st = &*r.st;
+    let index: FxHashMap<TermId, u32> = hu.iter().enumerate().map(|(i, &t)| (t, i as u32)).collect();
+    let mut m = Structure { n: hu.len() as u32, terms: hu.to_vec(), ..Structure::default() };
+    for (i, &t) in hu.iter().enumerate() {
+        if let TermNode::App(f, args) = &st.terms[t as usize].node
+            && args.is_empty()
+            && st.syms[*f as usize].kind == SymKind::Func
+        {
+            m.funcs.insert(*f, vec![i as u32]);
+        }
+    }
+    // the tables of the true atoms, which are all well-sorted
+    let mut tables: FxHashMap<SymId, Vec<bool>> = FxHashMap::default();
+    for (a, info) in st.atoms.iter().enumerate() {
+        if st.syms[info.pred as usize].name == "=" || !r.atom_value(a as AtomId) {
+            continue;
+        }
+        let Some(args) = info.args.iter().map(|t| index.get(t).copied()).collect::<Option<Vec<u32>>>() else {
+            continue;
+        };
+        let size = m.table_size(st.syms[info.pred as usize].arity).filter(|&s| s <= MAX_TABLE)?;
+        let at = m.index(&args);
+        tables.entry(info.pred).or_insert_with(|| vec![false; size])[at] = true;
+    }
+    for (p, table) in tables {
+        let arity = st.syms[p as usize].arity;
+        let maps: Vec<Vec<u32>> = (1..=arity).map(|j| sorted.map(sorted.inferred.place(p, j))).collect();
+        m.preds.insert(p, subsorts::map_back(m.n, &table, &maps));
     }
     Some(m)
 }

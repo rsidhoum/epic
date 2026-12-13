@@ -673,6 +673,8 @@ mod tests {
             "herbrand",
             "herbrand:i50",
             "herbrand:nodw@2",
+            "herbrand:sorts",
+            "herbrand:sorts:i50",
             "fmb",
             "fmb:m4:i10",
             "fmb:i0@1",

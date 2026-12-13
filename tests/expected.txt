@@ -593,6 +593,12 @@ herbrand-fof.p               CounterSatisfiable   --strategies herbrand
 unconstrained.p              CounterSatisfiable   --strategies herbrand
 epr-countersat.p             CounterSatisfiable   --strategies herbrand --no-proof
 invalid-alternation.p        GaveUp               --strategies herbrand
+# herbrand:sorts: a quantifier takes the closed terms of its inferred
+# sort; the model reads a term of another sort as the first of its own
+sorts-herbrand.p             Satisfiable          --strategies herbrand:sorts
+sorts-herbrand.p             Satisfiable          --strategies herbrand
+herbrand-fof.p               CounterSatisfiable   --strategies herbrand:sorts
+epr.p                        Unsatisfiable        --strategies herbrand:sorts
 # fmb: finite models size by size, checked by evaluation; equality is
 # identity. epr.p and drinker.p are theorems: their clauses have no term
 # but variables and closed terms, and the search stops past the number of
