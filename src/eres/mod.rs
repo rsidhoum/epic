@@ -379,6 +379,8 @@ struct Stats {
     /// New clauses deleted as they hold modulo associativity and
     /// commutativity (`ac`).
     pub ac_tautologies: usize,
+    /// New clauses deleted as valid in logic with equality (`etr`).
+    pub deep_tautologies: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -501,6 +503,11 @@ eres:ac     with native equality, delete a new
             associative symbols of the input (unit
             clauses state their laws, which stay),
             as E's AC handling
+eres:etr    with native equality, delete a new
+            clause that is valid in logic with
+            equality, as congruence closure shows,
+            as Vampire's equational tautology
+            removal
 eres:fsr    subsumption resolution: a literal of a
             new clause goes when an active clause
             resolves it away
@@ -625,6 +632,9 @@ pub struct Options {
     /// With native equality, delete the new clauses that hold modulo the
     /// commutative and associative symbols of the input (`ac`).
     pub ac: bool,
+    /// With native equality, delete the new clauses that are valid in
+    /// logic with equality (`etr`).
+    pub etr: bool,
     /// Make lambda terms in the search (`abstraction`).
     pub pattern: bool,
     /// Of every nine clauses given, this many (1 if not set) are the
@@ -762,6 +772,7 @@ impl Default for Options {
             after: false,
             axioms: false,
             ac: false,
+            etr: false,
             pattern: false,
             age: None,
             depth: false,
@@ -835,6 +846,7 @@ impl Options {
             ("pattern", None) => self.pattern = true,
             ("axioms", None) => self.axioms = true,
             ("ac", None) => self.ac = true,
+            ("etr", None) => self.etr = true,
             ("wait", None) => self.wait = true,
             ("lvage", None) => self.lvage = true,
             ("seed", Some(n)) => self.seed = n,
@@ -909,6 +921,7 @@ impl Options {
             (self.sos == Sos::Total, "sost"),
             (self.axioms, "axioms"),
             (self.ac, "ac"),
+            (self.etr, "etr"),
             (self.pattern, "pattern"),
             (self.fsr, "fsr"),
             (self.cond, "cond"),
@@ -1247,6 +1260,26 @@ fn renumber(st: &mut Store, lits: &mut [Lit], pv: &mut [(u32, Box<[TermId]>)]) -
         }
     }
     n
+}
+
+/// Is the clause valid in logic with equality (`etr`)? As Vampire's
+/// equational tautology removal: only a clause with a negative equation,
+/// and a positive one or two literals of a predicate with opposite signs,
+/// can be, and only those literals take part in the congruence closure.
+/// Its variables count as constants: a clause valid so is valid at all its
+/// instances.
+fn valid_with_equality(st: &Store, eq: SymId, lits: &[Lit]) -> bool {
+    let pred = |a: AtomId| st.atoms[a as usize].pred;
+    let has = |p: SymId, s: bool| lits.iter().any(|&(a, t)| t == s && pred(a) == p);
+    if !has(eq, false) {
+        return false;
+    }
+    let kept: Vec<Lit> = lits
+        .iter()
+        .copied()
+        .filter(|&(a, _)| pred(a) == eq || has(pred(a), true) && has(pred(a), false))
+        .collect();
+    (has(eq, true) || kept.iter().any(|&(a, _)| pred(a) != eq)) && crate::euf::valid(st, eq, &kept)
 }
 
 /// With `avatar` (`under` is then the parts that a clause depends on):
@@ -2054,6 +2087,13 @@ impl Eres {
             self.stats.ac_tautologies += 1;
             return;
         }
+        if self.opts.etr
+            && let Some(eq) = self.eq_pred()
+            && valid_with_equality(st, eq, &lits)
+        {
+            self.stats.deep_tautologies += 1;
+            return;
+        }
         if let Some(parts) = self.unfold(st, &lits, &pv) {
             for (lits, pv) in parts {
                 self.derive(st, lits, pv, n0);
@@ -2375,6 +2415,27 @@ mod tests {
     use crate::sine::Selection;
     use crate::tptp::{PForm, PTerm};
     use std::time::Duration;
+
+    /// `etr` deletes the clauses valid in logic with equality, with a
+    /// negative equation, and a positive one or a predicate of both signs.
+    #[test]
+    fn valid_clauses_with_equality() {
+        let mut st = Store::new();
+        let eq = st.sym("=", 2, true);
+        let (f, p) = (st.sym("f", 1, false), st.sym("p", 1, true));
+        let [a, b, c] = ["a", "b", "c"].map(|n| {
+            let s = st.sym(n, 0, false);
+            st.app(s, vec![])
+        });
+        let (fa, fb, fc) = (st.app(f, vec![a]), st.app(f, vec![b]), st.app(f, vec![c]));
+        let (ab, fab, fac) = (st.atom(eq, vec![a, b]), st.atom(eq, vec![fa, fb]), st.atom(eq, vec![fa, fc]));
+        let (pa, pb) = (st.atom(p, vec![a]), st.atom(p, vec![b]));
+        assert!(valid_with_equality(&st, eq, &[(ab, false), (fab, true)]));
+        assert!(valid_with_equality(&st, eq, &[(pa, true), (ab, false), (pb, false)]));
+        assert!(!valid_with_equality(&st, eq, &[(ab, false), (fac, true)]));
+        assert!(!valid_with_equality(&st, eq, &[(ab, true), (fab, false)]));
+        assert!(!valid_with_equality(&st, eq, &[(ab, false), (pb, false)]));
+    }
 
     /// The clauses `r(t_0)`, `~r(t_i) | r(t_i+1)` for `i < n` and
     /// `~r(t_n)`, each `t_i` a constant under `depth` times `g`, and

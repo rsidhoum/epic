@@ -143,6 +143,10 @@ group.p                      Unsatisfiable        --strategies unit
 # are deleted, the laws stay (eres:ac on ac.p, -v: ac_tautologies 16)
 ac.p                         Unsatisfiable        --strategies eres:ac
 group.p                      Unsatisfiable        --strategies eres:ac
+# new clauses valid in logic with equality are deleted: the resolvent
+# g(X) != a | f(g(X)) = f(a) of etr.p (eres:etr, -v: deep_tautologies 1)
+etr.p                        Unsatisfiable        --strategies eres:etr
+group.p                      Unsatisfiable        --strategies eres:etr
 # Horn rules that must compose, and a definition rewritten away
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7
 principia.p                  Unsatisfiable
