@@ -42,6 +42,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// The most conflicts spent on checking the links of one input formula.
 const CHECK_CONFLICTS: usize = 10_000;
 
+/// The most steps of the walks of one input formula, beyond one per node
+/// of its statements: past them, or past the deadline, the input keeps
+/// its formula. A universal quantifier with copies walks its body once per
+/// copy, and the quantifiers that float out of the copies with each copy:
+/// with such quantifiers nested, the walk grows exponentially.
+const WALK_STEPS: usize = 10_000;
+
 /// The settings that rewrite the input formulas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -664,14 +671,26 @@ fn certify(
         for (f, m) in f_inputs.iter().zip(&m_inputs) {
             let i = input_of[sub[f.sources[0]]];
             let mut mine = Links::default();
+            // the walks of the statements of an input share its budget
+            let mut steps = WALK_STEPS + f.sources.iter().map(|&j| size(&before[sub[j]].form)).sum::<usize>();
             // the renamed statements must give the input formula itself
             let walked = f.form == problem.inputs[i].form
                 && f.sources.iter().all(|&j| {
                     let k = sub[j];
                     let pol = if before[k].role == Role::Conjecture { -1 } else { 1 };
                     let Some(m) = &after[k] else { return true };
-                    let walk =
-                        Walk::new(st, &before[k].form, m, pol, origin, &f_records, &m_records, &mut mine);
+                    let walk = Walk::new(
+                        st,
+                        &before[k].form,
+                        m,
+                        pol,
+                        origin,
+                        &f_records,
+                        &m_records,
+                        &mut mine,
+                        &mut steps,
+                        config,
+                    );
                     walk.is_some_and(|mut w| w.run(&before[k].form, pol).is_some())
                 });
             if walked && certified(st, f.form, &mine.all, m.form, config) {
@@ -699,6 +718,17 @@ fn certify(
         })
         .collect();
     Rewritten { statements, search, links: links.all, counts }
+}
+
+/// The number of connectives, quantifiers and atoms of `f`: the steps of
+/// a walk down `f` that meets each of them once.
+fn size(f: &PForm) -> usize {
+    1 + match f {
+        PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => 0,
+        PForm::Not(a) | PForm::Forall(_, a) | PForm::Exists(_, a) => size(a),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().map(size).sum(),
+        PForm::Imp(a, b) | PForm::Iff(a, b) => size(a) + size(b),
+    }
 }
 
 /// The records of a translation by the names of their variables.
@@ -805,11 +835,16 @@ struct Walk<'a> {
     /// Per quantifier of M: has the walk met it?
     met: Vec<bool>,
     links: &'a mut Links,
+    /// The steps left to the walks of the input formula (`WALK_STEPS`),
+    /// and the deadline.
+    steps: &'a mut usize,
+    config: &'a Config,
 }
 
 impl<'a> Walk<'a> {
     /// The walk from `f`, of polarity `pol`, to `m`, where `origin` gives
-    /// the quantifier of F of each renamed quantifier of M. `None` if some
+    /// the quantifier of F of each renamed quantifier of M, with the steps
+    /// left (`WALK_STEPS`) and the deadline of `config`. `None` if some
     /// quantifier of M comes from none of F.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -821,6 +856,8 @@ impl<'a> Walk<'a> {
         f_records: &'a FxHashMap<String, (u32, TermId)>,
         m_records: &'a FxHashMap<String, (u32, TermId)>,
         links: &'a mut Links,
+        steps: &'a mut usize,
+        config: &'a Config,
     ) -> Option<Self> {
         let mut fq = Vec::new();
         quantifiers(f, pol, &mut fq);
@@ -848,11 +885,14 @@ impl<'a> Walk<'a> {
             m_values: FxHashMap::default(),
             met,
             links,
+            steps,
+            config,
         })
     }
 
-    /// Walk down `f`, of polarity `pol`; `None` if the walk fails, or if
-    /// it leaves a quantifier of M unmet.
+    /// Walk down `f`, of polarity `pol`; `None` if the walk fails, runs
+    /// out of steps or past the deadline, or leaves a quantifier of M
+    /// unmet.
     fn run(&mut self, f: &PForm, pol: i8) -> Option<()> {
         let all = vec![true; self.m_quantifiers.len()];
         self.form(f, pol, &all)?;
@@ -870,6 +910,10 @@ impl<'a> Walk<'a> {
     /// Walk down `f`, of polarity `pol`, where `may` marks the quantifiers
     /// of M that the quantifiers of `f` may meet.
     fn form(&mut self, f: &PForm, pol: i8, may: &[bool]) -> Option<()> {
+        if *self.steps == 0 || self.config.expired() {
+            return None;
+        }
+        *self.steps -= 1;
         match f {
             PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => Some(()),
             PForm::Not(a) => self.form(a, -pol, may),
@@ -992,6 +1036,7 @@ mod tests {
     use super::*;
     use crate::tptp::formula;
     use std::sync::Arc;
+    use std::time::Instant;
 
     fn statement(name: &str, role: Role, src: &str) -> Statement {
         let role_name = if role == Role::Conjecture { "conjecture" } else { "axiom" };
@@ -1120,6 +1165,32 @@ mod tests {
         let f = "! [A] : (p(A) & q(A) & ? [Y] : ! [Z] : ? [W] : (r(Y,Z,W) | s))";
         let m = "(! [A] : p(A)) & (! [A] : q(A)) & ((? [Y] : ! [Z] : ? [W] : r(Y,Z,W)) | s)";
         passes(&[f], None, &[(0, m)], 5);
+    }
+
+    /// `! [X1] : (a1(X1) & ! [X2] : (b1(X1) | (a2(X2) & ... an(Xn))))`:
+    /// the quantifiers below each level float out of its two copies, and
+    /// share a disjunction with one, so the walk goes down 2^n times.
+    fn chain(n: usize) -> String {
+        let mut f = format!("a{n}(X{n})");
+        for i in (1..n).rev() {
+            f = format!("a{i}(X{i}) & ! [X{}] : (b{i}(X{i}) | ({f}))", i + 1);
+        }
+        format!("! [X1] : ({f})")
+    }
+
+    /// A walk past its steps or past the deadline gives up: the input
+    /// keeps its formula.
+    #[test]
+    fn a_long_walk_falls_back() {
+        let counts = |n: usize, config: &Config| {
+            let (mut st, problem) = problem(&[&chain(n)], None);
+            let ms = Settings { ms: true, ..Settings::default() };
+            rewrite(&mut st, &problem, ms, config).expect("first-order").counts
+        };
+        assert_eq!(counts(3, &config()), Counts { changed: 1, fallback: 0, links: 8 });
+        assert_eq!(counts(14, &config()), Counts { changed: 1, fallback: 1, links: 0 });
+        let late = Config { deadline: Some(Instant::now()), ..config() };
+        assert_eq!(counts(3, &late), Counts { changed: 1, fallback: 1, links: 0 });
     }
 
     /// A rewriting that does not follow falls back to the input formula.
