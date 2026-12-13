@@ -14,6 +14,12 @@
 //! - A *clash* is a contradiction among facts. Its derivation instantiates
 //!   the selected literals it starts from: these are the instances to add,
 //!   and an equality lemma says that they contradict each other.
+//!
+//! With `nofacts`, there are no facts and no clashes: congruence closure
+//! alone refutes the models. On a ground problem that is enough, since
+//! selected literals consistent with equality have a model, which
+//! satisfies every clause; on others, the instances that clashes would
+//! ask for are missing, and the search may stop without an answer.
 
 use super::InstGen;
 use super::conflict::Lit as Selected;
@@ -689,10 +695,12 @@ impl Equality {
 impl InstGen<'_> {
     /// Look at the literals just selected: switch facts on and off, and
     /// refute the model by equality lemmas, if its literals contradict each
-    /// other in logic with equality.
+    /// other in logic with equality. With `nofacts`, no fact is ever made.
     pub(super) fn close_model(&mut self) {
         let Some(eq) = &mut self.eq else { return };
-        eq.update(self.r.st, self.r.bot, &self.lits, self.r.stats.rounds);
+        if !self.opts.nofacts {
+            eq.update(self.r.st, self.r.bot, &self.lits, self.r.stats.rounds);
+        }
         let mut ground = std::mem::take(&mut eq.ground);
         ground.sort_unstable();
         ground.dedup();
@@ -705,8 +713,12 @@ impl InstGen<'_> {
     }
 
     /// Superposition among the selected literals: is there something new,
-    /// or more to do?
+    /// or more to do? With `nofacts` there is none: only a model refuted
+    /// by equality lemmas asks for another round.
     pub(super) fn superposition(&mut self, batch: usize) -> bool {
+        if self.opts.nofacts {
+            return self.eq.as_ref().is_some_and(|eq| eq.refuted);
+        }
         let limit = CLASHES.min(1 + batch / PER_CLASH);
         let Some(mut eq) = self.eq.take() else { return false };
         let (bot, config) = (self.r.bot, self.r.config);

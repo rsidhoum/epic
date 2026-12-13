@@ -335,6 +335,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             soft: false,
             subsumption: false,
             model: false,
+            nofacts: false,
         },
     };
     let mut strategies = "default".to_string();

@@ -418,6 +418,12 @@ instance-subsumption.p       Unsatisfiable        --strategies fifo:subs,cost:su
 cd.p                         Unsatisfiable        --strategies fifo:subs,cost:subs:learn100
 ho-choice.p                  Theorem              --strategies fifo:lam:subs
 group.p                      Unsatisfiable        --strategies fifo:subs
+# no unit superposition among the selected literals (nofacts): congruence
+# closure alone refutes the models of the ground nofacts.p (-v: facts 0,
+# model lemmas 2); group.p needs the instances of clashes
+nofacts.p                    Unsatisfiable        --strategies fifo:nofacts
+nofacts.p                    Unsatisfiable        --strategies cost:nofacts
+group.p                      GaveUp               --strategies fifo:nofacts
 # the features of the problem and its class, printed first with -v
 features.p                   Theorem              -v
 # a schedule read from a file, by the class of the problem: goal.p gets

@@ -44,7 +44,7 @@
 //! only where the new instances force it to.
 //!
 //! With native equality, unit superposition between the selected literals
-//! asks for instances too (see `equality`).
+//! asks for instances too (see `equality`); with `nofacts` it is left out.
 //!
 //! An epsilon term of a raw type (the type of a term written in the
 //! input, when the problem has the schemas of its epsilon terms, see
@@ -139,6 +139,10 @@ pub struct Options {
     /// Once saturated, check the structures that the last model gives
     /// (see the head of the module).
     pub model: bool,
+    /// With native equality, no unit superposition among the selected
+    /// literals (no facts, no clashes): congruence closure alone refutes
+    /// the models (see `equality`).
+    pub nofacts: bool,
 }
 
 /// The settings of `fifo` and `cost`, for the usage text.
@@ -151,6 +155,11 @@ fifo:rN, cost:rN
             cheapest literals expanded per oldest
 fifo:axioms, cost:axioms
             equality by its axioms
+fifo:nofacts, cost:nofacts
+            no unit superposition among the
+            selected literals: congruence closure
+            alone refutes the models (enough on
+            ground problems)
 fifo:dism, cost:dism
             dismatching constraints: an instance
             made from another blocks the instances
@@ -249,6 +258,8 @@ pub struct Settings {
     pub subsumption: bool,
     /// See `Options::model`.
     pub model: bool,
+    /// See `Options::nofacts`.
+    pub nofacts: bool,
 }
 
 impl Settings {
@@ -276,6 +287,7 @@ impl Settings {
             ("soft", None) => self.soft = true,
             ("subs", None) => self.subsumption = true,
             ("model", None) => self.model = true,
+            ("nofacts", None) => self.nofacts = true,
             ("act", Some(n)) if n > 0 => self.activity = n,
             ("learn", Some(n)) if n > 0 => self.learn = n,
             ("lf", Some(n)) if n > 0 => self.learn_factor = n,
@@ -297,6 +309,7 @@ impl Settings {
             (self.soft, "soft"),
             (self.subsumption, "subs"),
             (self.model, "model"),
+            (self.nofacts, "nofacts"),
         ];
         let mut out: Vec<String> = flags.iter().filter(|f| f.0).map(|f| f.1.to_string()).collect();
         let numbers = [
