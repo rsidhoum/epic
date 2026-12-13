@@ -2,7 +2,7 @@
 
 use crate::clausify::Lit;
 use crate::index::pdtree::PDTree;
-use crate::order::term_gt;
+use crate::order::{SATURATED, term_gt};
 use crate::store::{Store, SymId, TermId, TermNode};
 use crate::subsume::match_term;
 use crate::under::vars_of;
@@ -187,7 +187,7 @@ pub fn replace(
     // a tree no larger than `from` does not hold it, unless both sizes
     // saturated
     let size = st.terms[t as usize].size;
-    if size <= st.terms[from as usize].size && size != u32::MAX {
+    if size <= st.terms[from as usize].size && size != SATURATED {
         return t;
     }
     if let Some(&r) = memo.get(&t) {
@@ -240,7 +240,7 @@ mod tests {
         // d = g(d', d') 32 times from a: the sizes of d and f(d) saturate
         let d = (0..32).fold(a, |d, _| st.app(g, vec![d, d]));
         let fd = st.app(f, vec![d]);
-        assert_eq!((st.terms[d as usize].size, st.terms[fd as usize].size), (u32::MAX, u32::MAX));
+        assert_eq!((st.terms[d as usize].size, st.terms[fd as usize].size), (SATURATED, SATURATED));
         let fb = st.app(f, vec![b]);
         assert_eq!(replace(&mut st, fd, d, b, &mut FxHashMap::default()), fb);
     }

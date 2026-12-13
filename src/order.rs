@@ -63,9 +63,9 @@ fn size(st: &Store, t: TermId) -> u32 {
     st.terms[t as usize].kbo
 }
 
-/// The weight at which the weights of terms and atoms saturate: a term
-/// that weighs it may truly weigh more.
-const SATURATED: u32 = u32::MAX;
+/// The value at which the weights and sizes of terms and atoms saturate
+/// (`crate::store::TermInfo`): a term that weighs it may truly weigh more.
+pub const SATURATED: u32 = u32::MAX;
 
 /// The weight of an atom: that of its predicate and of its arguments.
 fn atom_size(st: &Store, a: AtomId) -> u32 {

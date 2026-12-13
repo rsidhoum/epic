@@ -706,8 +706,10 @@ impl Store {
             if x == n {
                 return true;
             }
-            // weights grow strictly from a subterm to the term
-            if self.terms[x as usize].weight <= wn || !seen.insert(x) {
+            // weights grow strictly from a subterm to the term, unless both
+            // saturated
+            let w = self.terms[x as usize].weight;
+            if (w <= wn && w != crate::order::SATURATED) || !seen.insert(x) {
                 continue;
             }
             if let TermNode::App(_, args) = &self.terms[x as usize].node {
@@ -856,6 +858,22 @@ mod tests {
         let ea = st.epsilon(100, body_a, true);
         let expected = p_of(&mut st, p, ea);
         assert_eq!(g, expected);
+    }
+
+    #[test]
+    fn has_subterm_looks_inside_saturated_weights() {
+        let (mut st, _, a) = setup();
+        let (b, g, f) = (st.sym("b", 0, false), st.sym("g", 2, false), st.sym("f", 1, false));
+        let b = st.app(b, vec![]);
+        // d = g(d', d') 32 times from a: the weights of d and f(d) saturate
+        let d = (0..32).fold(a, |d, _| st.app(g, vec![d, d]));
+        let fd = st.app(f, vec![d]);
+        let sat = crate::order::SATURATED;
+        assert_eq!((st.terms[d as usize].weight, st.terms[fd as usize].weight), (sat, sat));
+        assert!(st.has_subterm(fd, d));
+        assert!(st.has_subterm(fd, a));
+        assert!(!st.has_subterm(d, fd));
+        assert!(!st.has_subterm(fd, b));
     }
 
     #[test]
