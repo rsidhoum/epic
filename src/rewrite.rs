@@ -184,7 +184,10 @@ pub fn replace(
     if t == from {
         return to;
     }
-    if st.terms[t as usize].size <= st.terms[from as usize].size {
+    // a tree no larger than `from` does not hold it, unless both sizes
+    // saturated
+    let size = st.terms[t as usize].size;
+    if size <= st.terms[from as usize].size && size != u32::MAX {
         return t;
     }
     if let Some(&r) = memo.get(&t) {
@@ -222,4 +225,23 @@ pub fn closed_values(st: &mut Store, own: &[(u32, TermId)]) -> Vec<TermId> {
         vals.push(t);
     }
     vals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_looks_inside_saturated_sizes() {
+        let mut st = Store::new();
+        let (a, b, g, f) =
+            (st.sym("a", 0, false), st.sym("b", 0, false), st.sym("g", 2, false), st.sym("f", 1, false));
+        let (a, b) = (st.app(a, vec![]), st.app(b, vec![]));
+        // d = g(d', d') 32 times from a: the sizes of d and f(d) saturate
+        let d = (0..32).fold(a, |d, _| st.app(g, vec![d, d]));
+        let fd = st.app(f, vec![d]);
+        assert_eq!((st.terms[d as usize].size, st.terms[fd as usize].size), (u32::MAX, u32::MAX));
+        let fb = st.app(f, vec![b]);
+        assert_eq!(replace(&mut st, fd, d, b, &mut FxHashMap::default()), fb);
+    }
 }

@@ -14,6 +14,12 @@
 //! a variable, so the order stays a simplification order whatever the
 //! precedence: rewriting by it terminates.
 //!
+//! The weight of a term is a `u32` that saturates: a term that weighs
+//! `u32::MAX` may truly weigh more. Two such terms (or atoms) are never
+//! above each other, as their true weights are unknown. Every answer
+//! "greater" is then also that of the order with exact weights, and
+//! rewriting still terminates.
+//!
 //! A strategy may also take the lexicographic path order (LPO) instead,
 //! with its precedence (`lpo`): the weights then play no part. It is a
 //! simplification order too, for any total precedence.
@@ -57,6 +63,10 @@ fn size(st: &Store, t: TermId) -> u32 {
     st.terms[t as usize].kbo
 }
 
+/// The weight at which the weights of terms and atoms saturate: a term
+/// that weighs it may truly weigh more.
+const SATURATED: u32 = u32::MAX;
+
 /// The weight of an atom: that of its predicate and of its arguments.
 fn atom_size(st: &Store, a: AtomId) -> u32 {
     let x = &st.atoms[a as usize];
@@ -84,6 +94,10 @@ pub fn term_gt(st: &Store, s: TermId, t: TermId) -> bool {
     }
     if size(st, s) > size(st, t) {
         return true;
+    }
+    // both may weigh more: s may be lighter than t, even a part of it
+    if size(st, s) == SATURATED {
+        return false;
     }
     match (&st.terms[s as usize].node, &st.terms[t as usize].node) {
         (TermNode::App(f, xs), TermNode::App(g, ys)) => {
@@ -176,6 +190,9 @@ pub fn atom_gt(st: &Store, a: AtomId, b: AtomId) -> bool {
     if wx != wy {
         return wx > wy;
     }
+    if wx == SATURATED {
+        return false;
+    }
     if x.pred != y.pred {
         return prec_gt(st, x.pred, y.pred);
     }
@@ -202,7 +219,8 @@ fn member_gt(st: &Store, x: Member, y: Member) -> bool {
         (Member::Term(_), Member::Atom(_)) if st.lpo => false,
         (Member::Atom(a), Member::Term(t)) => {
             let args = &st.atoms[a as usize].args;
-            covers(st, args, &[t]) && atom_size(st, a) >= size(st, t)
+            // not if both may weigh more
+            covers(st, args, &[t]) && atom_size(st, a) >= size(st, t) && size(st, t) != SATURATED
         }
         (Member::Term(t), Member::Atom(a)) => {
             let args = &st.atoms[a as usize].args;
@@ -403,9 +421,10 @@ fn classes(st: &Store, moves: &Moves, f: SymId, goal: bool) -> u64 {
 }
 
 /// The largest weight that `kwcN` and `kweN` may give a symbol. The weight
-/// of a term is a `u32` that saturates: with much heavier symbols, a term
-/// and a term above it would both weigh `u32::MAX`, the order would lose
-/// the subterm property, and rewriting by it would not terminate.
+/// of a term is a `u32` that saturates, and two terms that both weigh
+/// `u32::MAX` are not ordered: with much heavier symbols, many terms would
+/// reach it early and the order would leave them unordered. Rewriting
+/// terminates whatever the weights: it does not rest on this bound.
 const MAX_SYMBOL_WEIGHT: u32 = 1 << 16;
 
 /// The order on terms of a strategy, as its settings give it.
@@ -741,6 +760,34 @@ mod tests {
         // a subterm is below, a variable only below terms that have it
         assert!(term_gt(&st, ffx, fx) && term_gt(&st, fx, x) && !term_gt(&st, fx, y));
         assert!(!term_gt(&st, x, fx) && !term_gt(&st, txy, txz) && !term_gt(&st, txz, txy));
+    }
+
+    #[test]
+    fn saturated_weights_are_not_compared() {
+        let mut st = Store::new();
+        let (a, g) = (st.sym("a", 0, false), st.sym("g", 2, false));
+        let (f, h) = (st.sym("f", 1, false), st.sym("h", 2, false));
+        let (p, q, eq) = (st.sym("p", 1, true), st.sym("q", 1, true), st.sym("=", 2, true));
+        // d = g(d', d') 31 times from a: its tree has 2^32 - 1 symbols
+        let a = st.app(a, vec![]);
+        let d = (0..31).fold(a, |d, _| st.app(g, vec![d, d]));
+        let s = st.app(h, vec![d, d]);
+        let fs = st.app(f, vec![s]);
+        let ffs = st.app(f, vec![fs]);
+        assert_eq!((size(&st, s), size(&st, fs)), (SATURATED, SATURATED));
+        // h is above f, but s is not above f(s)
+        assert!(!term_gt(&st, s, fs) && !term_gt(&st, fs, s));
+        // a saturated weight is above one that is not
+        assert!(term_gt(&st, s, a) && !term_gt(&st, a, s));
+        // q is above p, but q(s) is not above p(f(s))
+        let (qs, pfs, pa) = (st.atom(q, vec![s]), st.atom(p, vec![fs]), st.atom(p, vec![a]));
+        assert!(!atom_gt(&st, qs, pfs) && !atom_gt(&st, pfs, qs));
+        assert!(atom_gt(&st, qs, pa) && !atom_gt(&st, pa, qs));
+        // nor above the equation f(f(s)) = a
+        let e = st.atom(eq, vec![ffs, a]);
+        let gt = |x: Lit, y: Lit| lit_gt(&st, Some(eq), x, y);
+        assert!(!gt((qs, true), (e, true)) && !gt((e, true), (qs, true)));
+        assert!(gt((qs, true), (pa, true)) && !gt((pa, true), (qs, true)));
     }
 
     #[test]

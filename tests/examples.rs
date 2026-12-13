@@ -26,7 +26,9 @@ fn examples_have_the_expected_status() {
             .find_map(|l| l.strip_prefix("% SZS status ").and_then(|r| r.split_whitespace().next()))
             .unwrap_or("<none>");
         count += 1;
-        if got != want {
+        if out.status.code().is_none() {
+            failures.push(format!("{}: {}", file, out.status));
+        } else if got != want {
             failures.push(format!("{}: expected {}, got {}", file, want, got));
         } else if (got == "Theorem" || got == "Unsatisfiable")
             && !stdout.contains("checked by reverse unit propagation")

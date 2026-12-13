@@ -490,3 +490,6 @@ principia.p                  Unsatisfiable        --strategies eres,eres:head:de
 principia.p                  Timeout              --strategies eres --soft-time 0.5
 principia.p                  Timeout              --strategies eres --soft-time 0.5 --processes
 principia.p                  Unsatisfiable        --strategies eres@0.2,eres:head:depth:a7 --soft-time 5 --cores 1
+# weights that saturate in the order on terms: the search ends with a
+# status, the process is not killed by a stack overflow
+saturated-weights.p          Timeout              -t 1
