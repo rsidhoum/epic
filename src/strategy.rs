@@ -554,6 +554,7 @@ mod tests {
             "eres:fsr:cond:bs:bsr:orphans",
             "eres:ac",
             "eres:etr:ac",
+            "eres:irw",
             "eres:lam:noext",
             "eres:sine",
             "eres:sine15",

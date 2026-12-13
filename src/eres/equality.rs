@@ -9,6 +9,8 @@
 //!   and of active ones when a new equation applies to them.
 //! - `x != t | C` becomes `C` at `x := t`; `t != t` goes; a clause with
 //!   `t = t` is dropped.
+//! - With `irw`, an inequation `s != t` of a clause, `s > t`, rewrites `s`
+//!   to `t` in the other literals.
 //!
 //! A clause still records only its premises at the values of their
 //! variables: at its epsilon terms it follows from them in logic with
@@ -72,9 +74,10 @@ impl Eres {
 
     // ---- rewriting
 
-    /// Simplify a clause: rewrite it, solve `x != t`, delete `t != t`, put
-    /// the larger sides of equations first. `pv` are its premises, over the
-    /// same variables; they get the equations used.
+    /// Simplify a clause: solve `x != t`, with `irw` rewrite it by its own
+    /// inequations, rewrite it, delete `t != t`, put the larger sides of
+    /// equations first. `pv` are its premises, over the same variables;
+    /// they get the equations used.
     pub(super) fn simplify(
         &mut self,
         st: &mut Store,
@@ -109,6 +112,9 @@ impl Eres {
             for x in pv.iter_mut().flat_map(|(_, vals)| vals.iter_mut()) {
                 *x = st.subst_term(*x, &env, &mut memo);
             }
+        }
+        if self.opts.irw {
+            changed |= self.inner_rewrite(st, lits);
         }
         let mut memo = FxHashMap::default();
         let mut used = Vec::new();
@@ -150,6 +156,51 @@ impl Eres {
         } else {
             Simplified::Same
         }
+    }
+
+    /// Inner rewriting (`irw`), as Vampire's: an inequation `s != t` of the
+    /// clause, `s > t`, rewrites `s` to `t` in its other literals (not in
+    /// `$def` atoms), until none rewrites any more; each step makes the
+    /// clause smaller. `s != t | L[s]` and `s != t | L[t]` are equivalent
+    /// in logic with equality, so the premises stay: the lemma
+    /// `s != t | ~L[s] | L[t]` makes the step. A literal that becomes
+    /// `t = t` or `t != t` is left to the rewriting that follows. Did a
+    /// literal change?
+    fn inner_rewrite(&mut self, st: &mut Store, lits: &mut [Lit]) -> bool {
+        let mut changed = false;
+        let mut i = 0;
+        while i < lits.len() {
+            let rule = self.sides(st, lits[i].0).filter(|_| !lits[i].1).and_then(|[s, t]| {
+                if term_gt(st, s, t) { Some((s, t)) } else { term_gt(st, t, s).then_some((t, s)) }
+            });
+            let Some((l, r)) = rule else {
+                i += 1;
+                continue;
+            };
+            let mut memo = FxHashMap::default();
+            let mut any = false;
+            for j in 0..lits.len() {
+                let info = &st.atoms[lits[j].0 as usize];
+                if j == i || self.defs.contains_key(&info.pred) {
+                    continue;
+                }
+                let (pred, args) = (info.pred, info.args.clone());
+                let new: Vec<TermId> = args.iter().map(|&t| replace(st, t, l, r, &mut memo)).collect();
+                if new[..] != args[..] {
+                    lits[j].0 = st.atom(pred, new);
+                    self.stats.inner_rewritten += 1;
+                    any = true;
+                }
+            }
+            // the inequations before may rewrite the literals changed
+            if any {
+                changed = true;
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        changed
     }
 
     /// Simplify clause `g` before it is given: if something changes, the

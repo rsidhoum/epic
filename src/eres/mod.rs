@@ -381,6 +381,8 @@ struct Stats {
     pub ac_tautologies: usize,
     /// New clauses deleted as valid in logic with equality (`etr`).
     pub deep_tautologies: usize,
+    /// Literals rewritten by an inequation of their clause (`irw`).
+    pub inner_rewritten: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -508,6 +510,11 @@ eres:etr    with native equality, delete a new
             equality, as congruence closure shows,
             as Vampire's equational tautology
             removal
+eres:irw    with native equality, inner rewriting:
+            an inequation s != t of a clause, s
+            greater than t, rewrites s to t in the
+            other literals, as Vampire's inner
+            rewriting
 eres:fsr    subsumption resolution: a literal of a
             new clause goes when an active clause
             resolves it away
@@ -635,6 +642,9 @@ pub struct Options {
     /// With native equality, delete the new clauses that are valid in
     /// logic with equality (`etr`).
     pub etr: bool,
+    /// With native equality, an inequation `s != t` of a clause, `s > t`,
+    /// rewrites `s` to `t` in its other literals (`irw`).
+    pub irw: bool,
     /// Make lambda terms in the search (`abstraction`).
     pub pattern: bool,
     /// Of every nine clauses given, this many (1 if not set) are the
@@ -773,6 +783,7 @@ impl Default for Options {
             axioms: false,
             ac: false,
             etr: false,
+            irw: false,
             pattern: false,
             age: None,
             depth: false,
@@ -847,6 +858,7 @@ impl Options {
             ("axioms", None) => self.axioms = true,
             ("ac", None) => self.ac = true,
             ("etr", None) => self.etr = true,
+            ("irw", None) => self.irw = true,
             ("wait", None) => self.wait = true,
             ("lvage", None) => self.lvage = true,
             ("seed", Some(n)) => self.seed = n,
@@ -922,6 +934,7 @@ impl Options {
             (self.axioms, "axioms"),
             (self.ac, "ac"),
             (self.etr, "etr"),
+            (self.irw, "irw"),
             (self.pattern, "pattern"),
             (self.fsr, "fsr"),
             (self.cond, "cond"),

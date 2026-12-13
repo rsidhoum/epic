@@ -147,6 +147,10 @@ group.p                      Unsatisfiable        --strategies eres:ac
 # g(X) != a | f(g(X)) = f(a) of etr.p (eres:etr, -v: deep_tautologies 1)
 etr.p                        Unsatisfiable        --strategies eres:etr
 group.p                      Unsatisfiable        --strategies eres:etr
+# inner rewriting: the inequation f(a) != b of a clause rewrites f(a) to b
+# in its other literal (eres:irw on irw.p, -v: inner_rewritten 1)
+irw.p                        Unsatisfiable        --strategies eres:irw
+group.p                      Unsatisfiable        --strategies eres:irw
 # Horn rules that must compose, and a definition rewritten away
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7
 principia.p                  Unsatisfiable
