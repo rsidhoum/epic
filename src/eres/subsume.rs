@@ -35,6 +35,10 @@ const COND_STEPS: u32 = 2000;
 /// square of the length.
 const PAIR_MAX: usize = 6;
 
+/// A full subsumption test is hard (`sub_hard`) when its search, once each
+/// literal has the literals it matches, takes more than this many matches.
+const HARD: usize = 1000;
+
 impl Eres {
     /// Indexes clause `c` for forward subsumption of new clauses: in
     /// `by_lit`, and in `sub1`, `sub2` or `subs`.
@@ -167,15 +171,11 @@ impl Eres {
                 let Some(t) = self.subs.get_mut(&(kx.0, kx.1, ky.0, ky.1)) else { continue };
                 pair_args(st, x.0, y.0, &mut self.pbuf);
                 let (stamp, round, clauses) = (&mut self.stamp, self.round, &self.clauses);
-                let (mbind, mtrail, mcands, steps, stats) = (
-                    &mut self.mbind,
-                    &mut self.mtrail,
-                    &mut self.mcands,
-                    &mut self.sub_steps,
-                    &mut self.stats,
-                );
+                let (mbind, mtrail, mcands, stats) =
+                    (&mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.stats);
                 let mut hit = NONE;
                 t.any_generalization(st, &self.pbuf, &mut |d| {
+                    stats.sub_cands += 1;
                     if stamp[d as usize] == round {
                         return false;
                     }
@@ -184,8 +184,7 @@ impl Eres {
                     if !may_subsume(dc, lits.len(), weight, mask, fv) || !usable(dc, under) {
                         return false;
                     }
-                    stats.sub_tests += 1;
-                    if subsumes_ordered(st, dc, lits, mbind, mtrail, mcands, steps) {
+                    if subsumes_ordered(st, dc, lits, mbind, mtrail, mcands, stats) {
                         hit = d;
                         return true;
                     }
@@ -218,6 +217,7 @@ impl Eres {
             let Some(idx) = self.by_lit.get_mut(&(pred, s)) else { continue };
             self.cand.clear();
             idx.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
+            self.stats.sub_cands += self.cand.len() as u64;
             for &d in &self.cand {
                 if self.stamp[d as usize] == self.round {
                     continue;
@@ -227,7 +227,6 @@ impl Eres {
                 if !may_subsume(dc, lits.len(), weight, mask, fv) || !usable(dc, under) {
                     continue;
                 }
-                self.stats.sub_tests += 1;
                 if subsumes_ordered(
                     st,
                     dc,
@@ -235,7 +234,7 @@ impl Eres {
                     &mut self.mbind,
                     &mut self.mtrail,
                     &mut self.mcands,
-                    &mut self.sub_steps,
+                    &mut self.stats,
                 ) {
                     hit = d;
                     break 'lits;
@@ -269,7 +268,7 @@ impl Eres {
             if !may_subsume(dc, lits.len(), weight, mask, fv) || !usable(dc, under) {
                 continue;
             }
-            self.stats.sub_tests += 1;
+            self.stats.sub_recent += 1;
             if subsumes_ordered(
                 st,
                 dc,
@@ -277,7 +276,7 @@ impl Eres {
                 &mut self.mbind,
                 &mut self.mtrail,
                 &mut self.mcands,
-                &mut self.sub_steps,
+                &mut self.stats,
             ) {
                 self.recent[..=r].rotate_right(1);
                 return true;
@@ -317,6 +316,7 @@ impl Eres {
                 let Some(idx) = self.by_lit.get_mut(&(pred, sign)) else { continue };
                 self.cand.clear();
                 idx.generalizations(st, &st.atoms[a as usize].args, &mut self.cand);
+                self.stats.sub_cands += self.cand.len() as u64;
                 for &d in &self.cand {
                     if self.stamp[d as usize] != self.round && self.clauses[d as usize].lits.len() >= 2 {
                         self.stamp[d as usize] = self.round;
@@ -337,9 +337,8 @@ impl Eres {
             if !may_cut(dc, n, weight, mask, &fv) || !usable(dc, under) {
                 continue;
             }
-            let (bind, trail, cands, steps) =
-                (&mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps);
-            match cut(st, dc, lits, bind, trail, cands, &mut both, steps, &mut self.stats.sub_tests) {
+            let (bind, trail, cands) = (&mut self.mbind, &mut self.mtrail, &mut self.mcands);
+            match cut(st, dc, lits, bind, trail, cands, &mut both, &mut self.stats) {
                 Cut::No => {}
                 // `D s` lies in `lits` itself: forward subsumption deletes
                 // the whole clause, so do not cut it here one literal at a
@@ -504,6 +503,7 @@ impl Eres {
                 idx.instances(st, &st.atoms[qa as usize].args, &mut cands);
             }
         }
+        self.stats.sub_cands += cands.len() as u64;
         // a clause may be there under several literals
         self.round = self.round.wrapping_add(1);
         self.stamp.resize(self.clauses.len(), 0);
@@ -530,7 +530,6 @@ impl Eres {
             {
                 continue;
             }
-            self.stats.sub_tests += 1;
             if subsumes_ordered(
                 st,
                 d,
@@ -538,7 +537,7 @@ impl Eres {
                 &mut self.mbind,
                 &mut self.mtrail,
                 &mut self.mcands,
-                &mut self.sub_steps,
+                &mut self.stats,
             ) {
                 victims.push(c);
             }
@@ -576,11 +575,8 @@ impl Eres {
             {
                 continue;
             }
-            let (bind, trail, cands, steps) =
-                (&mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.sub_steps);
-            if let Cut::Literal(k) =
-                cut(st, d, &x.lits, bind, trail, cands, &mut both, steps, &mut self.stats.sub_tests)
-            {
+            let (bind, trail, cands) = (&mut self.mbind, &mut self.mtrail, &mut self.mcands);
+            if let Cut::Literal(k) = cut(st, d, &x.lits, bind, trail, cands, &mut both, &mut self.stats) {
                 out.push((c, k, self.mbind.iter().map(|b| b.unwrap_or(bot)).collect()));
             }
         }
@@ -658,7 +654,8 @@ enum Cut {
 /// Subsumption resolution of the literals `c` (at most 64) by clause `d`.
 /// Each literal of `d` is matched once against every literal of `c`, with
 /// either sign; only the literals of `c` that some literal of `d` matches
-/// complemented are then tried, by the search of `subsumes_ordered`.
+/// complemented are then tried, by the search of `subsumes_ordered`, each
+/// a full test counted in `stats`.
 #[allow(clippy::too_many_arguments)]
 fn cut(
     st: &Store,
@@ -668,8 +665,7 @@ fn cut(
     trail: &mut Vec<u32>,
     cands: &mut Vec<(u64, u8)>,
     both: &mut Vec<(u64, u64)>,
-    steps: &mut usize,
-    tests: &mut u64,
+    stats: &mut Stats,
 ) -> Cut {
     bind.clear();
     bind.resize(d.nvars as usize, None);
@@ -681,7 +677,7 @@ fn cut(
     for &(da, ds) in d.lits.iter() {
         let (mut same, mut other) = (0u64, 0u64);
         for (i, &(ca, cs)) in c.iter().enumerate() {
-            *steps += 1;
+            stats.sub_steps += 1;
             if match_atom(st, da, ca, bind, trail) {
                 if cs == ds {
                     same |= 1 << i;
@@ -713,8 +709,8 @@ fn cut(
             continue;
         }
         cands.sort_unstable_by_key(|&(m, _)| m.count_ones());
-        *tests += 1;
-        if !match_rest(st, &d.lits, c, cands, 0, 0, bind, trail, steps) {
+        stats.sub_tests += 1;
+        if !search(st, &d.lits, c, cands, bind, trail, stats) {
             continue;
         }
         // the variables of `d` are all bound: this only compares
@@ -728,7 +724,8 @@ fn cut(
 }
 
 /// Does clause `d` subsume the literals `c`: does some substitution map the
-/// literals of `d` to different literals of `c`? (`subsumes_lits`.)
+/// literals of `d` to different literals of `c`? (`subsumes_lits`.) A full
+/// test, counted in `stats`.
 fn subsumes_ordered(
     st: &Store,
     d: &Clause,
@@ -736,9 +733,11 @@ fn subsumes_ordered(
     bind: &mut Vec<Option<TermId>>,
     trail: &mut Vec<u32>,
     cands: &mut Vec<(u64, u8)>,
-    steps: &mut usize,
+    stats: &mut Stats,
 ) -> bool {
-    subsumes_lits(st, &d.lits, d.nvars, c, bind, trail, cands, steps)
+    stats.sub_tests += 1;
+    literal_matches(st, &d.lits, d.nvars, c, bind, trail, cands, &mut stats.sub_steps)
+        && search(st, &d.lits, c, cands, bind, trail, stats)
 }
 
 /// Do the literals `d`, over the variables `0..nvars`, subsume the literals
@@ -747,6 +746,24 @@ fn subsumes_ordered(
 /// matches first.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn subsumes_lits(
+    st: &Store,
+    d: &[Lit],
+    nvars: u32,
+    c: &[Lit],
+    bind: &mut Vec<Option<TermId>>,
+    trail: &mut Vec<u32>,
+    cands: &mut Vec<(u64, u8)>,
+    steps: &mut usize,
+) -> bool {
+    literal_matches(st, d, nvars, c, bind, trail, cands, steps)
+        && match_rest(st, d, c, cands, 0, 0, bind, trail, steps)
+}
+
+/// The first half of `subsumes_lits`: into `cands`, each literal of `d`
+/// with the literals of `c` it matches on its own, fewest first. False if
+/// one matches none (or `d` is longer than `c`, or `c` longer than 64).
+#[allow(clippy::too_many_arguments)]
+fn literal_matches(
     st: &Store,
     d: &[Lit],
     nvars: u32,
@@ -780,7 +797,25 @@ pub(super) fn subsumes_lits(
         cands.push((m, j as u8));
     }
     cands.sort_unstable_by_key(|&(m, _)| m.count_ones());
-    match_rest(st, d, c, cands, 0, 0, bind, trail, steps)
+    true
+}
+
+/// The search of a full test (`match_rest` from the start), its matches
+/// counted in `stats`: more than `HARD` make it a hard test.
+fn search(
+    st: &Store,
+    d: &[Lit],
+    c: &[Lit],
+    cands: &[(u64, u8)],
+    bind: &mut [Option<TermId>],
+    trail: &mut Vec<u32>,
+    stats: &mut Stats,
+) -> bool {
+    let mut steps = 0;
+    let found = match_rest(st, d, c, cands, 0, 0, bind, trail, &mut steps);
+    stats.sub_steps += steps;
+    stats.sub_hard += (steps > HARD) as u64;
+    found
 }
 
 /// The search of `subsumes_ordered`, from its `k`-th literal on: `cands`

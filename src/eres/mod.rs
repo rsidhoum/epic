@@ -344,6 +344,16 @@ struct Stats {
     /// New clauses of at most `PAIR_MAX` literals subsumed by a unit or
     /// two-literal clause, found exactly.
     pub sub_short: u64,
+    /// Full tests of recent subsumers (part of `sub_tests`).
+    pub sub_recent: u64,
+    /// Clauses the indexes return to forward and backward subsumption and
+    /// subsumption resolution, before the stamps and the prefilters.
+    pub sub_cands: u64,
+    /// Literal matches of the full tests.
+    pub sub_steps: usize,
+    /// Full tests whose search, once each literal has the literals it
+    /// matches, took more than `HARD` matches.
+    pub sub_hard: u64,
     /// Clauses the refutation depends on, and its pairs.
     pub proof_clauses: usize,
     pub proof_pairs: usize,
@@ -1103,7 +1113,6 @@ pub struct Eres {
     /// Per literal of a subsuming candidate: the literals it matches, as a
     /// bit set, and its index.
     mcands: Vec<(u64, u8)>,
-    sub_steps: usize,
     /// With `orphans`, the clauses inferred from each clause (by
     /// resolution, factoring, superposition), for orphan deletion.
     children: FxHashMap<u32, Vec<u32>>,
@@ -1485,7 +1494,6 @@ impl Eres {
             mbind: Vec::new(),
             mtrail: Vec::new(),
             mcands: Vec::new(),
-            sub_steps: 0,
             children: FxHashMap::default(),
             proof: Vec::new(),
             preprocessing: false,
