@@ -133,8 +133,12 @@ pub fn lemmas(
     let mut cores = Vec::new();
     if inconsistent(st, eq, &now) {
         conflict(st, eq, &now, &mut cores);
-    } else if !split(st, eq, &premises, &mut now, &mut cores) {
-        return None;
+    } else {
+        let clauses: Vec<&[Lit]> = premises.iter().map(Vec::as_slice).collect();
+        let mut set = now.iter().copied().collect();
+        if !split(st, eq, &clauses, &mut now, &mut set, &mut cores) {
+            return None;
+        }
     }
     Some(
         cores
@@ -145,21 +149,46 @@ pub fn lemmas(
     )
 }
 
-/// Does every choice of a literal of each clause contradict `now`? `cores`
-/// gets the contradictions.
-fn split(st: &Store, eq: SymId, clauses: &[Vec<Lit>], now: &mut Vec<Lit>, cores: &mut Vec<Vec<Lit>>) -> bool {
-    let Some((first, rest)) = clauses.split_first() else { return false };
-    for &l in first {
-        now.push(l);
-        let ok = if cores.iter().any(|c| c.iter().all(|x| now.contains(x))) {
+/// Does every choice of a literal of each clause contradict `now` (whose
+/// literals `set` holds)? `cores` gets the contradictions. As in unit
+/// propagation: a clause with a literal in `now` needs no choice (that
+/// literal adds nothing to `now`); a literal whose complement is in `now`
+/// is a contradiction that needs no lemma; and the first clause left with
+/// at most one other literal goes first. A refutation by unit propagation,
+/// as the many premises of global subsumption, then gives one branch per
+/// clause, not one per choice of a literal of each.
+fn split(
+    st: &Store,
+    eq: SymId,
+    clauses: &[&[Lit]],
+    now: &mut Vec<Lit>,
+    set: &mut FxHashSet<Lit>,
+    cores: &mut Vec<Vec<Lit>>,
+) -> bool {
+    let mut open: Vec<&[Lit]> =
+        clauses.iter().copied().filter(|c| !c.iter().any(|l| set.contains(l))).collect();
+    if open.is_empty() {
+        return false;
+    }
+    let free = |c: &[Lit]| c.iter().filter(|&&(a, s)| !set.contains(&(a, !s))).nth(1).is_none();
+    let k = open.iter().position(|c| free(c)).unwrap_or(0);
+    let first = open.remove(k);
+    for &(a, s) in first {
+        if set.contains(&(a, !s)) {
+            continue;
+        }
+        now.push((a, s));
+        set.insert((a, s));
+        let ok = if cores.iter().any(|c| c.iter().all(|x| set.contains(x))) {
             true
         } else if inconsistent(st, eq, now) {
             conflict(st, eq, now, cores);
             true
         } else {
-            split(st, eq, rest, now, cores)
+            split(st, eq, &open, now, set, cores)
         };
         now.pop();
+        set.remove(&(a, s));
         if !ok {
             return false;
         }
@@ -419,6 +448,43 @@ mod tests {
         let ls = ls.unwrap();
         assert!(ls.len() == 1 && valid(&st, eq, &ls[0]));
         assert!(lemmas(&st, eq, &[(pb, true)], vec![vec![(pa, true)]]).is_none());
+    }
+
+    /// Eight chains of ten atoms from `~p`, each ending in `q_j(f(b))`,
+    /// against `~q_1(c) | .. | ~q_8(c)` and `f(b) = c`: one lemma per
+    /// chain, found by propagation. The last links of all chains come
+    /// first, so that a choice of a literal of each premise in turn
+    /// would make about 10^8 branches.
+    #[test]
+    fn lemmas_of_a_refutation_by_propagation() {
+        let mut st = Store::new();
+        let eq = st.sym("=", 2, true);
+        let f = st.sym("f", 1, false);
+        let [b, c] = ["b", "c"].map(|n| {
+            let s = st.sym(n, 0, false);
+            st.app(s, vec![])
+        });
+        let fb = st.app(f, vec![b]);
+        let ps = st.sym("p", 0, true);
+        let p = st.atom(ps, vec![]);
+        let mut premises = vec![vec![(st.atom(eq, vec![fb, c]), true)], vec![(p, false)]];
+        let (mut links, mut last) = (vec![Vec::new(); 10], Vec::new());
+        for j in 0..8 {
+            let q = st.sym(&format!("q{j}"), 1, true);
+            let mut prev = p;
+            for (i, link) in links.iter_mut().enumerate().take(9) {
+                let s = st.sym(&format!("a{j}_{i}"), 0, true);
+                let a = st.atom(s, vec![]);
+                link.push(vec![(prev, i == 0), (a, true)]);
+                prev = a;
+            }
+            links[9].push(vec![(prev, false), (st.atom(q, vec![fb]), true)]);
+            last.push((st.atom(q, vec![c]), false));
+        }
+        premises.extend(links.into_iter().rev().flatten());
+        premises.push(last);
+        let ls = lemmas(&st, eq, &[], premises).unwrap();
+        assert!(ls.len() == 8 && ls.iter().all(|l| valid(&st, eq, l)));
     }
 
     #[test]
