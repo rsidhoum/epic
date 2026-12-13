@@ -47,9 +47,10 @@ const CHECK_CONFLICTS: usize = 10_000;
 /// its formula. A step is a node of F with a quantifier of M left to place
 /// in it: each copy of a universal quantifier walks only the parts of its
 /// body where it places some, so many copies over a large body stay cheap.
-/// But the quantifiers that float out of the copies beside one of them
-/// under a disjunction go with each copy: with such quantifiers nested,
-/// the walk grows exponentially.
+/// But a quantifier that floats out of the copies goes with the first copy
+/// and with each copy beside it under a disjunction, so twice where it
+/// sits beside a later copy: with such quantifiers nested, the walk grows
+/// exponentially.
 const WALK_STEPS: usize = 10_000;
 
 /// The settings that rewrite the input formulas.
@@ -816,7 +817,7 @@ fn universal(exists: bool, pol: i8) -> bool {
     exists == (pol < 0)
 }
 
-/// A connective or a quantifier of a formula, for `Walk::once`.
+/// A connective or a quantifier of a formula, for `Walk::shared`.
 struct Node {
     /// The node of which it is an operand, if any.
     parent: Option<usize>,
@@ -1052,7 +1053,7 @@ impl<'a> Walk<'a> {
         let occ: Vec<usize> = self.occurrences[place.0].iter().copied().filter(|&m| may[m]).collect();
         if occ.is_empty() {
             // the rewriting dropped it (a quantifier without its variable),
-            // or its occurrences go with another copy (`once`)
+            // or its occurrences go with another copy (`shared`)
             self.f_values.insert(v, phi);
             return self.form(body, pol, may);
         }
@@ -1091,9 +1092,10 @@ impl<'a> Walk<'a> {
         }
         if force {
             // each copy at its own term, with the quantifiers that float out
-            // of every copy, and none of those inside the other copies; the
-            // floats that `once` gives go with the first copy only
-            let once = if occ.len() > 1 { self.once(&occ, &rest) } else { Vec::new() };
+            // of every copy, and none of those inside the other copies: the
+            // first copy takes every float, the others only the floats that
+            // they share a disjunction with (see `shared`)
+            let floats = if occ.len() > 1 { self.floats(&occ, &rest) } else { Vec::new() };
             for (k, &m) in occ.iter().enumerate() {
                 let (w, mu) = mus[k];
                 self.links.add(self.st, phi, mu);
@@ -1104,7 +1106,10 @@ impl<'a> Walk<'a> {
                     mine[o + 1..self.m_quantifiers[o].end].fill(false);
                 }
                 if k > 0 {
-                    mine.iter_mut().zip(&once).for_each(|(o, &one)| *o &= !one);
+                    let shared = self.shared(m);
+                    for (o, (&float, &s)) in mine.iter_mut().zip(floats.iter().zip(&shared)) {
+                        *o &= !float || s;
+                    }
                 }
                 self.below(body, pol, &mine, place, &[m], mu == phi)?;
             }
@@ -1119,37 +1124,45 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Of the quantifiers of M in `rest` that float out of every copy in
-    /// `occ` (the occurrences of a quantifier of universal force), those
-    /// whose last common node with each copy is a conjunction in force,
-    /// with the quantifiers inside them: they need the first copy only.
-    /// The other floats share a disjunction (or an implication, an
-    /// equivalence) with a copy, and go with every copy. Why this is
-    /// enough: read M in conjunctive normal form, with the copies and the
-    /// floats as atoms. `miniscope` joins the copies by conjunctions, so a
-    /// clause has at most one copy. With one, its floats share a
-    /// disjunction with it and go with it, and the instance of F's body at
-    /// that copy's term gives the clause; without, its floats all go with
-    /// the first copy, whose instance gives it. (Another M may fail the
-    /// check, and keep its input formula.)
-    fn once(&self, occ: &[usize], rest: &[bool]) -> Vec<bool> {
-        let mut once = rest.to_vec();
-        let mut shared = vec![false; rest.len()];
+    /// The quantifiers of M in `rest` that float out of every copy in `occ`
+    /// (the occurrences of a quantifier of universal force): those outside
+    /// the copies, with the quantifiers inside them.
+    fn floats(&self, occ: &[usize], rest: &[bool]) -> Vec<bool> {
+        let mut floats = rest.to_vec();
         for &m in occ {
-            once[m + 1..self.m_quantifiers[m].end].fill(false);
-            // the quantifiers whose last common node with m is the node a
-            let mut child = self.node_of[m];
-            while let Some(a) = self.m_nodes[child].parent {
-                if !self.m_nodes[a].conjunction {
-                    let (outer, inner) = (self.m_nodes[a].quantifiers, self.m_nodes[child].quantifiers);
-                    shared[outer.0..inner.0].fill(true);
-                    shared[inner.1..outer.1].fill(true);
-                }
-                child = a;
-            }
+            floats[m + 1..self.m_quantifiers[m].end].fill(false);
         }
-        once.iter_mut().zip(&shared).for_each(|(o, &s)| *o &= !s);
-        once
+        floats
+    }
+
+    /// The quantifiers of M whose last common node with the quantifier `m`
+    /// of M is not a conjunction in force, but a disjunction, an
+    /// implication, an equivalence, a negation or a quantifier: they may
+    /// share a clause with `m`. A float of a universal quantifier goes with
+    /// its first copy, and with the copies it shares a disjunction with.
+    /// Why this is enough: read M in conjunctive normal form, with the
+    /// copies and the floats as atoms. `miniscope` joins the copies by
+    /// conjunctions, so a clause has at most one copy. With one, its floats
+    /// are shared with that copy and go with it, and the instance of F's
+    /// body at that copy's term gives the clause; without, its floats all
+    /// go with the first copy, whose instance gives it. So the first copy
+    /// takes even the floats shared with others: in `a(X) & ((Q & c(X)) |
+    /// Q')`, Q' is shared with the copy of c(X) only, but the clause of Q
+    /// and Q' has no copy and needs both at the copy of a(X). (Another M
+    /// may fail the check, and keep its input formula.)
+    fn shared(&self, m: usize) -> Vec<bool> {
+        let mut shared = vec![false; self.m_quantifiers.len()];
+        // the quantifiers whose last common node with m is the node a
+        let mut child = self.node_of[m];
+        while let Some(a) = self.m_nodes[child].parent {
+            if !self.m_nodes[a].conjunction {
+                let (outer, inner) = (self.m_nodes[a].quantifiers, self.m_nodes[child].quantifiers);
+                shared[outer.0..inner.0].fill(true);
+                shared[inner.1..outer.1].fill(true);
+            }
+            child = a;
+        }
+        shared
     }
 
     /// Walk down the subformula `body` of F, the body of the quantifier of
@@ -1340,6 +1353,18 @@ mod tests {
         assert!(certified(&st, before, &r.links, after, &config()));
         let without = [&r.links[..2], &r.links[3..]].concat();
         assert!(!certified(&st, before, &without, after, &config()));
+    }
+
+    /// A float beside one copy under a disjunction goes with that copy and
+    /// the first, not with every copy: on 150 conjuncts the walk takes
+    /// about 750 steps. (With every copy, 45151, for 10602 allowed.)
+    #[test]
+    fn a_float_goes_with_the_copies_it_shares_a_disjunction_with() {
+        let body: Vec<String> = (1..=150).map(|i| format!("(a{i}(X) | ? [Z{i}] : q{i}(Z{i}))")).collect();
+        let (mut st, problem) = problem(&[&format!("! [X] : ({})", body.join(" & "))], None);
+        let ms = Settings { ms: true, ..Settings::default() };
+        let counts = rewrite(&mut st, &problem, ms, &config()).expect("first-order").counts;
+        assert_eq!(counts, Counts { changed: 1, fallback: 0, links: 150 });
     }
 
     /// F and M number their variables from the same base: two maps.
