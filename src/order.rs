@@ -402,6 +402,12 @@ fn classes(st: &Store, moves: &Moves, f: SymId, goal: bool) -> u64 {
     })
 }
 
+/// The largest weight that `kwcN` and `kweN` may give a symbol. The weight
+/// of a term is a `u32` that saturates: with much heavier symbols, a term
+/// and a term above it would both weigh `u32::MAX`, the order would lose
+/// the subterm property, and rewriting by it would not terminate.
+const MAX_SYMBOL_WEIGHT: u32 = 1 << 16;
+
 /// The order on terms of a strategy, as its settings give it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Settings {
@@ -450,8 +456,8 @@ impl Settings {
             return true;
         }
         match setting(s) {
-            ("kwc", Some(n)) if n > 0 => self.constants = n,
-            ("kwe", Some(n)) if n > 0 => self.epsilons = n,
+            ("kwc", Some(n)) if (1..=MAX_SYMBOL_WEIGHT).contains(&n) => self.constants = n,
+            ("kwe", Some(n)) if (1..=MAX_SYMBOL_WEIGHT).contains(&n) => self.epsilons = n,
             _ => return false,
         }
         true

@@ -527,12 +527,15 @@ mod tests {
             "unit:ord=auto:prec=arity"
         );
         assert_eq!(Strategy::parse("eres:lcm=standard").unwrap().canonical(), "eres");
+        assert!(Strategy::parse("eres:kwc65536:kwe65536").is_some());
         for bad in [
             "eres:prec=",
             "eres:prec=rare+",
             "eres:prec=rare+goal-goal",
             "eres:prec=+eps",
             "eres:kwc0",
+            "eres:kwc65537",
+            "eres:kwe65537",
             "eres:lcm=",
             "unit:lcm=predicate",
         ] {

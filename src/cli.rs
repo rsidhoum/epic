@@ -77,8 +77,9 @@ Strategies:
                                       ones weigh more, 1 + log2 of its
                                       own
                           NAME:kwcN   constants weigh N in the order
+                                      (1 <= N <= 65536)
                           NAME:kweN   epsilon symbols weigh N in the
-                                      order
+                                      order (1 <= N <= 65536)
                           NAME:prec=BASE
                                       the precedence of the order on
                                       terms: arity (the default: by
