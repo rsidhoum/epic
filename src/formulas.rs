@@ -870,35 +870,69 @@ struct Part<'a> {
     /// The quantifiers in it, in the preorder of `quantifiers`: their
     /// start and end.
     quantifiers: (usize, usize),
+    /// Of a conjunction or a disjunction, the start and end of its
+    /// operands in the list of operands of `parts`.
+    operands: (usize, usize),
 }
 
 /// The subformulas of `f`, `f` included, in preorder in `out`, where
-/// `count` is the number of quantifiers before `f`.
-fn parts<'a>(f: &'a PForm, out: &mut Vec<Part<'a>>, count: &mut usize) {
+/// `count` is the number of quantifiers before `f`; in `operands`, those
+/// of each conjunction and disjunction, in order.
+fn parts<'a>(f: &'a PForm, out: &mut Vec<Part<'a>>, operands: &mut Vec<usize>, count: &mut usize) {
     let me = out.len();
-    out.push(Part { form: f, next: 0, quantifiers: (*count, 0) });
+    out.push(Part { form: f, next: 0, quantifiers: (*count, 0), operands: (0, 0) });
     match f {
         PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => {}
-        PForm::Not(a) => parts(a, out, count),
-        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| parts(x, out, count)),
+        PForm::Not(a) => parts(a, out, operands, count),
+        PForm::And(xs) | PForm::Or(xs) => {
+            // its operands take one run of the list, before the runs of
+            // their own operands
+            let first = operands.len();
+            operands.resize(first + xs.len(), 0);
+            out[me].operands = (first, operands.len());
+            for (k, x) in xs.iter().enumerate() {
+                operands[first + k] = out.len();
+                parts(x, out, operands, count);
+            }
+        }
         PForm::Imp(a, b) | PForm::Iff(a, b) => {
-            parts(a, out, count);
-            parts(b, out, count);
+            parts(a, out, operands, count);
+            parts(b, out, operands, count);
         }
         PForm::Forall(vs, body) | PForm::Exists(vs, body) => {
             *count += vs.len();
-            parts(body, out, count);
+            parts(body, out, operands, count);
         }
     }
     out[me].next = out.len();
     out[me].quantifiers.1 = *count;
 }
 
+/// The quantifiers of M that a walk may meet, for `Walk::form`.
+struct May {
+    /// Per quantifier of M: may the walk meet it?
+    m: Vec<bool>,
+    /// The places of the quantifiers of F with an occurrence that the walk
+    /// may meet, in order: those in the subformula walked, at least.
+    places: Vec<usize>,
+}
+
+impl May {
+    /// The first of `places` from `start` to before `end`, by a binary
+    /// search.
+    fn first(&self, start: usize, end: usize) -> Option<usize> {
+        let k = self.places.partition_point(|&p| p < start);
+        self.places.get(k).copied().filter(|&p| p < end)
+    }
+}
+
 /// The walk down a statement F that gives the links to its rewriting M.
 struct Walk<'a> {
     st: &'a mut Store,
-    /// The subformulas of F, in preorder (see `parts`), and its polarity.
+    /// The subformulas of F, in preorder, the operands of its conjunctions
+    /// and disjunctions (see `parts`), and its polarity.
     f_parts: Vec<Part<'a>>,
+    f_operands: Vec<usize>,
     pol: i8,
     /// The records of the translations of F and of M, by name.
     f_records: &'a FxHashMap<String, (u32, TermId)>,
@@ -952,8 +986,8 @@ impl<'a> Walk<'a> {
         let mut occurrences = vec![Vec::new(); fq.len()];
         let f_place: FxHashMap<String, (usize, usize)> =
             fq.into_iter().enumerate().map(|(i, q)| (q.name, (i, q.end))).collect();
-        let mut f_parts = Vec::new();
-        parts(f, &mut f_parts, &mut 0);
+        let (mut f_parts, mut f_operands) = (Vec::new(), Vec::new());
+        parts(f, &mut f_parts, &mut f_operands, &mut 0);
         let mut m_quantifiers = Vec::new();
         quantifiers(m, pol, &mut m_quantifiers);
         let mut from = Vec::with_capacity(m_quantifiers.len());
@@ -968,6 +1002,7 @@ impl<'a> Walk<'a> {
         Some(Walk {
             st,
             f_parts,
+            f_operands,
             pol,
             f_records,
             m_records,
@@ -989,9 +1024,25 @@ impl<'a> Walk<'a> {
     /// Walk down F; `None` if the walk fails, runs out of steps or past
     /// the deadline, or leaves a quantifier of M unmet.
     fn run(&mut self) -> Option<()> {
-        let all = vec![true; self.m_quantifiers.len()];
+        let all = self.may(vec![true; self.m_quantifiers.len()], (0, self.occurrences.len()));
         self.form(0, self.pol, &all)?;
         self.met.iter().all(|&m| m).then_some(())
+    }
+
+    /// The quantifiers of M marked in `m`, with the places from `start` to
+    /// before `end` of the quantifiers of F that have an occurrence there.
+    fn may(&self, m: Vec<bool>, (start, end): (usize, usize)) -> May {
+        let places = (start..end).filter(|&p| self.occurrences[p].iter().any(|&o| m[o])).collect();
+        May { m, places }
+    }
+
+    /// The operand of the conjunction or disjunction `i` of F whose
+    /// quantifiers hold the place `p`: the last one that starts at `p` or
+    /// before, by a binary search.
+    fn operand(&self, i: usize, p: usize) -> usize {
+        let (start, end) = self.f_parts[i].operands;
+        let operands = &self.f_operands[start..end];
+        operands[operands.partition_point(|&o| self.f_parts[o].quantifiers.0 <= p) - 1]
     }
 
     /// The value of the epsilon term `open` at the values of F's variables
@@ -1003,29 +1054,34 @@ impl<'a> Walk<'a> {
     }
 
     /// Walk down the subformula `i` of F (see `parts`), of polarity `pol`,
-    /// where `may` marks the quantifiers of M that its quantifiers may
+    /// where `may` holds the quantifiers of M that its quantifiers may
     /// meet. A subformula where they meet none gives no link and meets
-    /// nothing: the walk skips it, without a step.
-    fn form(&mut self, i: usize, pol: i8, may: &[bool]) -> Option<()> {
+    /// nothing: the walk skips it, without a step. It finds the others
+    /// from the places of `may` by binary searches, and never looks at the
+    /// operands it skips: a step costs no more on a large conjunction or
+    /// disjunction.
+    fn form(&mut self, i: usize, pol: i8, may: &May) -> Option<()> {
         let (start, end) = self.f_parts[i].quantifiers;
-        if !self.occurrences[start..end].iter().flatten().any(|&m| may[m]) {
+        if may.first(start, end).is_none() {
             return Some(());
         }
         if *self.steps == 0 || self.config.expired() {
             return None;
         }
         *self.steps -= 1;
-        // the first operand is the subformula after f, and each other one
-        // the first after the subformulas of the one before
+        // the first operand is the subformula after f, and the second one
+        // the first after the subformulas of the first
         let (f, a) = (self.f_parts[i].form, i + 1);
         match f {
             PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => Some(()),
             PForm::Not(_) => self.form(a, -pol, may),
-            PForm::And(xs) | PForm::Or(xs) => {
-                let mut j = a;
-                for _ in xs {
-                    self.form(j, pol, may)?;
-                    j = self.f_parts[j].next;
+            PForm::And(_) | PForm::Or(_) => {
+                // the operands with a place of `may`, in order
+                let mut from = start;
+                while let Some(p) = may.first(from, end) {
+                    let o = self.operand(i, p);
+                    self.form(o, pol, may)?;
+                    from = self.f_parts[o].quantifiers.1;
                 }
                 Some(())
             }
@@ -1046,11 +1102,11 @@ impl<'a> Walk<'a> {
 
     /// The quantifier of F on `x`, whose body is the subformula `body`, as
     /// `form`.
-    fn quantifier(&mut self, x: &str, exists: bool, body: usize, pol: i8, may: &[bool]) -> Option<()> {
+    fn quantifier(&mut self, x: &str, exists: bool, body: usize, pol: i8, may: &May) -> Option<()> {
         let &(v, open) = self.f_records.get(x)?;
         let phi = self.value(open, true)?;
         let place = *self.f_place.get(x)?;
-        let occ: Vec<usize> = self.occurrences[place.0].iter().copied().filter(|&m| may[m]).collect();
+        let occ: Vec<usize> = self.occurrences[place.0].iter().copied().filter(|&m| may.m[m]).collect();
         if occ.is_empty() {
             // the rewriting dropped it (a quantifier without its variable),
             // or its occurrences go with another copy (`shared`)
@@ -1063,10 +1119,12 @@ impl<'a> Walk<'a> {
             mus.push((w, self.value(open, false)?));
             self.met[m] = true;
         }
-        let mut rest = may.to_vec();
+        let mut rest = may.m.clone();
         for &m in &occ {
             rest[m] = false;
         }
+        // the places of the quantifiers of F in the body
+        let inner = (place.0 + 1, place.1);
         let pols: Vec<i8> = occ.iter().map(|&m| self.m_quantifiers[m].pol).collect();
         if pol == 0 && pols.iter().all(|&p| p == 0) {
             // under an equivalence in F and in M: of both forces, so the
@@ -1078,6 +1136,7 @@ impl<'a> Walk<'a> {
             for &(w, _) in &mus {
                 self.m_values.insert(w, phi);
             }
+            let rest = self.may(rest, inner);
             return self.below(body, 0, &rest, place, &occ, phi == mus[0].1);
         }
         if pols.contains(&0) {
@@ -1111,6 +1170,7 @@ impl<'a> Walk<'a> {
                         *o &= !float || s;
                     }
                 }
+                let mine = self.may(mine, inner);
                 self.below(body, pol, &mine, place, &[m], mu == phi)?;
             }
             Some(())
@@ -1120,6 +1180,7 @@ impl<'a> Walk<'a> {
                 self.links.add(self.st, mu, phi);
                 self.m_values.insert(w, phi);
             }
+            let rest = self.may(rest, inner);
             self.below(body, pol, &rest, place, &occ, mus[0].1 == phi)
         }
     }
@@ -1175,7 +1236,7 @@ impl<'a> Walk<'a> {
         &mut self,
         body: usize,
         pol: i8,
-        may: &[bool],
+        may: &May,
         place: (usize, usize),
         occ: &[usize],
         same: bool,
@@ -1184,7 +1245,7 @@ impl<'a> Walk<'a> {
             let inside = m + 1..self.m_quantifiers[*m].end;
             let from_inside = |o: usize| (place.0 + 1..place.1).contains(&self.from[o]);
             let alone = (0..self.m_quantifiers.len())
-                .all(|o| if inside.contains(&o) { from_inside(o) } else { !(may[o] && from_inside(o)) });
+                .all(|o| if inside.contains(&o) { from_inside(o) } else { !(may.m[o] && from_inside(o)) });
             if alone {
                 self.met[inside].fill(true);
                 return Some(());
@@ -1399,6 +1460,12 @@ mod tests {
         assert_eq!(counts(14, &config()), Counts { changed: 1, fallback: 1, links: 0 });
         let late = Config { deadline: Some(Instant::now()), ..config() };
         assert_eq!(counts(3, &late), Counts { changed: 1, fallback: 1, links: 0 });
+        // the check reads the clock too rarely to stop on so small a
+        // problem: there, the walk's own deadline makes the input fall back
+        let (mut st, problem) = problem(&[&chain(3)], None);
+        let ms = Settings { ms: true, ..Settings::default() };
+        let r = rewrite(&mut st, &problem, ms, &config()).expect("first-order");
+        assert!(certified(&st, problem.inputs[0].form, &r.links, r.search[0], &late));
     }
 
     /// Each copy walks only the subformulas with a quantifier left to
