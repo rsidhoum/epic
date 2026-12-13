@@ -528,7 +528,7 @@ impl Units {
     // ---- the refutation
 
     /// The equality lemmas with which `lits` follows from a rule and
-    /// premises at the values `env` of the variables; `None` if their
+    /// premises at the values `env` of the variables; else why their
     /// search stopped: the step must not be used.
     pub(super) fn step_lemmas(
         &self,
@@ -537,8 +537,8 @@ impl Units {
         rule: Option<&Premise>,
         prem: &[Premise],
         env: &dyn Fn(u32) -> Option<TermId>,
-    ) -> Option<Vec<Vec<Lit>>> {
-        let Some(eq) = &self.eq else { return Some(Vec::new()) };
+    ) -> Result<Vec<Vec<Lit>>, euf::NoLemmas> {
+        let Some(eq) = &self.eq else { return Ok(Vec::new()) };
         let mut premises: Vec<Vec<Lit>> = Vec::new();
         for (p, vals) in prem {
             let x = &self.facts[*p as usize];
@@ -555,17 +555,15 @@ impl Units {
             Ok(lemmas) => lemmas,
             Err(euf::NoLemmas::NotImplied) => {
                 eprintln!("% a fact does not follow from its premises (a bug)");
-                return Some(Vec::new());
+                return Ok(Vec::new());
             }
-            Err(euf::NoLemmas::Stopped) => return None,
+            Err(stop) => return Err(stop),
         };
         let mut memo = FxHashMap::default();
-        Some(
-            lemmas
-                .into_iter()
-                .map(|l| l.into_iter().map(|(a, s)| (st.subst_atom(a, env, &mut memo), s)).collect())
-                .collect(),
-        )
+        Ok(lemmas
+            .into_iter()
+            .map(|l| l.into_iter().map(|(a, s)| (st.subst_atom(a, env, &mut memo), s)).collect())
+            .collect())
     }
 }
 

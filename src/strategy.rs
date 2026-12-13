@@ -292,7 +292,11 @@ impl fmt::Display for Strategy {
 
 /// What a saturation procedure (`unit`, `eres`) has come to.
 pub enum Status {
+    /// At the end of the slice: the search goes on, or times out once the
+    /// deadline is past.
     Running,
+    /// It can go no further: the search stops, or with deepening starts
+    /// again.
     Saturated,
     /// Refuted: the critical formulas that refute the input, and the
     /// equality lemmas they need.

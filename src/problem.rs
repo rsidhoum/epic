@@ -209,4 +209,21 @@ impl Problem {
             && lifted.iter().zip(&self.inputs).all(|(l, i)| l.orig == i.form);
         matches.then_some(lifted)
     }
+
+    /// For the tests: the problem whose axioms are the clauses `forms`.
+    #[cfg(test)]
+    pub fn of_clauses(st: &mut Store, forms: Vec<tptp::PForm>) -> Problem {
+        let statement = |(k, form)| Statement {
+            name: format!("c{k}"),
+            role: Role::Axiom,
+            form,
+            role_name: "axiom".into(),
+            cnf: true,
+            file: "test".into(),
+            thf: None,
+            written: None,
+        };
+        let statements = forms.into_iter().enumerate().map(statement).collect();
+        Problem::new("test".into(), statements, None, st).ok().unwrap()
+    }
 }

@@ -38,6 +38,7 @@ mod equality;
 mod given;
 
 use crate::clausify::{Lit, clause_form, distribute};
+use crate::euf::NoLemmas;
 use crate::index::fingerprint::{self, Index};
 use crate::index::pdtree::PDTree;
 use crate::problem::Using;
@@ -178,7 +179,7 @@ struct Stats {
     pub lemmas: usize,
     pub lemma_terms: usize,
     /// Refutations dropped: the search for the equality lemmas of one of
-    /// their steps ran out of its budget.
+    /// their steps ran out of its budget, or reached the deadline.
     pub lemma_stops: usize,
     /// Facts the refutation depends on, and its pairs.
     pub proof_facts: usize,
@@ -399,6 +400,10 @@ pub struct Units {
     /// Native equality, if the problem has equality.
     eq: Option<Equality>,
     refuted: Option<(Vec<Pair>, Vec<Vec<Lit>>)>,
+    /// A refutation was dropped at the deadline, its equality lemmas not
+    /// found in time: the search is out of time, so running out of facts
+    /// after that is no saturation.
+    expired: bool,
     /// The facts the refutation depends on, once there is one.
     proof: Vec<u32>,
     stats: Stats,
@@ -415,7 +420,7 @@ impl Saturate for Units {
             } else if let Some(f) = self.inputs_left.pop_front() {
                 self.given(st, f);
             } else {
-                let Some(r) = self.pick() else { return Status::Saturated };
+                let Some(r) = self.pick() else { return self.no_further() };
                 match self.recipes[r as usize] {
                     Recipe::Step { rule, res, size, start } => match self.build(st, rule, res, size, start) {
                         Some(f) => self.given(st, f),
@@ -495,6 +500,7 @@ impl Units {
             rules_left: VecDeque::new(),
             eq: using.native.then(|| Equality::new(st.sym("=", 2, true))),
             refuted: None,
+            expired: false,
             proof: Vec::new(),
             stats: Stats::default(),
         };
@@ -851,10 +857,30 @@ impl Units {
         false
     }
 
+    /// A refutation is dropped: the search for the equality lemmas of
+    /// one of its steps stopped, as `stop` says.
+    fn lemmas_stopped(&mut self, stop: NoLemmas) {
+        self.stats.lemma_stops += 1;
+        self.expired |= stop == NoLemmas::Expired;
+    }
+
+    /// What the search says when it can go no further: it has saturated,
+    /// unless a refutation was dropped at the deadline; then it is out of
+    /// time, as at the end of a slice past the deadline (`Running`, which
+    /// becomes a timeout), and more time might find that refutation.
+    fn no_further(&self) -> Status {
+        if self.expired { Status::Running } else { Status::Saturated }
+    }
+
     /// The pairs of the facts that `roots` depend on, `roots` included;
-    /// `lemmas` gets their equality lemmas. None if the search for those of
-    /// a step stopped.
-    fn dag_pairs(&mut self, st: &mut Store, roots: &[u32], lemmas: &mut Vec<Vec<Lit>>) -> Option<Vec<Pair>> {
+    /// `lemmas` gets their equality lemmas. Else why the search for those
+    /// of a step stopped.
+    fn dag_pairs(
+        &mut self,
+        st: &mut Store,
+        roots: &[u32],
+        lemmas: &mut Vec<Vec<Lit>>,
+    ) -> Result<Vec<Pair>, NoLemmas> {
         let mut seen = FxHashSet::default();
         let mut todo = roots.to_vec();
         let mut out = Vec::new();
@@ -879,7 +905,7 @@ impl Units {
         self.stats.proof_facts = seen.len();
         self.proof = seen.into_iter().collect();
         self.proof.sort_unstable();
-        Some(out)
+        Ok(out)
     }
 
     /// Make the facts that `roots` depend on, `roots` included: premises
@@ -1196,17 +1222,59 @@ impl Units {
         let bot = self.bot;
         let env = |_: u32| Some(bot);
         let mut pairs = self.step_pairs(st, rule.as_ref(), &prem, &env);
-        let Some(mut lemmas) = self.step_lemmas(st, &[], rule.as_ref(), &prem, &env) else {
-            self.stats.lemma_stops += 1;
-            return;
+        let mut lemmas = match self.step_lemmas(st, &[], rule.as_ref(), &prem, &env) {
+            Ok(lemmas) => lemmas,
+            Err(stop) => return self.lemmas_stopped(stop),
         };
-        let Some(dag) = self.dag_pairs(st, &roots, &mut lemmas) else {
-            self.stats.lemma_stops += 1;
-            return;
+        let dag = match self.dag_pairs(st, &roots, &mut lemmas) {
+            Ok(dag) => dag,
+            Err(stop) => return self.lemmas_stopped(stop),
         };
         pairs.extend(dag);
         self.stats.proof_pairs = pairs.len();
         self.stats.lemmas = lemmas.len();
         self.refuted = Some((pairs, lemmas));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::Problem;
+    use crate::refutation::{Config, Refutation};
+    use crate::sine::Selection;
+    use crate::tptp::{PForm, PTerm};
+    use std::time::Duration;
+
+    /// The facts `r(t_i)` for `i < 60`, each `t_i` a constant under 20
+    /// times `g`, the clause of every `~r(t_i)`, and `f(b) = c`, which
+    /// makes equality native: the step that refutes them has 61 premises,
+    /// and the search for its equality lemmas reads the clock (past 16 384
+    /// units of work). Once the deadline is past, that refutation is
+    /// dropped, and the search runs out of facts: out of time, not
+    /// saturated.
+    #[test]
+    fn a_refutation_dropped_at_the_deadline_is_no_saturation() {
+        let t = |i: usize| {
+            (0..20).fold(PTerm::App(format!("e{i}"), vec![]), |t, _| PTerm::App("g".into(), vec![t]))
+        };
+        let r = |i: usize| PForm::Atom("r".into(), vec![t(i)]);
+        let mut forms: Vec<PForm> = (0..60).map(r).collect();
+        forms.push(PForm::Or((0..60).map(|i| PForm::Not(Box::new(r(i)))).collect()));
+        let [b, c] = ["b", "c"].map(|x| PTerm::App(x.into(), vec![]));
+        forms.push(PForm::Eq(PTerm::App("f".into(), vec![b]), c));
+        let mut st = Store::new();
+        let problem = Problem::of_clauses(&mut st, forms);
+        let lifted = problem.lift(&mut st).unwrap();
+        let config = Config { deadline: None, certify: false, minimize: false, trace: false };
+        let r = Refutation::new(&mut st, &problem, &config);
+        let using = problem.using(r.st, false, false, false, Selection::default());
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut units = Units::new(r.st, &lifted, r.bot, Options::default(), &using);
+        assert!(matches!(units.saturate(r.st, later), Status::Refuted(..)));
+        let mut units = Units::new(r.st, &lifted, r.bot, Options::default(), &using);
+        units.deadline(Some(Instant::now()));
+        assert!(matches!(units.saturate(r.st, later), Status::Running));
+        assert!(units.stats.lemma_stops == 1 && units.pick().is_none());
     }
 }

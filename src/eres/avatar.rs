@@ -367,9 +367,9 @@ impl Eres {
     /// parts are chosen again, the clauses that depend on a part no longer
     /// chosen are deleted, and the clauses of the parts newly chosen are
     /// given first. `Some(Running)` if the solver stopped at the deadline;
-    /// `Some(Saturated)` if the search for the equality lemmas of a step of
-    /// the refutation stopped: there is no refutation, and as the parts
-    /// can no longer be chosen, the search gives up.
+    /// if the search for the equality lemmas of a step of the refutation
+    /// stopped, there is no refutation, and as the parts can no longer be
+    /// chosen, the search can go no further.
     pub(super) fn choose_parts(&mut self, st: &mut Store) -> Option<Status> {
         let a = self.avatar.as_mut()?;
         self.stats.models += 1;
@@ -385,9 +385,12 @@ impl Eres {
                 let (mut pairs, roots, used) = a.refutation();
                 self.stats.split_core = used;
                 let mut lemmas = Vec::new();
-                let Some(dag) = self.dag_pairs(st, &roots, &mut lemmas) else {
-                    self.stats.lemma_stops += 1;
-                    return Some(Status::Saturated);
+                let dag = match self.dag_pairs(st, &roots, &mut lemmas) {
+                    Ok(dag) => dag,
+                    Err(stop) => {
+                        self.lemmas_stopped(stop);
+                        return Some(self.no_further());
+                    }
                 };
                 pairs.extend(dag);
                 self.stats.proof_pairs = pairs.len();

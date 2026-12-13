@@ -101,6 +101,7 @@ mod subsume;
 mod urr;
 
 use crate::clausify::{Defs, Lit, clause_form, clausify_from, distribute, expand_defs};
+use crate::euf::NoLemmas;
 use crate::hol::Lambda;
 use crate::index::dtree::DTree;
 use crate::index::fingerprint::{Index, fingerprint};
@@ -289,7 +290,7 @@ struct Stats {
     pub lemmas: usize,
     pub lemma_terms: usize,
     /// Refutations dropped: the search for the equality lemmas of one of
-    /// their steps ran out of its budget.
+    /// their steps ran out of its budget, or reached the deadline.
     pub lemma_stops: usize,
     /// Time (µs) making given clauses (epsilon terms, justification), and
     /// in forward subsumption (and subsumption resolution).
@@ -956,6 +957,10 @@ pub struct Eres {
     /// Lambda terms made in the search.
     abstraction: Option<Abstraction>,
     refuted: Option<(Vec<Pair>, Vec<Vec<Lit>>)>,
+    /// A refutation was dropped at the deadline, its equality lemmas not
+    /// found in time: the search is out of time, so running out of
+    /// clauses after that is no saturation.
+    expired: bool,
     cand: Vec<u32>,
     /// Per clause, the last subsumption test it took part in (`round`): each
     /// candidate is tested once per new clause.
@@ -1103,7 +1108,7 @@ impl Saturate for Eres {
             }
             let Some(g) = self.pick() else {
                 // the clauses given since the last check, before giving up
-                return self.check().unwrap_or(Status::Saturated);
+                return self.check().unwrap_or(self.no_further());
             };
             self.given(st, g);
             if self.opts.sos != Sos::Off && !self.clauses[g as usize].goal {
@@ -1193,6 +1198,7 @@ impl Eres {
             abstraction: using.higher.as_ref().filter(|_| opts.pattern).map(|h| Abstraction::new(h.0)),
             beta: using.higher.as_ref().map(|(sorts, _)| Beta::new(st, sorts)),
             refuted: None,
+            expired: false,
             cand: Vec::new(),
             stamp: Vec::new(),
             round: 0,
@@ -2045,13 +2051,13 @@ impl Eres {
         let env = |_: u32| Some(bot);
         let mut pairs = self.bot_pairs(st, &pv);
         let roots: Vec<u32> = pv.iter().map(|&(p, _)| p).collect();
-        let Some(mut lemmas) = self.step_lemmas(st, &[], &pv, &env) else {
-            self.stats.lemma_stops += 1;
-            return;
+        let mut lemmas = match self.step_lemmas(st, &[], &pv, &env) {
+            Ok(lemmas) => lemmas,
+            Err(stop) => return self.lemmas_stopped(stop),
         };
-        let Some(dag) = self.dag_pairs(st, &roots, &mut lemmas) else {
-            self.stats.lemma_stops += 1;
-            return;
+        let dag = match self.dag_pairs(st, &roots, &mut lemmas) {
+            Ok(dag) => dag,
+            Err(stop) => return self.lemmas_stopped(stop),
         };
         pairs.extend(dag);
         self.stats.proof_pairs = pairs.len();
@@ -2077,10 +2083,30 @@ impl Eres {
         pairs
     }
 
+    /// A refutation is dropped: the search for the equality lemmas of
+    /// one of its steps stopped, as `stop` says.
+    fn lemmas_stopped(&mut self, stop: NoLemmas) {
+        self.stats.lemma_stops += 1;
+        self.expired |= stop == NoLemmas::Expired;
+    }
+
+    /// What the search says when it can go no further: it has saturated,
+    /// unless a refutation was dropped at the deadline; then it is out of
+    /// time, as at the end of a slice past the deadline (`Running`, which
+    /// becomes a timeout), and more time might find that refutation.
+    fn no_further(&self) -> Status {
+        if self.expired { Status::Running } else { Status::Saturated }
+    }
+
     /// The pairs of the clauses that `roots` depend on, `roots` included;
-    /// `lemmas` gets their equality lemmas. None if the search for those
+    /// `lemmas` gets their equality lemmas. Else why the search for those
     /// of a step stopped.
-    fn dag_pairs(&mut self, st: &mut Store, roots: &[u32], lemmas: &mut Vec<Vec<Lit>>) -> Option<Vec<Pair>> {
+    fn dag_pairs(
+        &mut self,
+        st: &mut Store,
+        roots: &[u32],
+        lemmas: &mut Vec<Vec<Lit>>,
+    ) -> Result<Vec<Pair>, NoLemmas> {
         let mut seen = FxHashSet::default();
         let mut todo = roots.to_vec();
         let mut out = Vec::new();
@@ -2105,7 +2131,7 @@ impl Eres {
         self.stats.proof_clauses = seen.len();
         self.proof = seen.into_iter().collect();
         self.proof.sort_unstable();
-        Some(out)
+        Ok(out)
     }
 
     /// Make clause `g`: its own epsilon terms, and the pairs that justify
@@ -2150,7 +2176,8 @@ mod tests {
     use crate::problem::Problem;
     use crate::refutation::{Config, Refutation};
     use crate::sine::Selection;
-    use crate::tptp::{PForm, PTerm, Role, Statement};
+    use crate::tptp::{PForm, PTerm};
+    use std::time::Duration;
 
     /// The clauses `r(t_0)`, `~r(t_i) | r(t_i+1)` for `i < n` and
     /// `~r(t_n)`, each `t_i` a constant under `depth` times `g`, and
@@ -2168,28 +2195,15 @@ mod tests {
         forms.extend((0..n).map(|i| PForm::Or(vec![r(i, false), r(i + 1, true)])));
         let [b, c] = ["b", "c"].map(|x| PTerm::App(x.into(), vec![]));
         forms.push(PForm::Eq(PTerm::App("f".into(), vec![b]), c));
-        let statements = forms
-            .into_iter()
-            .enumerate()
-            .map(|(k, form)| Statement {
-                name: format!("c{k}"),
-                role: Role::Axiom,
-                form,
-                role_name: "axiom".into(),
-                cnf: true,
-                file: "chain".into(),
-                thf: None,
-                written: None,
-            })
-            .collect();
-        Problem::new("chain".into(), statements, None, st).ok().unwrap()
+        Problem::of_clauses(st, forms)
     }
 
     /// The search for the equality lemmas of a refutation found before the
     /// search heeds the deadline: with `gs`, unit propagation refutes the
     /// input at once, and the lemmas of that refutation are not found once
     /// the deadline is past (a search past 16 384 units of work reads the
-    /// clock).
+    /// clock). The search, which `nores` keeps from refuting the input
+    /// again, then runs out of clauses: out of time, not saturated.
     #[test]
     fn the_preprocessing_stops_at_the_deadline() {
         let mut st = Store::new();
@@ -2199,10 +2213,13 @@ mod tests {
         let r = Refutation::new(&mut st, &problem, &config);
         let using = problem.using(r.st, false, false, false, Selection::default());
         let mut o = Options::default();
-        assert!(o.set("gs"));
+        assert!(o.set("gs") && o.set("nores"));
         let eres = Eres::new(r.st, &lifted, r.bot, o, &using, None);
         assert!(eres.refuted.is_some() && eres.stats.lemma_stops == 0);
-        let eres = Eres::new(r.st, &lifted, r.bot, o, &using, Some(Instant::now()));
+        let mut eres = Eres::new(r.st, &lifted, r.bot, o, &using, Some(Instant::now()));
         assert!(eres.refuted.is_none() && eres.stats.lemma_stops == 1);
+        let later = Instant::now() + Duration::from_secs(60);
+        assert!(matches!(eres.saturate(r.st, later), Status::Running));
+        assert!(eres.stats.given > 0 && eres.pick().is_none());
     }
 }

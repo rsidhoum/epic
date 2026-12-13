@@ -138,9 +138,12 @@ pub fn valid(st: &Store, eq: SymId, clause: &[Lit]) -> bool {
 pub enum NoLemmas {
     /// The conclusion does not follow from the premises.
     NotImplied,
-    /// The search for them ran out of `SPLIT_BUDGET`, or reached the
-    /// deadline: they may exist, but the step must not be used.
+    /// The search for them ran out of `SPLIT_BUDGET`: they may exist,
+    /// but the step must not be used.
     Stopped,
+    /// The search for them reached the deadline: the same, and the search
+    /// that needs them is out of time.
+    Expired,
 }
 
 /// The valid clauses with which `conclusion` follows propositionally from
@@ -165,7 +168,8 @@ pub fn lemmas(
     match found {
         Some(true) => {}
         Some(false) => return Err(NoLemmas::NotImplied),
-        None => return Err(NoLemmas::Stopped),
+        None if meter.work > meter.budget => return Err(NoLemmas::Stopped),
+        None => return Err(NoLemmas::Expired),
     }
     Ok(cores
         .into_iter()
@@ -204,7 +208,8 @@ impl Meter {
         Meter { work: 0, budget, end, look: LOOK }
     }
 
-    /// `work` more; `None` past the budget or the deadline.
+    /// `work` more; `None` past the budget (the work is then above it) or
+    /// at the deadline.
     fn charge(&mut self, work: usize) -> Option<()> {
         self.work += work;
         if self.work > self.budget {
@@ -747,7 +752,7 @@ mod tests {
         let eq = st.sym("=", 2, true);
         let premises = chain(&mut st, eq, 300, 0);
         let past = Some(Instant::now());
-        assert_eq!(lemmas(&st, eq, &[], premises.clone(), past), Err(NoLemmas::Stopped));
+        assert_eq!(lemmas(&st, eq, &[], premises.clone(), past), Err(NoLemmas::Expired));
         let ls = lemmas(&st, eq, &[], premises, None).unwrap();
         assert!(ls.len() == 1 && valid(&st, eq, &ls[0]));
     }
