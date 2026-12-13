@@ -585,6 +585,9 @@ question-shared.p            Theorem              --strategies eres --answers
 question-any.p               Theorem              --strategies eres --answers
 # --answers also answers an existential conjecture
 drinker.p                    Theorem              --answers
+# --answers: no answer when the axioms alone are contradictory, since they
+# imply every one (tests/output.rs checks that none is printed)
+question-contradictory.p     Theorem              --answers
 # --cax: a checked proof that does not use the conjecture shows that the
 # axioms are contradictory; without the option, the status is Theorem
 cax.p                        ContradictoryAxioms  --cax

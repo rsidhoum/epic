@@ -21,7 +21,8 @@
 //! `B'(T1) | .. | B'(Tm)`, which is `B(T1) | .. | B(Tm)` under any choice
 //! function: the disjunctive answer. The extraction of the candidates can
 //! only miss answers. Then each tuple that the refutation does not need
-//! is left out.
+//! is left out. If the axioms refute without any tuple, they imply every
+//! answer, and none is given.
 
 use crate::check;
 use crate::cnf::Encoder;
@@ -112,6 +113,11 @@ pub fn find(r: &mut Refutation, problem: &Problem, proof: &Proof) -> Result<Vec<
     if !refuted(&on) {
         return Err("the witnesses do not refute");
     }
+    // axioms that refute without any tuple imply every answer: none says
+    // anything
+    if refuted(&vec![false; tuples.len()]) {
+        return Err("the axioms alone are contradictory");
+    }
     for i in 0..tuples.len().min(SHRINK) {
         on[i] = false;
         if !refuted(&on) {
@@ -119,6 +125,9 @@ pub fn find(r: &mut Refutation, problem: &Problem, proof: &Proof) -> Result<Vec<
         }
     }
     let tuples: Vec<Vec<TermId>> = tuples.into_iter().zip(on).filter(|t| t.1).map(|t| t.0).collect();
+    if tuples.is_empty() {
+        return Err("the axioms alone are contradictory");
+    }
     Ok(generalize(st, problem, tuples))
 }
 
@@ -232,8 +241,12 @@ fn replace(st: &mut Store, t: TermId, foreign: &FxHashSet<u32>, vars: &mut Vec<u
 }
 
 /// Prints the answer of the tuples, in the order of their text, and what
-/// the epsilon symbols in them stand for; nothing if a tuple is too long.
+/// the epsilon symbols in them stand for; nothing if there is no tuple
+/// (the answer would be empty) or if a tuple is too long.
 pub fn print(st: &Store, name: &str, tuples: &[Vec<TermId>]) -> Result<(), &'static str> {
+    if tuples.is_empty() {
+        return Err("no tuple to print");
+    }
     let all: Vec<TermId> = tuples.iter().flatten().copied().collect();
     let (shown, lines) = proof::show_terms(st, &all);
     let mut shown = shown.into_iter();

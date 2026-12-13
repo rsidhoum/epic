@@ -53,6 +53,13 @@ fn answers() {
     let out = run(&["--answers", "--no-certify", "-s", "eres", "-v"], "question.p");
     assert_eq!(answer(&out), None, "{out}");
     assert!(out.contains("% no answer: the proof is not checked"), "{out}");
+    // nor when the axioms alone are contradictory: they imply every answer
+    for strategy in [&[][..], &["-s", "fifo"], &["-s", "cost"]] {
+        let options = [&["--answers", "--no-proof", "-v"], strategy].concat();
+        let out = run(&options, "question-contradictory.p");
+        assert_eq!(answer(&out), None, "{strategy:?}:\n{out}");
+        assert!(out.contains("% no answer: the axioms alone are contradictory"), "{strategy:?}:\n{out}");
+    }
 }
 
 /// With --proof-graph, the proof is also printed as a DOT graph, after
