@@ -64,16 +64,19 @@
 //! input clauses with those limits doubled. Forward subsumption against
 //! the active clauses (`subsume`). Unit deletion by the active unit clauses
 //! (a literal whose complement is an instance of one goes, and the unit
-//! counts as a premise). With `fsr`, subsumption resolution, its
-//! generalization to any active clause `D`: a literal goes when `D s` lies
-//! in the new clause with that literal complemented, and `D` counts as a
-//! premise. With `cond`, condensation: a new clause `C` becomes `C s` when
-//! that is a part of `C` (so it subsumes `C`); its premises are those of
-//! `C` at their values under `s`. With `bs`, backward subsumption: a clause
-//! that becomes active deletes the active clauses it subsumes. With `bsr`,
-//! backward subsumption resolution: an active clause `C` that a clause `D`
-//! becoming active resolves a literal away from (as `fsr` does) is replaced
-//! by `C` without it, from `C` and `D` at its values. With `orphans`, when
+//! counts as a premise); with `udel`, of the given clause too, which may
+//! have waited while units became active: the shorter clause is derived
+//! again in its place, from its premises and the units. With `fsr`,
+//! subsumption resolution, its generalization to any active clause `D`: a
+//! literal goes when `D s` lies in the new clause with that literal
+//! complemented, and `D` counts as a premise. With `cond`, condensation: a
+//! new clause `C` becomes `C s` when that is a part of `C` (so it subsumes
+//! `C`); its premises are those of `C` at their values under `s`. With
+//! `bs`, backward subsumption: a clause that becomes active deletes the
+//! active clauses it subsumes. With `bsr`, backward subsumption
+//! resolution: an active clause `C` that a clause `D` becoming active
+//! resolves a literal away from (as `fsr` does) is replaced by `C` without
+//! it, from `C` and `D` at its values. With `orphans`, when
 //! an active clause is deleted so (or rewritten), the waiting clauses
 //! inferred from it are deleted too: what replaces it infers them again if
 //! need be. With `pure`, the input clauses with a predicate of one sign
@@ -276,6 +279,9 @@ struct Stats {
     /// Waiting clauses deleted with the active clause they were inferred
     /// from (`orphans`).
     pub orphans: usize,
+    /// With `udel`, given clauses replaced when picked by a shorter clause
+    /// (with equality, also by one rewritten).
+    pub given_cut: usize,
     /// Input clauses left out before the search: with a pure predicate
     /// (`pure`), blocked (`bce`), by the semantic filter (`semf`).
     pub pure: usize,
@@ -561,6 +567,10 @@ eres:idx=fv a new clause of more than six literals
             tree by one literal. The same search:
             faster with many predicates, slower
             with few (default idx=trees)
+eres:udel   unit deletion of the given clause: the
+            literals that active unit clauses delete
+            go when it is picked (always so with
+            equality)
 eres:nmN    name the subformulas of more than N
             clauses in every input (else only in
             inputs of more than 256 clauses, N 16);
@@ -744,6 +754,10 @@ pub struct Options {
     /// a feature vector index (`idx=fv`), in place of the tree by one
     /// literal: the same answers, other work.
     pub fv: bool,
+    /// Unit deletion of the given clause: a clause that waited while unit
+    /// clauses became active loses the literals they delete when it is
+    /// picked, as with equality, where it is also rewritten.
+    pub udel: bool,
     /// Name the subformulas of more than this many clauses in every input
     /// (`nmN`), as Vampire's `naming`; without it, only the inputs of more
     /// than `MAX_CLAUSES` clauses are named, at `NAME_ABOVE`.
@@ -843,6 +857,7 @@ impl Default for Options {
             bsr: false,
             orphans: false,
             fv: false,
+            udel: false,
             naming: None,
             pure: false,
             bce: false,
@@ -924,6 +939,7 @@ impl Options {
             ("bs", None) => self.bs = true,
             ("bsr", None) => self.bsr = true,
             ("orphans", None) => self.orphans = true,
+            ("udel", None) => self.udel = true,
             ("nm", Some(n)) if n >= 1 => self.naming = Some(n),
             ("pure", None) => self.pure = true,
             ("bce", None) => self.bce = true,
@@ -991,6 +1007,7 @@ impl Options {
             (self.bs, "bs"),
             (self.bsr, "bsr"),
             (self.orphans, "orphans"),
+            (self.udel, "udel"),
             (self.lvage, "lvage"),
             (self.rq, "rq"),
             (self.deepen, "deepen"),
@@ -1865,9 +1882,10 @@ impl Eres {
             return;
         }
         if !self.clauses[g as usize].definition
-            && (self.eq.is_some() || self.beta.is_some())
+            && (self.eq.is_some() || self.beta.is_some() || self.opts.udel)
             && self.resimplify(st, g)
         {
+            self.stats.given_cut += self.opts.udel as usize;
             return;
         }
         if self.opts.flr && self.beta.is_none() && self.rewrite_given(st, g) {

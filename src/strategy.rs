@@ -557,6 +557,7 @@ mod tests {
             "eres:irw",
             "eres:fsd:irw",
             "eres:nosel:idx=fv",
+            "eres:udel",
             "eres:lam:noext",
             "eres:sine",
             "eres:sine15",

@@ -206,10 +206,14 @@ impl Eres {
     }
 
     /// Simplify clause `g` before it is given: if something changes, the
-    /// result is a new clause in its place.
+    /// result is a new clause in its place. With `avatar` (`udel`), only
+    /// by unit clauses that `derive` may use on it (`usable` under its
+    /// parts): else it would be derived again unchanged at every pick.
     pub(super) fn resimplify(&mut self, st: &mut Store, g: u32) -> bool {
         let c = &self.clauses[g as usize];
         let (n, mut lits) = (c.nvars, c.lits.to_vec());
+        let deps = c.deps.clone();
+        let under = self.avatar.is_some().then_some(&deps[..]);
         // over the same variables as the clause
         let mut pv: Vec<Premise> = match &c.origin {
             Origin::Derived { prem } => prem.to_vec(),
@@ -218,7 +222,7 @@ impl Eres {
         match self.simplify(st, &mut lits, &mut pv) {
             Simplified::Same => {
                 let unfolds = self.unfold(st, &lits, &pv).is_some();
-                if !unfolds && !lits.iter().any(|&(a, s)| self.unit_match(st, a, !s, None).is_some()) {
+                if !unfolds && !lits.iter().any(|&(a, s)| self.unit_match(st, a, !s, under).is_some()) {
                     return false;
                 }
             }
