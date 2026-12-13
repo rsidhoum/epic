@@ -273,9 +273,10 @@ impl Strategy {
                 let using = problem.using(r.st, o.axioms, self.lambdas, self.noext, self.selection);
                 r.stats.order = self.order.apply(r.st, problem, &using, !self.flat_weights);
                 self.count(problem, &using, &mut r.stats);
-                let eres = Eres::new(r.st, &lifted, r.bot, o, &using);
+                let end = r.config.deadline;
+                let eres = Eres::new(r.st, &lifted, r.bot, o, &using, end);
                 let again: Option<Again<'a, Eres>> = o.deepen.then(|| {
-                    Box::new(move |st: &mut Store, old: &Eres| old.deeper(st, &lifted, &using)) as _
+                    Box::new(move |st: &mut Store, old: &Eres| old.deeper(st, &lifted, &using, end)) as _
                 });
                 Some(Box::new(Saturation::new(r, eres, again)))
             }
@@ -311,8 +312,8 @@ pub trait Saturate {
     fn hints(&self, _st: &Store) -> Vec<Vec<Lit>> {
         Vec::new()
     }
-    /// Told once, before the first step: when the search must end, if it
-    /// has a time limit. A procedure may plan for it.
+    /// Told before the first step: when the search must end, if it has a
+    /// time limit. A procedure may plan for it.
     fn deadline(&mut self, _end: Option<Instant>) {}
     /// The lambda terms it has made.
     fn lambdas(&self) -> &[Lambda] {

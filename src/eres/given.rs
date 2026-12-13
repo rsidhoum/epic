@@ -101,10 +101,16 @@ impl Eres {
     }
 
     /// With `deepen`, once the search has run out of clauses: the search
-    /// again from the input (`lifted`, `using`, as `Eres::new` takes
-    /// them), with every limit that dropped clauses doubled. None if no
-    /// limit dropped any, or if none can grow.
-    pub fn deeper(&self, st: &mut Store, lifted: &[Lifted], using: &Using) -> Option<Eres> {
+    /// again from the input (`lifted`, `using`, `end`, as `Eres::new`
+    /// takes them), with every limit that dropped clauses doubled. None if
+    /// no limit dropped any, or if none can grow.
+    pub fn deeper(
+        &self,
+        st: &mut Store,
+        lifted: &[Lifted],
+        using: &Using,
+        end: Option<Instant>,
+    ) -> Option<Eres> {
         let (s, mut o) = (&self.stats, self.opts);
         let twice = |n: u32| n.saturating_mul(2);
         if s.heavy > 0 {
@@ -122,7 +128,7 @@ impl Eres {
         if o == self.opts {
             return None;
         }
-        let mut next = Eres::new(st, lifted, self.bot, o, using);
+        let mut next = Eres::new(st, lifted, self.bot, o, using, end);
         next.stats.deepened = s.deepened + 1;
         Some(next)
     }

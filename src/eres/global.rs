@@ -46,10 +46,11 @@ pub(super) struct Ground {
     added: FxHashSet<u32>,
     /// By literal, the clauses that watch it.
     watches: Vec<Vec<u32>>,
-    /// By variable: its value, and the clause that propagated it, or
-    /// `NONE` for an assumption.
+    /// By variable: its value, the clause that propagated it, or `NONE`
+    /// for an assumption, and its place in the trail.
     value: Vec<i8>,
     reason: Vec<u32>,
+    pos: Vec<u32>,
     /// The literals made true, in order; those below `root` hold without
     /// assumptions, those below `head` are propagated.
     trail: Vec<u32>,
@@ -65,6 +66,13 @@ pub(super) struct Ground {
 pub(super) struct Cut {
     pub keep: Vec<usize>,
     pub cone: Vec<u32>,
+}
+
+/// What `refute` finds: a cut whose cone is known only within the bound
+/// on the clauses used.
+struct Found {
+    keep: Vec<usize>,
+    cone: Option<Vec<u32>>,
 }
 
 /// Where propagation ended.
@@ -121,7 +129,7 @@ impl Ground {
             let l = self.trail[i];
             let v = l >> 1;
             if self.clauses[self.reason[v as usize] as usize].len() > 1
-                && let Some((_, cone)) = self.explain_within(vec![v], None, most)
+                && let (_, Some(cone)) = self.explain_within(vec![v], None, most)
             {
                 out.push(((self.atoms[v as usize], l & 1 == 0), cone));
             }
@@ -179,11 +187,12 @@ impl Ground {
     }
 
     /// The literals of clause `lits` that the clauses held need, and the
-    /// clauses used, if fewer than all; none if propagation shows nothing
-    /// within `budget` watch visits. With no literal left, `lits` is
-    /// refuted. A clause held may be shortened too: it implies itself
-    /// whole, and the literals it can do without are found one by one.
-    pub fn shorten(&mut self, lits: &[Lit], budget: usize) -> Option<Cut> {
+    /// clauses used, if fewer than all and if at most `most` clauses are
+    /// used; none if propagation shows nothing within `budget` watch
+    /// visits. With no literal left, `lits` is refuted. A clause held may
+    /// be shortened too: it implies itself whole, and the literals it can
+    /// do without are found one by one.
+    pub fn shorten(&mut self, lits: &[Lit], budget: usize, most: usize) -> Option<Cut> {
         if self.conflict || lits.len() > 64 {
             return None;
         }
@@ -198,26 +207,30 @@ impl Ground {
             if let Some(l) = l
                 && self.lit_value(l) == TRUE
             {
-                return (lits.len() > 1).then(|| Cut { keep: vec![k], cone: self.explain_var(l >> 1).1 });
+                if lits.len() == 1 {
+                    return None;
+                }
+                let (_, cone) = self.explain_within(vec![l >> 1], None, most);
+                return cone.map(|cone| Cut { keep: vec![k], cone });
             }
         }
         let mut budget = budget;
         let all: Vec<usize> = (0..lits.len()).collect();
-        let found = self.refute(&codes, &all, true, &mut budget);
+        let found = self.refute(&codes, &all, true, most, &mut budget);
         self.backtrack();
         let found = match found {
             Some((f, true)) if f.keep.len() == lits.len() => {
                 // the clauses held imply all of it: without each literal in
                 // turn, while they still imply the rest, as Vampire
                 // minimizes
-                let mut smaller: Option<Cut> = None;
+                let mut smaller: Option<Found> = None;
                 let mut rest: Vec<usize> = (0..lits.len()).collect();
                 for k in 0..lits.len() {
                     if !rest.contains(&k) {
                         continue;
                     }
                     let fewer: Vec<usize> = rest.iter().copied().filter(|&j| j != k).collect();
-                    let g = self.refute(&codes, &fewer, false, &mut budget);
+                    let g = self.refute(&codes, &fewer, false, most, &mut budget);
                     self.backtrack();
                     if let Some((g, _)) = g {
                         rest = g.keep.clone();
@@ -230,7 +243,8 @@ impl Ground {
             }
             f => f.map(|f| f.0),
         };
-        found.filter(|f| f.keep.len() < lits.len())
+        let found = found.filter(|f| f.keep.len() < lits.len())?;
+        Some(Cut { keep: found.keep, cone: found.cone? })
     }
 
     /// Assume the complements of the literals `codes[k]` for `k` in `order`,
@@ -238,15 +252,17 @@ impl Ground {
     /// conflict reached and its clauses, which imply those literals, with
     /// `true`. If none is reached and `order` is the whole clause, it is
     /// all false: the literals it rests on and the clauses used, which
-    /// with the clause imply those literals, with `false`. None if the
-    /// budget runs out first. The assumptions stay.
+    /// with the clause imply those literals, with `false`. The clauses
+    /// only if at most `most`. None if the budget runs out first. The
+    /// assumptions stay.
     fn refute(
         &mut self,
         codes: &[Option<u32>],
         order: &[usize],
         whole: bool,
+        most: usize,
         budget: &mut usize,
-    ) -> Option<(Cut, bool)> {
+    ) -> Option<(Found, bool)> {
         let mut assumed: Vec<(u32, usize)> = Vec::new();
         let place = |assumed: &[(u32, usize)], v: u32| assumed.iter().find(|a| a.0 == v).map(|a| a.1);
         for &k in order {
@@ -255,11 +271,11 @@ impl Ground {
                 FALSE => continue, // its complement follows
                 TRUE => {
                     // it follows from the assumptions so far
-                    let (vars, cone) = self.explain_var(l >> 1);
+                    let (vars, cone) = self.explain_within(vec![l >> 1], None, most);
                     let mut keep: Vec<usize> = vars.iter().filter_map(|&v| place(&assumed, v)).collect();
                     keep.push(k);
                     keep.sort_unstable();
-                    return Some((Cut { keep, cone }, true));
+                    return Some((Found { keep, cone }, true));
                 }
                 _ => {}
             }
@@ -269,10 +285,11 @@ impl Ground {
                 Prop::Done => {}
                 Prop::Out => return None,
                 Prop::Conflict(c) => {
-                    let (vars, cone) = self.explain(c);
+                    let vars = self.clauses[c as usize].iter().map(|&l| l >> 1).collect();
+                    let (vars, cone) = self.explain_within(vars, Some(c), most);
                     let mut keep: Vec<usize> = vars.iter().filter_map(|&v| place(&assumed, v)).collect();
                     keep.sort_unstable();
-                    return Some((Cut { keep, cone }, true));
+                    return Some((Found { keep, cone }, true));
                 }
             }
         }
@@ -282,11 +299,11 @@ impl Ground {
         // the clause is all false: what it rests on, with the literals of
         // atoms that no clause has
         let falsified: Vec<u32> = order.iter().filter_map(|&k| codes[k]).map(|l| l >> 1).collect();
-        let (vars, cone) = self.explain_vars(falsified, None);
+        let (vars, cone) = self.explain_within(falsified, None, most);
         let mut keep: Vec<usize> = vars.iter().filter_map(|&v| place(&assumed, v)).collect();
         keep.extend(order.iter().filter(|&&k| codes[k].is_none()));
         keep.sort_unstable();
-        Some((Cut { keep, cone }, false))
+        Some((Found { keep, cone }, false))
     }
 
     /// The variable of atom `a`, new if need be, as a literal of sign `s`.
@@ -297,6 +314,7 @@ impl Ground {
             self.atoms.push(a);
             self.value.push(UNSET);
             self.reason.push(NONE);
+            self.pos.push(0);
             self.seen.push(false);
             self.watches.push(Vec::new());
             self.watches.push(Vec::new());
@@ -314,6 +332,7 @@ impl Ground {
         let v = (l >> 1) as usize;
         self.value[v] = if l & 1 == 1 { FALSE } else { TRUE };
         self.reason[v] = c;
+        self.pos[v] = self.trail.len() as u32;
         self.trail.push(l);
     }
 
@@ -393,31 +412,32 @@ impl Ground {
         self.explain_vars(vars, Some(c))
     }
 
-    /// Why variable `v` has its value.
-    fn explain_var(&mut self, v: u32) -> (Vec<u32>, Vec<u32>) {
-        self.explain_vars(vec![v], None)
-    }
-
     /// Why the variables `todo` have their values, with clause `first`:
     /// the assumed variables they rest on, and the `eres` clauses used.
     fn explain_vars(&mut self, todo: Vec<u32>, first: Option<u32>) -> (Vec<u32>, Vec<u32>) {
-        self.explain_within(todo, first, usize::MAX).expect("no limit")
+        let (assumed, used) = self.explain_within(todo, first, usize::MAX);
+        (assumed, used.expect("no limit"))
     }
 
-    /// As `explain_vars`, if it uses at most `most` clauses: the walk
-    /// stops past them. Each variable met adds its own reason, so without
-    /// `first` the clauses counted are distinct.
+    /// As `explain_vars`, but the clauses used only if they are at most
+    /// `most`. Past them, the walk leaves out the variables that hold
+    /// without assumptions: their reasons rest on no assumption, so the
+    /// assumed variables are still all found, in the time of those
+    /// propagated from the assumptions; a long chain of implications at
+    /// the root would make it that of the chain. Each variable met adds
+    /// its own reason, and a clause all false is the reason of none, so
+    /// the clauses counted are distinct.
     fn explain_within(
         &mut self,
         mut todo: Vec<u32>,
         first: Option<u32>,
         most: usize,
-    ) -> Option<(Vec<u32>, Vec<u32>)> {
+    ) -> (Vec<u32>, Option<Vec<u32>>) {
         let mut used: Vec<u32> = first.into_iter().collect();
         let mut assumed = Vec::new();
         let mut touched = Vec::new();
         while let Some(v) = todo.pop() {
-            if self.seen[v as usize] {
+            if self.seen[v as usize] || (used.len() > most && (self.pos[v as usize] as usize) < self.root) {
                 continue;
             }
             self.seen[v as usize] = true;
@@ -426,9 +446,6 @@ impl Ground {
                 NONE => assumed.push(v),
                 c => {
                     used.push(c);
-                    if used.len() > most {
-                        break;
-                    }
                     todo.extend(self.clauses[c as usize].iter().map(|&l| l >> 1).filter(|&w| w != v));
                 }
             }
@@ -437,11 +454,11 @@ impl Ground {
             self.seen[v as usize] = false;
         }
         if used.len() > most {
-            return None;
+            return (assumed, None);
         }
         used.sort_unstable();
         used.dedup();
-        Some((assumed, used.into_iter().map(|c| self.owner[c as usize]).collect()))
+        (assumed, Some(used.into_iter().map(|c| self.owner[c as usize]).collect()))
     }
 }
 
@@ -466,23 +483,23 @@ mod tests {
     fn a_literal_that_propagation_refutes_goes() {
         // 3 | 2 and ~3 | 2 give 2: 1 | 2 needs 2 only
         let mut g = ground(&[&[3, 2], &[-3, 2]]);
-        let cut = g.shorten(&lits(&[1, 2]), 1000).unwrap();
+        let cut = g.shorten(&lits(&[1, 2]), 1000, 64).unwrap();
         assert_eq!((cut.keep, cut.cone), (vec![1], vec![0, 1]));
         // nothing to cut, and the state is back at the root
-        assert!(g.shorten(&lits(&[4, -2]), 1000).is_none());
-        assert!(g.shorten(&lits(&[1, 2]), 1000).is_some());
+        assert!(g.shorten(&lits(&[4, -2]), 1000, 64).is_none());
+        assert!(g.shorten(&lits(&[1, 2]), 1000, 64).is_some());
     }
 
     #[test]
     fn root_literals_count() {
         // 5, ~6 and 8 hold: 6 | 7 needs 7 only, 7 | 8 needs 8 only
         let mut g = ground(&[&[5], &[-6], &[-5, 8]]);
-        let cut = g.shorten(&lits(&[6, 7]), 1000).unwrap();
+        let cut = g.shorten(&lits(&[6, 7]), 1000, 64).unwrap();
         assert_eq!((cut.keep, cut.cone), (vec![1], vec![1]));
-        let cut = g.shorten(&lits(&[7, 8]), 1000).unwrap();
+        let cut = g.shorten(&lits(&[7, 8]), 1000, 64).unwrap();
         assert_eq!((cut.keep, cut.cone), (vec![1], vec![0, 2]));
         // all false: refuted
-        let cut = g.shorten(&lits(&[6, -8]), 1000).unwrap();
+        let cut = g.shorten(&lits(&[6, -8]), 1000, 64).unwrap();
         assert!(cut.keep.is_empty());
         assert_eq!(cut.cone, vec![0, 1, 2]);
     }
@@ -491,10 +508,10 @@ mod tests {
     fn the_clause_itself_may_be_a_premise() {
         // 2 | 1 with ~1 | 2 is 2: assuming ~2 makes 1 false
         let mut g = ground(&[&[-1, 2]]);
-        let cut = g.shorten(&lits(&[2, 1]), 1000).unwrap();
+        let cut = g.shorten(&lits(&[2, 1]), 1000, 64).unwrap();
         assert_eq!((cut.keep, cut.cone), (vec![0], vec![0]));
         // in the other order ~1 propagates nothing, and 2 is assumed too
-        assert!(g.shorten(&lits(&[1, 2]), 1000).is_none());
+        assert!(g.shorten(&lits(&[1, 2]), 1000, 64).is_none());
     }
 
     #[test]
@@ -502,10 +519,10 @@ mod tests {
         // 1 | 2 held, with ~1 | 2: 2 alone; and 5 | 6 | 7 with ~5, ~7
         // added later: 6 alone, true at the root by the clause itself
         let mut g = ground(&[&[1, 2], &[-1, 2], &[5, 6, 7]]);
-        let cut = g.shorten(&lits(&[1, 2]), 1000).unwrap();
+        let cut = g.shorten(&lits(&[1, 2]), 1000, 64).unwrap();
         assert_eq!((cut.keep, cut.cone), (vec![1], vec![0, 1]));
         assert!(g.add(&lits(&[-5]), 3).is_none() && g.add(&lits(&[-7]), 4).is_none());
-        let cut = g.shorten(&lits(&[5, 6, 7]), 1000).unwrap();
+        let cut = g.shorten(&lits(&[5, 6, 7]), 1000, 64).unwrap();
         assert_eq!((cut.keep, cut.cone), (vec![1], vec![2, 3, 4]));
     }
 
@@ -514,7 +531,7 @@ mod tests {
         // with ~1 first, x is true and ~2 conflicts with ~x | 2 through
         // both; ~2 alone conflicts too
         let mut g = ground(&[&[1, 9], &[-9, 2], &[2, 9]]);
-        let cut = g.shorten(&lits(&[1, 2]), 1000).unwrap();
+        let cut = g.shorten(&lits(&[1, 2]), 1000, 64).unwrap();
         assert_eq!(cut.keep, vec![1]);
         assert_eq!(cut.cone, vec![1, 2]);
     }
@@ -523,7 +540,7 @@ mod tests {
     fn an_unsatisfiable_set_gives_its_cone() {
         let mut g = ground(&[&[1, 2], &[-1, 2], &[7]]);
         assert_eq!(g.add(&lits(&[-2]), 3), Some(vec![0, 1, 3]));
-        assert!(g.shorten(&lits(&[1, 3]), 1000).is_none());
+        assert!(g.shorten(&lits(&[1, 3]), 1000, 64).is_none());
         assert!(g.add(&lits(&[4]), 4).is_none());
     }
 
@@ -557,11 +574,46 @@ mod tests {
         assert_eq!(g.root_units(3), units[..2].to_vec());
     }
 
+    /// A chain of implications from a unit, 1 to 1000, and clauses that
+    /// reach it: a clause is shortened only if at most `most` clauses
+    /// show it, with the literals kept as without the bound.
+    #[test]
+    fn cones_past_the_bound() {
+        let mut g = Ground::default();
+        assert!(g.add(&lits(&[1]), 0).is_none());
+        for i in 1..1000 {
+            assert!(g.add(&lits(&[-i, i + 1]), i as u32).is_none());
+        }
+        // 10 and 1000 hold: by 10 clauses, and by 1000
+        let cut = g.shorten(&lits(&[2000, 10]), 1000, 64).unwrap();
+        assert_eq!((cut.keep, cut.cone.len()), (vec![1], 10));
+        assert!(g.shorten(&lits(&[2000, 1000]), 1000, 64).is_none());
+        assert_eq!(g.shorten(&lits(&[2000, 1000]), 1000, 2000).unwrap().cone.len(), 1000);
+        // ~1001 gives 1003 by 1000, then conflicts with ~1003 | 1001: 1001
+        // alone stays, by 1002 clauses
+        let more: [&[i32]; 2] = [&[-1000, 1001, 1003], &[-1003, 1001]];
+        for (k, c) in more.iter().enumerate() {
+            assert!(g.add(&lits(c), 1000 + k as u32).is_none());
+        }
+        assert!(g.shorten(&lits(&[1001, 1002]), 1000, 64).is_none());
+        let cut = g.shorten(&lits(&[1001, 1002]), 1000, 2000).unwrap();
+        assert_eq!((cut.keep, cut.cone.len()), (vec![0], 1002));
+        // ~1004 gives 1005 by 1000, so the first try keeps both literals,
+        // by 1001 clauses; then each is left out in turn, and ~1005 alone
+        // conflicts by 3 clauses, through 1006 and 1007
+        let more: [&[i32]; 4] = [&[-1000, 1004, 1005], &[1005, -1006], &[1006, 1007], &[1006, -1007]];
+        for (k, c) in more.iter().enumerate() {
+            assert!(g.add(&lits(c), 1002 + k as u32).is_none());
+        }
+        let cut = g.shorten(&lits(&[1004, 1005]), 1000, 64).unwrap();
+        assert_eq!((cut.keep, cut.cone), (vec![1], vec![1003, 1004, 1005]));
+    }
+
     #[test]
     fn the_budget_bounds_propagation() {
         // 5 follows; 1 is an atom of no clause
         let mut g = ground(&[&[-2, 3], &[-3, 4], &[-4, 5], &[2, 5]]);
-        assert!(g.shorten(&lits(&[1, 5]), 2).is_none());
-        assert_eq!(g.shorten(&lits(&[1, 5]), 100).unwrap().keep, vec![1]);
+        assert!(g.shorten(&lits(&[1, 5]), 2, 64).is_none());
+        assert_eq!(g.shorten(&lits(&[1, 5]), 100, 64).unwrap().keep, vec![1]);
     }
 }

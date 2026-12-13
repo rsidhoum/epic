@@ -1152,7 +1152,17 @@ impl Saturate for Eres {
 }
 
 impl Eres {
-    pub fn new(st: &mut Store, lifted: &[Lifted], bot: TermId, opts: Options, using: &Using) -> Self {
+    /// The search on the input, with `end` the deadline of the search: the
+    /// preprocessing heeds it too, as the equality lemmas of a refutation
+    /// of the input by global subsumption may take long to find.
+    pub fn new(
+        st: &mut Store,
+        lifted: &[Lifted],
+        bot: TermId,
+        opts: Options,
+        using: &Using,
+        end: Option<Instant>,
+    ) -> Self {
         st.literals = opts.literals;
         let mut me = Eres {
             gvars: Vec::new(),
@@ -1207,6 +1217,7 @@ impl Eres {
                 .then(|| Avatar::new(opts.avsoft)),
             stats: Stats::default(),
         };
+        me.deadline(end);
         let levels = using.input_levels();
         // per input clause: does it stay, whatever the settings?
         let mut fixed = Vec::new();
@@ -1363,7 +1374,7 @@ impl Eres {
             }
             let Some(g) = &mut self.ground else { break };
             let t0 = Instant::now();
-            let cut = g.shorten(&x.lits, GS_BUDGET).filter(|c| c.cone.len() <= GS_CONE);
+            let cut = g.shorten(&x.lits, GS_BUDGET, GS_CONE);
             self.stats.us_global += t0.elapsed().as_micros() as u64;
             let Some(cut) = cut else { continue };
             let x = &mut self.clauses[c as usize];
@@ -1932,7 +1943,7 @@ impl Eres {
         {
             let t0 = Instant::now();
             self.stats.global_tries += 1;
-            let cut = g.shorten(&lits, GS_BUDGET).filter(|c| c.cone.len() <= GS_CONE);
+            let cut = g.shorten(&lits, GS_BUDGET, GS_CONE);
             self.stats.us_global += t0.elapsed().as_micros() as u64;
             if let Some(cut) = cut {
                 for &p in &cut.cone {
@@ -2130,5 +2141,68 @@ impl Eres {
         x.ids = (0..n).collect();
         x.own = own.into_boxed_slice();
         x.just = Some(pairs.into_boxed_slice());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::Problem;
+    use crate::refutation::{Config, Refutation};
+    use crate::sine::Selection;
+    use crate::tptp::{PForm, PTerm, Role, Statement};
+
+    /// The clauses `r(t_0)`, `~r(t_i) | r(t_i+1)` for `i < n` and
+    /// `~r(t_n)`, each `t_i` a constant under `depth` times `g`, and
+    /// `f(b) = c`, which makes equality native: unit propagation refutes
+    /// them, through every clause but the equation.
+    fn chain_problem(st: &mut Store, n: usize, depth: usize) -> Problem {
+        let t = |i: usize| {
+            (0..depth).fold(PTerm::App(format!("e{i}"), vec![]), |t, _| PTerm::App("g".into(), vec![t]))
+        };
+        let r = |i: usize, s: bool| {
+            let a = PForm::Atom("r".into(), vec![t(i)]);
+            if s { a } else { PForm::Not(Box::new(a)) }
+        };
+        let mut forms = vec![r(0, true), r(n, false)];
+        forms.extend((0..n).map(|i| PForm::Or(vec![r(i, false), r(i + 1, true)])));
+        let [b, c] = ["b", "c"].map(|x| PTerm::App(x.into(), vec![]));
+        forms.push(PForm::Eq(PTerm::App("f".into(), vec![b]), c));
+        let statements = forms
+            .into_iter()
+            .enumerate()
+            .map(|(k, form)| Statement {
+                name: format!("c{k}"),
+                role: Role::Axiom,
+                form,
+                role_name: "axiom".into(),
+                cnf: true,
+                file: "chain".into(),
+                thf: None,
+                written: None,
+            })
+            .collect();
+        Problem::new("chain".into(), statements, None, st).ok().unwrap()
+    }
+
+    /// The search for the equality lemmas of a refutation found before the
+    /// search heeds the deadline: with `gs`, unit propagation refutes the
+    /// input at once, and the lemmas of that refutation are not found once
+    /// the deadline is past (a search past 16 384 units of work reads the
+    /// clock).
+    #[test]
+    fn the_preprocessing_stops_at_the_deadline() {
+        let mut st = Store::new();
+        let problem = chain_problem(&mut st, 60, 20);
+        let lifted = problem.lift(&mut st).unwrap();
+        let config = Config { deadline: None, certify: false, minimize: false, trace: false };
+        let r = Refutation::new(&mut st, &problem, &config);
+        let using = problem.using(r.st, false, false, false, Selection::default());
+        let mut o = Options::default();
+        assert!(o.set("gs"));
+        let eres = Eres::new(r.st, &lifted, r.bot, o, &using, None);
+        assert!(eres.refuted.is_some() && eres.stats.lemma_stops == 0);
+        let eres = Eres::new(r.st, &lifted, r.bot, o, &using, Some(Instant::now()));
+        assert!(eres.refuted.is_none() && eres.stats.lemma_stops == 1);
     }
 }
