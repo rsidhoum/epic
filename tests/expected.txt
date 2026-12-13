@@ -614,6 +614,15 @@ epr.p                        GaveUp               --strategies fmb
 drinker.p                    GaveUp               --strategies fmb
 fmb-alternate.p              GaveUp               --strategies fmb:i0
 signed-numbers.p             GaveUp               --strategies fmb
+# fmb:sorts: a sort that no function of arity > 0 fills and no positive
+# equation with a variable side reaches has at most as many elements as
+# constants (sorts-fmb.p); in epr-countersat-eq.p, a = b leaves the sort
+# of its three constants bounded
+sorts-fmb.p                  Satisfiable          --strategies fmb:sorts
+sorts-fmb.p                  Satisfiable          --strategies fmb
+fmb-constants.p              Satisfiable          --strategies fmb:sorts
+epr-countersat-eq.p          CounterSatisfiable   --strategies fmb:sorts
+epr.p                        GaveUp               --strategies fmb:sorts
 # `models` in a list stands for the searches for finite models that apply
 # to the class: fmb,herbrand; fmb with equality; none for a higher-order
 # problem, which then gives up at once

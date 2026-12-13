@@ -678,6 +678,8 @@ mod tests {
             "fmb",
             "fmb:m4:i10",
             "fmb:i0@1",
+            "fmb:sorts",
+            "fmb:sorts:m4:i10",
         ]
         .iter()
         .map(|s| s.to_string())

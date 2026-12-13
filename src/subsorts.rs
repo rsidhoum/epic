@@ -23,9 +23,19 @@
 //! sort whose domain is not the whole one. A wrong sort can only cost a
 //! model, never a wrong answer: the model is checked anyway.
 //!
+//! A sort is bounded when no function of arity > 0 (an epsilon symbol
+//! with parameters included) takes its values there, and no positive
+//! equation of a clause has a variable side there (Vampire reads this
+//! after flattening, where `a = b` counts too; read on the clauses as
+//! written, it leaves more sorts bounded). Its closed terms are then its
+//! constants, so a model needs no more elements there than it has
+//! constants: the others are copies of one element, which no clause can
+//! ask to equal a term (`bound`).
+//!
 //! Nothing here changes the store: the sorts of a strategy are its own.
 
-use crate::store::{AtomId, FId, FNode, Store, SymId, TermId, TermNode};
+use crate::clausify::Lit;
+use crate::store::{AtomId, FId, FNode, Store, SymId, SymKind, TermId, TermNode};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The sorts of a problem.
@@ -33,8 +43,25 @@ pub struct Subsorts {
     /// The sort of each place: `(f, 0)` the value of a function or
     /// epsilon symbol, `(f, i)` its i-th argument or a predicate's.
     place: FxHashMap<(SymId, u32), u32>,
-    /// The number of sorts.
-    count: usize,
+    /// The sort of each variable of a clause, by clause number and
+    /// variable (`of_clauses`).
+    vars: FxHashMap<(u32, u32), u32>,
+    pub sorts: Vec<Sort>,
+}
+
+/// What a sort has.
+#[derive(Default)]
+pub struct Sort {
+    /// The constants with their value there: the function symbols of
+    /// arity 0 and the epsilon symbols without parameters (Skolem
+    /// constants in clauses), the first made first.
+    pub constants: Vec<SymId>,
+    /// A function of arity > 0, or an epsilon symbol with parameters, has
+    /// its value there.
+    pub functions: bool,
+    /// A positive equation has a variable side there (in formulas, any
+    /// equation).
+    pub pos_eq: bool,
 }
 
 impl Subsorts {
@@ -57,6 +84,19 @@ impl Subsorts {
         b.finish()
     }
 
+    /// The sorts of the clauses (lists of literals), a clause's variables
+    /// numbered by its place in the list; the equations are as written, so
+    /// that a positive one with a variable side is seen as such.
+    pub fn of_clauses<'c>(st: &Store, clauses: impl IntoIterator<Item = &'c [Lit]>) -> Subsorts {
+        let mut b = Builder::new(st);
+        for (k, lits) in clauses.into_iter().enumerate() {
+            for &(a, positive) in lits {
+                b.atom(a, Scope::Clause(k as u32), positive);
+            }
+        }
+        b.finish()
+    }
+
     /// The sort of the place `(f, i)`, if a formula read has it.
     pub fn place(&self, f: SymId, i: u32) -> Option<u32> {
         self.place.get(&(f, i)).copied()
@@ -71,9 +111,21 @@ impl Subsorts {
         }
     }
 
+    /// The sort of variable `v` of clause `k` (`of_clauses`).
+    pub fn var(&self, k: u32, v: u32) -> Option<u32> {
+        self.vars.get(&(k, v)).copied()
+    }
+
+    /// The most elements that a model needs in sort `s`, if it is bounded:
+    /// the number of its constants, at least 1.
+    pub fn bound(&self, s: u32) -> Option<u32> {
+        let sort = &self.sorts[s as usize];
+        (!sort.functions && !sort.pos_eq).then(|| sort.constants.len().clamp(1, u32::MAX as usize) as u32)
+    }
+
     /// The number of sorts.
     pub fn count(&self) -> usize {
-        self.count
+        self.sorts.len()
     }
 }
 
@@ -98,22 +150,33 @@ pub fn map_back<T: Copy>(n: u32, table: &[T], maps: &[Vec<u32>]) -> Vec<T> {
 }
 
 /// Where a variable stands: in a closed formula it has no place; in the
-/// body of an epsilon type, `Xj` is the place `(eps_K, j)`.
+/// body of an epsilon type, `Xj` is the place `(eps_K, j)`; in a clause,
+/// it is a node of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Scope {
     Closed,
     Type(SymId),
+    Clause(u32),
+}
+
+/// A node of the union: a place, or a variable of a clause.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Place(SymId, u32),
+    Var(u32, u32),
 }
 
 /// The union of places as the formulas are read.
 struct Builder<'s> {
     st: &'s Store,
     eq: Option<SymId>,
-    /// The node of each place, and the place of each node.
-    nodes: FxHashMap<(SymId, u32), u32>,
-    places: Vec<(SymId, u32)>,
+    /// The node of each key, and the key of each node.
+    nodes: FxHashMap<Key, u32>,
+    keys: Vec<Key>,
     /// The union-find over the nodes: a class's root is its first node.
     parent: Vec<u32>,
+    /// The nodes that a positive equation reaches by a variable side.
+    pos_eq: FxHashSet<u32>,
     /// What was read already, by scope (a closed term in any).
     forms: FxHashSet<(Scope, FId)>,
     terms: FxHashSet<(Scope, TermId)>,
@@ -125,8 +188,9 @@ impl<'s> Builder<'s> {
             st,
             eq: st.find_sym("=", 2, true),
             nodes: FxHashMap::default(),
-            places: Vec::new(),
+            keys: Vec::new(),
             parent: Vec::new(),
+            pos_eq: FxHashSet::default(),
             forms: FxHashSet::default(),
             terms: FxHashSet::default(),
         }
@@ -134,10 +198,14 @@ impl<'s> Builder<'s> {
 
     /// The node of the place `(f, i)`, made if new.
     fn node(&mut self, f: SymId, i: u32) -> u32 {
-        let next = self.places.len() as u32;
-        let x = *self.nodes.entry((f, i)).or_insert(next);
+        self.key(Key::Place(f, i))
+    }
+
+    fn key(&mut self, key: Key) -> u32 {
+        let next = self.keys.len() as u32;
+        let x = *self.nodes.entry(key).or_insert(next);
         if x == next {
-            self.places.push((f, i));
+            self.keys.push(key);
             self.parent.push(x);
         }
         x
@@ -164,7 +232,8 @@ impl<'s> Builder<'s> {
         let st = self.st;
         match &st.forms[f as usize] {
             FNode::True | FNode::False => {}
-            FNode::Atom(a) => self.atom(*a, scope),
+            // (any equation with a variable side counts as positive)
+            FNode::Atom(a) => self.atom(*a, scope, true),
             FNode::Not(a) => self.form(*a, scope),
             FNode::And(xs) | FNode::Or(xs) => xs.iter().for_each(|&x| self.form(x, scope)),
             FNode::Imp(a, b) | FNode::Iff(a, b) => {
@@ -174,13 +243,16 @@ impl<'s> Builder<'s> {
         }
     }
 
-    fn atom(&mut self, a: AtomId, scope: Scope) {
+    fn atom(&mut self, a: AtomId, scope: Scope, positive: bool) {
         let st = self.st;
         let info = &st.atoms[a as usize];
         if Some(info.pred) == self.eq {
             let (x, y) = (self.term(info.args[0], scope), self.term(info.args[1], scope));
             if let (Some(x), Some(y)) = (x, y) {
                 self.join(x, y);
+                if positive && info.args.iter().any(|&t| st.is_var(t).is_some()) {
+                    self.pos_eq.insert(x);
+                }
             }
             return;
         }
@@ -199,6 +271,7 @@ impl<'s> Builder<'s> {
         match &st.terms[t as usize].node {
             TermNode::Var(v) => match scope {
                 Scope::Type(eps) => Some(self.node(eps, *v)),
+                Scope::Clause(k) => Some(self.key(Key::Var(k, *v))),
                 Scope::Closed => None,
             },
             TermNode::App(f, args) => {
@@ -217,20 +290,38 @@ impl<'s> Builder<'s> {
         }
     }
 
-    /// The sorts, numbered in the order of their first place.
+    /// The sorts, numbered in the order of their first node.
     fn finish(mut self) -> Subsorts {
-        let mut number = vec![u32::MAX; self.places.len()];
-        let mut count = 0;
-        let mut place = FxHashMap::default();
-        for x in 0..self.places.len() as u32 {
+        let mut number = vec![u32::MAX; self.keys.len()];
+        let mut s = Subsorts { place: FxHashMap::default(), vars: FxHashMap::default(), sorts: Vec::new() };
+        for x in 0..self.keys.len() as u32 {
             let root = self.find(x) as usize;
             if number[root] == u32::MAX {
-                number[root] = count;
-                count += 1;
+                number[root] = s.sorts.len() as u32;
+                s.sorts.push(Sort::default());
             }
-            place.insert(self.places[x as usize], number[root]);
+            let k = number[root];
+            let sort = &mut s.sorts[k as usize];
+            sort.pos_eq |= self.pos_eq.contains(&x);
+            match self.keys[x as usize] {
+                Key::Var(c, v) => {
+                    s.vars.insert((c, v), k);
+                }
+                Key::Place(f, i) => {
+                    s.place.insert((f, i), k);
+                    let sym = &self.st.syms[f as usize];
+                    if i == 0 && sym.kind != SymKind::Pred {
+                        if sym.arity == 0 {
+                            sort.constants.push(f);
+                        } else {
+                            sort.functions = true;
+                        }
+                    }
+                }
+            }
         }
-        Subsorts { place, count: count as usize }
+        s.sorts.iter_mut().for_each(|s| s.constants.sort_unstable());
+        s
     }
 }
 
@@ -305,6 +396,67 @@ mod tests {
         }
         assert!(epsilon >= 3, "{epsilon}");
         well_sorted(&st, &s);
+    }
+
+    /// The sorts of the clauses of an example, as `fmb` reads them.
+    fn of_clauses(st: &mut Store, problem: &Problem) -> Subsorts {
+        let lifted = problem.lift(st).unwrap();
+        let using = problem.using(st, false, false, false, crate::sine::Selection::default());
+        let set = crate::eres::input_clause_set(st, &lifted, &using, 0, None, false);
+        Subsorts::of_clauses(st, set.clauses.iter().map(|(_, c)| &c.lits[..]))
+    }
+
+    /// In sorts-fmb.p, the sort of lt has three constants, that of r one;
+    /// f has its values in that of p, and `X = e` reaches that of s.
+    #[test]
+    fn bounds_count_the_constants_of_a_sort() {
+        let (mut st, problem) = example("sorts-fmb.p");
+        let s = of_clauses(&mut st, &problem);
+        let sort = |st: &mut Store, name: &str, pred: bool| {
+            let f = st.sym(name, if pred { 1 } else { 0 }, pred);
+            s.place(f, pred as u32).unwrap()
+        };
+        assert_eq!(s.count(), 4);
+        let (a, d) = (sort(&mut st, "a", false), sort(&mut st, "d", false));
+        assert_eq!(s.bound(a), Some(3));
+        assert_eq!(s.bound(d), Some(1));
+        assert_eq!(s.sorts[a as usize].constants.len(), 3);
+        let p = sort(&mut st, "p", true);
+        assert!(s.sorts[p as usize].functions && s.bound(p).is_none());
+        let e = sort(&mut st, "e", false);
+        assert!(s.sorts[e as usize].pos_eq && s.bound(e).is_none());
+        // every variable of a clause has a sort
+        assert!(s.var(3, 2).is_some());
+    }
+
+    /// A positive equation with a variable side leaves its sort unbounded
+    /// (group.p: f(e,X) = X); `a = b` does not (epr-countersat-eq.p).
+    #[test]
+    fn a_positive_equation_with_a_variable_side_unbounds() {
+        let (mut st, problem) = example("group.p");
+        let s = of_clauses(&mut st, &problem);
+        assert!(s.sorts.iter().any(|s| s.pos_eq));
+        let (mut st, problem) = example("epr-countersat-eq.p");
+        let s = of_clauses(&mut st, &problem);
+        let a = st.sym("a", 0, false);
+        let sort = s.place(a, 0).unwrap();
+        assert!(!s.sorts[sort as usize].pos_eq);
+        assert_eq!(s.bound(sort), Some(3));
+    }
+
+    /// A Skolem constant (an epsilon symbol without parameters) counts as
+    /// a constant of its sort: in herbrand-fof.p, `? [X,Y] : s(X,Y)` gives
+    /// the clause s(eps, eps'(eps)).
+    #[test]
+    fn skolem_constants_count() {
+        let (mut st, problem) = example("herbrand-fof.p");
+        let s = of_clauses(&mut st, &problem);
+        let s2 = st.sym("s", 2, true);
+        let first = s.place(s2, 1).unwrap() as usize;
+        assert_eq!(s.sorts[first].constants.len(), 1);
+        assert!(st.eps_type_of_sym(s.sorts[first].constants[0]).is_some());
+        assert_eq!(s.bound(first as u32), Some(1));
+        assert_eq!(s.bound(s.place(s2, 2).unwrap()), None);
     }
 
     /// The map back reads an argument outside its sort as the element of

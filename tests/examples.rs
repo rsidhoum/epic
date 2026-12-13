@@ -76,7 +76,7 @@ fn no_model_for_theorems() {
     files.sort_unstable();
     files.dedup();
     let mut failures = Vec::new();
-    for strategies in ["fmb,herbrand", "herbrand:sorts", "fifo:model,cost:model"] {
+    for strategies in ["fmb,herbrand", "fmb:sorts,herbrand:sorts", "fifo:model,cost:model"] {
         for file in &files {
             let out = Command::new(env!("CARGO_BIN_EXE_epic"))
                 .args(["-t", "1", "--no-proof", "--strategies", strategies])
