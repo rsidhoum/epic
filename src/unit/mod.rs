@@ -177,6 +177,9 @@ struct Stats {
     /// Equality lemmas of the refutation.
     pub lemmas: usize,
     pub lemma_terms: usize,
+    /// Refutations dropped: the search for the equality lemmas of one of
+    /// their steps ran out of its budget.
+    pub lemma_stops: usize,
     /// Facts the refutation depends on, and its pairs.
     pub proof_facts: usize,
     pub proof_pairs: usize,
@@ -447,6 +450,9 @@ impl Saturate for Units {
     fn deadline(&mut self, end: Option<Instant>) {
         if let Some(lrs) = &mut self.lrs {
             lrs.end = end;
+        }
+        if let Some(eq) = &mut self.eq {
+            eq.end = end;
         }
     }
 }
@@ -846,8 +852,9 @@ impl Units {
     }
 
     /// The pairs of the facts that `roots` depend on, `roots` included;
-    /// `lemmas` gets their equality lemmas.
-    fn dag_pairs(&mut self, st: &mut Store, roots: &[u32], lemmas: &mut Vec<Vec<Lit>>) -> Vec<Pair> {
+    /// `lemmas` gets their equality lemmas. None if the search for those of
+    /// a step stopped.
+    fn dag_pairs(&mut self, st: &mut Store, roots: &[u32], lemmas: &mut Vec<Vec<Lit>>) -> Option<Vec<Pair>> {
         let mut seen = FxHashSet::default();
         let mut todo = roots.to_vec();
         let mut out = Vec::new();
@@ -865,14 +872,14 @@ impl Units {
                     let vals = closed_values(st, &x.own);
                     let bot = self.bot;
                     let env = |w: u32| Some(vals.get(w as usize).copied().unwrap_or(bot));
-                    lemmas.extend(self.step_lemmas(st, &[(x.atom, x.val)], rule.as_ref(), prem, &env));
+                    lemmas.extend(self.step_lemmas(st, &[(x.atom, x.val)], rule.as_ref(), prem, &env)?);
                 }
             }
         }
         self.stats.proof_facts = seen.len();
         self.proof = seen.into_iter().collect();
         self.proof.sort_unstable();
-        out
+        Some(out)
     }
 
     /// Make the facts that `roots` depend on, `roots` included: premises
@@ -1180,15 +1187,24 @@ impl Units {
     }
 
     /// The rule and premises, at values whose variables stand for `bot`,
-    /// contradict each other: the refutation's pairs.
+    /// contradict each other: the refutation's pairs. If the search for
+    /// the equality lemmas of one of its steps stops, there is none: the
+    /// search goes on as if the step had not been found.
     fn refute(&mut self, st: &mut Store, rule: Option<Premise>, prem: Vec<Premise>) {
         let roots: Vec<u32> = prem.iter().map(|&(f, _)| f).collect();
         self.make_dag(st, &roots);
         let bot = self.bot;
         let env = |_: u32| Some(bot);
         let mut pairs = self.step_pairs(st, rule.as_ref(), &prem, &env);
-        let mut lemmas = self.step_lemmas(st, &[], rule.as_ref(), &prem, &env);
-        pairs.extend(self.dag_pairs(st, &roots, &mut lemmas));
+        let Some(mut lemmas) = self.step_lemmas(st, &[], rule.as_ref(), &prem, &env) else {
+            self.stats.lemma_stops += 1;
+            return;
+        };
+        let Some(dag) = self.dag_pairs(st, &roots, &mut lemmas) else {
+            self.stats.lemma_stops += 1;
+            return;
+        };
+        pairs.extend(dag);
         self.stats.proof_pairs = pairs.len();
         self.stats.lemmas = lemmas.len();
         self.refuted = Some((pairs, lemmas));

@@ -106,8 +106,13 @@ impl Ground {
     }
 
     /// The literals that hold without assumptions, but those that a unit
-    /// clause states: each with the `eres` clauses that imply it.
+    /// clause states: each with the `eres` clauses that imply it. None once
+    /// the clauses held conflict, as with `probe`: that happens only when
+    /// their refutation was dropped, its equality lemmas out of reach.
     pub fn root_units(&mut self) -> Vec<(Lit, Vec<u32>)> {
+        if self.conflict {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for i in 0..self.root {
             let l = self.trail[i];

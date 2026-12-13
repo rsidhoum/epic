@@ -288,6 +288,9 @@ struct Stats {
     /// Equality lemmas of the refutation.
     pub lemmas: usize,
     pub lemma_terms: usize,
+    /// Refutations dropped: the search for the equality lemmas of one of
+    /// their steps ran out of its budget.
+    pub lemma_stops: usize,
     /// Time (µs) making given clauses (epsilon terms, justification), and
     /// in forward subsumption (and subsumption resolution).
     pub us_make: u64,
@@ -1134,6 +1137,9 @@ impl Saturate for Eres {
     fn deadline(&mut self, end: Option<Instant>) {
         if let Some(lrs) = &mut self.lrs {
             lrs.end = end;
+        }
+        if let Some(eq) = &mut self.eq {
+            eq.end = end;
         }
         if let Some(a) = &mut self.avatar {
             a.deadline(end);
@@ -2020,14 +2026,23 @@ impl Eres {
     }
 
     /// The empty clause from the premises at their values (variables
-    /// standing for `bot`): the refutation's pairs.
+    /// standing for `bot`): the refutation's pairs. If the search for the
+    /// equality lemmas of one of its steps stops, there is none: the
+    /// search goes on as if the empty clause had not been derived.
     fn refute(&mut self, st: &mut Store, pv: Vec<(u32, Box<[TermId]>)>) {
         let bot = self.bot;
         let env = |_: u32| Some(bot);
         let mut pairs = self.bot_pairs(st, &pv);
         let roots: Vec<u32> = pv.iter().map(|&(p, _)| p).collect();
-        let mut lemmas = self.step_lemmas(st, &[], &pv, &env);
-        pairs.extend(self.dag_pairs(st, &roots, &mut lemmas));
+        let Some(mut lemmas) = self.step_lemmas(st, &[], &pv, &env) else {
+            self.stats.lemma_stops += 1;
+            return;
+        };
+        let Some(dag) = self.dag_pairs(st, &roots, &mut lemmas) else {
+            self.stats.lemma_stops += 1;
+            return;
+        };
+        pairs.extend(dag);
         self.stats.proof_pairs = pairs.len();
         self.stats.lemmas = lemmas.len();
         self.refuted = Some((pairs, lemmas));
@@ -2052,8 +2067,9 @@ impl Eres {
     }
 
     /// The pairs of the clauses that `roots` depend on, `roots` included;
-    /// `lemmas` gets their equality lemmas.
-    fn dag_pairs(&mut self, st: &mut Store, roots: &[u32], lemmas: &mut Vec<Vec<Lit>>) -> Vec<Pair> {
+    /// `lemmas` gets their equality lemmas. None if the search for those
+    /// of a step stopped.
+    fn dag_pairs(&mut self, st: &mut Store, roots: &[u32], lemmas: &mut Vec<Vec<Lit>>) -> Option<Vec<Pair>> {
         let mut seen = FxHashSet::default();
         let mut todo = roots.to_vec();
         let mut out = Vec::new();
@@ -2071,14 +2087,14 @@ impl Eres {
                     let vals = closed_values(st, &x.own);
                     let bot = self.bot;
                     let env = |w: u32| Some(vals.get(w as usize).copied().unwrap_or(bot));
-                    lemmas.extend(self.step_lemmas(st, &x.lits, prem, &env));
+                    lemmas.extend(self.step_lemmas(st, &x.lits, prem, &env)?);
                 }
             }
         }
         self.stats.proof_clauses = seen.len();
         self.proof = seen.into_iter().collect();
         self.proof.sort_unstable();
-        out
+        Some(out)
     }
 
     /// Make clause `g`: its own epsilon terms, and the pairs that justify

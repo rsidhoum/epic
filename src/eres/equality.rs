@@ -32,6 +32,9 @@ pub(super) struct Equality {
     from_slots: Vec<(u32, u32, u32)>,
     from_vars: Vec<(u32, u32, u32)>,
     rewriter: Rewriter,
+    /// The deadline of the search: the search for the lemmas of a step
+    /// stops there too.
+    pub end: Option<Instant>,
 }
 
 impl Equality {
@@ -44,6 +47,7 @@ impl Equality {
             from_slots: Vec::new(),
             from_vars: Vec::new(),
             rewriter: Rewriter::default(),
+            end: None,
         }
     }
 }
@@ -434,15 +438,16 @@ impl Eres {
     // ---- the refutation
 
     /// The equality lemmas with which a clause `lits` follows from its
-    /// premises at the values `env` of its variables.
+    /// premises at the values `env` of its variables; `None` if their
+    /// search stopped: the step must not be used.
     pub(super) fn step_lemmas(
         &self,
         st: &mut Store,
         lits: &[Lit],
         prem: &[Premise],
         env: &dyn Fn(u32) -> Option<TermId>,
-    ) -> Vec<Vec<Lit>> {
-        let Some(pred) = self.eq_pred() else { return Vec::new() };
+    ) -> Option<Vec<Vec<Lit>>> {
+        let Some(eq) = &self.eq else { return Some(Vec::new()) };
         let premises: Vec<Vec<Lit>> = prem
             .iter()
             .map(|(p, vals)| {
@@ -454,14 +459,20 @@ impl Eres {
                     .collect()
             })
             .collect();
-        let Some(lemmas) = euf::lemmas(st, pred, lits, premises) else {
-            eprintln!("% a clause does not follow from its premises (a bug)");
-            return Vec::new();
+        let lemmas = match euf::lemmas(st, eq.pred, lits, premises, eq.end) {
+            Ok(lemmas) => lemmas,
+            Err(euf::NoLemmas::NotImplied) => {
+                eprintln!("% a clause does not follow from its premises (a bug)");
+                return Some(Vec::new());
+            }
+            Err(euf::NoLemmas::Stopped) => return None,
         };
         let mut memo = FxHashMap::default();
-        lemmas
-            .into_iter()
-            .map(|l| l.into_iter().map(|(a, s)| (st.subst_atom(a, env, &mut memo), s)).collect())
-            .collect()
+        Some(
+            lemmas
+                .into_iter()
+                .map(|l| l.into_iter().map(|(a, s)| (st.subst_atom(a, env, &mut memo), s)).collect())
+                .collect(),
+        )
     }
 }

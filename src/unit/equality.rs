@@ -41,6 +41,9 @@ pub(super) struct Equality {
     rewriter: Rewriter,
     /// The rules made, against duplicates.
     known: FxHashSet<Box<[Lit]>>,
+    /// The deadline of the search: the search for the lemmas of a step
+    /// stops there too.
+    pub end: Option<Instant>,
 }
 
 impl Equality {
@@ -55,6 +58,7 @@ impl Equality {
             waiting: Some(Vec::new()),
             rewriter: Rewriter::default(),
             known: FxHashSet::default(),
+            end: None,
         }
     }
 }
@@ -524,7 +528,8 @@ impl Units {
     // ---- the refutation
 
     /// The equality lemmas with which `lits` follows from a rule and
-    /// premises at the values `env` of the variables.
+    /// premises at the values `env` of the variables; `None` if their
+    /// search stopped: the step must not be used.
     pub(super) fn step_lemmas(
         &self,
         st: &mut Store,
@@ -532,8 +537,8 @@ impl Units {
         rule: Option<&Premise>,
         prem: &[Premise],
         env: &dyn Fn(u32) -> Option<TermId>,
-    ) -> Vec<Vec<Lit>> {
-        let Some(eq) = &self.eq else { return Vec::new() };
+    ) -> Option<Vec<Vec<Lit>>> {
+        let Some(eq) = &self.eq else { return Some(Vec::new()) };
         let mut premises: Vec<Vec<Lit>> = Vec::new();
         for (p, vals) in prem {
             let x = &self.facts[*p as usize];
@@ -546,15 +551,21 @@ impl Units {
             let lits = self.rules[*r as usize].lits.iter();
             premises.push(lits.map(|&(a, s)| (st.subst_atom(a, &at, &mut memo), s)).collect());
         }
-        let Some(lemmas) = euf::lemmas(st, eq.pred, lits, premises) else {
-            eprintln!("% a fact does not follow from its premises (a bug)");
-            return Vec::new();
+        let lemmas = match euf::lemmas(st, eq.pred, lits, premises, eq.end) {
+            Ok(lemmas) => lemmas,
+            Err(euf::NoLemmas::NotImplied) => {
+                eprintln!("% a fact does not follow from its premises (a bug)");
+                return Some(Vec::new());
+            }
+            Err(euf::NoLemmas::Stopped) => return None,
         };
         let mut memo = FxHashMap::default();
-        lemmas
-            .into_iter()
-            .map(|l| l.into_iter().map(|(a, s)| (st.subst_atom(a, env, &mut memo), s)).collect())
-            .collect()
+        Some(
+            lemmas
+                .into_iter()
+                .map(|l| l.into_iter().map(|(a, s)| (st.subst_atom(a, env, &mut memo), s)).collect())
+                .collect(),
+        )
     }
 }
 

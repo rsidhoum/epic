@@ -10,6 +10,7 @@ use crate::clausify::Lit;
 use crate::store::{Store, SymId, TermId, TermNode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 struct Closure {
     index: FxHashMap<TermId, usize>,
@@ -54,9 +55,13 @@ impl Closure {
         a != b
     }
 
-    fn close(&mut self) {
+    /// Congruence to a fixpoint; the number of passes over the
+    /// applications.
+    fn close(&mut self) -> usize {
         let apps = std::mem::take(&mut self.apps);
+        let mut passes = 0;
         loop {
+            passes += 1;
             let mut sigs: FxHashMap<(SymId, Vec<usize>), usize> = FxHashMap::default();
             let mut changed = false;
             for (i, f, args) in &apps {
@@ -69,10 +74,13 @@ impl Closure {
             }
         }
         self.apps = apps;
+        passes
     }
 }
 
-fn refuted(st: &Store, eq: SymId, lits: &[Lit], opaque: bool) -> bool {
+/// `work` gets the literals, the nodes and the applications visited by
+/// the congruence closure.
+fn refuted(st: &Store, eq: SymId, lits: &[Lit], opaque: bool, work: &mut usize) -> bool {
     let mut c = Closure { index: FxHashMap::default(), apps: Vec::new(), parent: Vec::new() };
     let atoms: Vec<(SymId, Vec<usize>, bool)> = lits
         .iter()
@@ -87,9 +95,8 @@ fn refuted(st: &Store, eq: SymId, lits: &[Lit], opaque: bool) -> bool {
             merged |= c.union(args[0], args[1]);
         }
     }
-    if merged {
-        c.close();
-    }
+    let passes = if merged { c.close() } else { 0 };
+    *work += lits.len() + c.parent.len() + passes * c.apps.len();
     let mut seen: FxHashSet<(SymId, Vec<usize>, bool)> = FxHashSet::default();
     for (p, args, s) in atoms {
         let args: Vec<usize> = args.into_iter().map(|a| c.find(a)).collect();
@@ -111,8 +118,13 @@ fn refuted(st: &Store, eq: SymId, lits: &[Lit], opaque: bool) -> bool {
 /// Do the literals contradict each other, in logic with equality? (`eq` is
 /// the equality predicate.)
 pub fn inconsistent(st: &Store, eq: SymId, lits: &[Lit]) -> bool {
+    tested(st, eq, lits, &mut 0)
+}
+
+/// As `inconsistent`; `work` gets the work of the test.
+fn tested(st: &Store, eq: SymId, lits: &[Lit], work: &mut usize) -> bool {
     // rewriting inside the (often huge) epsilon terms is rarely needed
-    refuted(st, eq, lits, true) || refuted(st, eq, lits, false)
+    refuted(st, eq, lits, true, work) || refuted(st, eq, lits, false, work)
 }
 
 /// Is the clause valid in logic with equality?
@@ -121,33 +133,103 @@ pub fn valid(st: &Store, eq: SymId, clause: &[Lit]) -> bool {
     inconsistent(st, eq, &denied)
 }
 
+/// Why `lemmas` gives no lemmas.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoLemmas {
+    /// The conclusion does not follow from the premises.
+    NotImplied,
+    /// The search for them ran out of `SPLIT_BUDGET`, or reached the
+    /// deadline: they may exist, but the step must not be used.
+    Stopped,
+}
+
 /// The valid clauses with which `conclusion` follows propositionally from
-/// the clauses `premises`; `None` if it does not follow.
+/// the clauses `premises`. Their search stops past `SPLIT_BUDGET` or at
+/// `end`, the deadline of the search.
 pub fn lemmas(
     st: &Store,
     eq: SymId,
     conclusion: &[Lit],
     mut premises: Vec<Vec<Lit>>,
-) -> Option<Vec<Vec<Lit>>> {
+    end: Option<Instant>,
+) -> Result<Vec<Vec<Lit>>, NoLemmas> {
     premises.sort_by_key(Vec::len);
     let now: Vec<Lit> = conclusion.iter().map(|&(a, s)| (a, !s)).collect();
     let mut cores = Vec::new();
-    if inconsistent(st, eq, &now) {
-        conflict(st, eq, &now, &mut cores);
-    } else if !split(st, eq, &premises, now, &mut cores) {
-        return None;
+    let mut meter = Meter::new(SPLIT_BUDGET, end);
+    let found = match meter.inconsistent(st, eq, &now) {
+        Some(true) => conflict(st, eq, &now, &mut cores, &mut meter).map(|()| true),
+        Some(false) => split(st, eq, &premises, now, &mut cores, &mut meter),
+        None => None,
+    };
+    match found {
+        Some(true) => {}
+        Some(false) => return Err(NoLemmas::NotImplied),
+        None => return Err(NoLemmas::Stopped),
     }
-    Some(
-        cores
-            .into_iter()
-            .filter(|c| !c.iter().any(|&(a, s)| c.contains(&(a, !s))))
-            .map(|c| c.into_iter().map(|(a, s)| (a, !s)).collect())
-            .collect(),
-    )
+    Ok(cores
+        .into_iter()
+        .filter(|c| !c.iter().any(|&(a, s)| c.contains(&(a, !s))))
+        .map(|c| c.into_iter().map(|(a, s)| (a, !s)).collect())
+        .collect())
+}
+
+/// The most work of the search for the lemmas of one step: the literals
+/// and the term nodes that each consistency test reads (those of `now`,
+/// twice: epsilon terms opaque, then not), and at each literal the
+/// premises it touches and the literals of the contradictions found so
+/// far. The default strategies need at most 553 on the examples, and
+/// 11 648 on five TPTP problems with equality. A refutation by
+/// propagation through `n` premises needs about `n^2` times the size of
+/// a literal. The budget takes 0.1 to 0.2 s, whatever the size of the
+/// terms; the deadline of the search stops it too.
+const SPLIT_BUDGET: usize = 4_000_000;
+
+/// The work between two looks at the clock: about a millisecond, more
+/// than any step of the default strategies needs on those problems.
+const LOOK: usize = 16_384;
+
+/// The work of a search for lemmas, and its stop: past a budget, or at
+/// a deadline.
+struct Meter {
+    work: usize,
+    budget: usize,
+    end: Option<Instant>,
+    /// The work at the next look at the clock.
+    look: usize,
+}
+
+impl Meter {
+    fn new(budget: usize, end: Option<Instant>) -> Self {
+        Meter { work: 0, budget, end, look: LOOK }
+    }
+
+    /// `work` more; `None` past the budget or the deadline.
+    fn charge(&mut self, work: usize) -> Option<()> {
+        self.work += work;
+        if self.work > self.budget {
+            return None;
+        }
+        if self.work >= self.look {
+            self.look = self.work + LOOK;
+            if self.end.is_some_and(|e| Instant::now() >= e) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// `inconsistent`, charged with its work.
+    fn inconsistent(&mut self, st: &Store, eq: SymId, lits: &[Lit]) -> Option<bool> {
+        let mut work = 0;
+        let found = tested(st, eq, lits, &mut work);
+        self.charge(work)?;
+        Some(found)
+    }
 }
 
 /// Does every choice of a literal of each clause contradict `now`?
-/// `cores` gets the contradictions.
+/// `cores` gets the contradictions; `None` if `meter` stops first.
 ///
 /// As in unit propagation: a clause with a literal in `now` needs no
 /// choice (that literal adds nothing to `now`); a literal whose complement
@@ -157,8 +239,15 @@ pub fn lemmas(
 /// turn, `now` cut back to its length at the choice before the next one.
 /// A refutation by unit propagation, as the many premises of global
 /// subsumption, then makes no choice; the memory is linear in the clauses.
-fn split(st: &Store, eq: SymId, clauses: &[Vec<Lit>], now: Vec<Lit>, cores: &mut Vec<Vec<Lit>>) -> bool {
-    let mut p = Premises::new(clauses, now);
+fn split(
+    st: &Store,
+    eq: SymId,
+    clauses: &[Vec<Lit>],
+    now: Vec<Lit>,
+    cores: &mut Vec<Vec<Lit>>,
+    meter: &mut Meter,
+) -> Option<bool> {
+    let mut p = Premises::new(clauses, now, meter);
     // the choices: a clause, the place of its next literal to try, and the
     // length of `now` before
     let mut choices: Vec<(u32, usize, usize)> = Vec::new();
@@ -166,25 +255,25 @@ fn split(st: &Store, eq: SymId, clauses: &[Vec<Lit>], now: Vec<Lit>, cores: &mut
         let mut closed = false;
         while !closed && let Some(&c) = p.units.first() {
             match p.free_from(c, 0) {
-                Some(i) => closed = p.add(st, eq, clauses[c as usize][i], cores),
+                Some(i) => closed = p.add(st, eq, clauses[c as usize][i], cores)?,
                 // its literals are all false
                 None => closed = true,
             }
         }
         if !closed {
-            let Some(&c) = p.open.first() else { return false };
+            let Some(&c) = p.open.first() else { return Some(false) };
             choices.push((c, 0, p.now.len()));
         }
         // the next literal of the last choice that leaves one
         loop {
-            let Some(top) = choices.last_mut() else { return true };
+            let Some(top) = choices.last_mut() else { return Some(true) };
             p.undo(top.2);
             let Some(i) = p.free_from(top.0, top.1) else {
                 choices.pop();
                 continue;
             };
             top.1 = i + 1;
-            if !p.add(st, eq, clauses[top.0 as usize][i], cores) {
+            if !p.add(st, eq, clauses[top.0 as usize][i], cores)? {
                 break;
             }
         }
@@ -206,10 +295,13 @@ struct Premises<'a> {
     open: BTreeSet<u32>,
     units: BTreeSet<u32>,
     set: FxHashSet<Lit>,
+    /// The work done, and the literals of the contradictions found.
+    meter: &'a mut Meter,
+    core_lits: usize,
 }
 
 impl<'a> Premises<'a> {
-    fn new(clauses: &'a [Vec<Lit>], now: Vec<Lit>) -> Self {
+    fn new(clauses: &'a [Vec<Lit>], now: Vec<Lit>, meter: &'a mut Meter) -> Self {
         let mut occurs: FxHashMap<Lit, Vec<u32>> = FxHashMap::default();
         for (c, lits) in clauses.iter().enumerate() {
             for &l in lits {
@@ -224,6 +316,8 @@ impl<'a> Premises<'a> {
             open: (0..clauses.len() as u32).collect(),
             units: BTreeSet::new(),
             set: FxHashSet::default(),
+            meter,
+            core_lits: 0,
         };
         for &l in &now {
             if p.set.insert(l) {
@@ -244,6 +338,7 @@ impl<'a> Premises<'a> {
     fn count(&mut self, (a, s): Lit, up: bool) {
         for (l, k) in [((a, s), 0), ((a, !s), 1)] {
             let Some(cs) = self.occurs.get(&l) else { continue };
+            self.meter.work += cs.len();
             for &c in cs {
                 let n = &mut self.counts[c as usize];
                 if up {
@@ -275,19 +370,21 @@ impl<'a> Premises<'a> {
 
     /// `now` gets literal `l`, of an open clause and not false. Does it
     /// contradict then? A contradiction found before may show it; else a
-    /// new one goes to `cores`.
-    fn add(&mut self, st: &Store, eq: SymId, l: Lit, cores: &mut Vec<Vec<Lit>>) -> bool {
+    /// new one goes to `cores`. `None` if the meter stops.
+    fn add(&mut self, st: &Store, eq: SymId, l: Lit, cores: &mut Vec<Vec<Lit>>) -> Option<bool> {
         self.now.push(l);
         self.set.insert(l);
         self.count(l, true);
+        self.meter.charge(1 + self.core_lits)?;
         if cores.iter().any(|c| c.iter().all(|x| self.set.contains(x))) {
-            return true;
+            return Some(true);
         }
-        if !inconsistent(st, eq, &self.now) {
-            return false;
+        if !self.meter.inconsistent(st, eq, &self.now)? {
+            return Some(false);
         }
-        conflict(st, eq, &self.now, cores);
-        true
+        conflict(st, eq, &self.now, cores, self.meter)?;
+        self.core_lits += cores.last().map_or(0, Vec::len);
+        Some(true)
     }
 
     /// `now` back to its first `len` literals.
@@ -300,23 +397,27 @@ impl<'a> Premises<'a> {
     }
 }
 
-/// A minimal contradiction among `now`, added to `cores`.
-fn conflict(st: &Store, eq: SymId, now: &[Lit], cores: &mut Vec<Vec<Lit>>) {
+/// A minimal contradiction among `now`, added to `cores`; `None` if
+/// `meter` stops first.
+fn conflict(st: &Store, eq: SymId, now: &[Lit], cores: &mut Vec<Vec<Lit>>, meter: &mut Meter) -> Option<()> {
     // a propositional one needs no lemma
-    if let Some(&(a, s)) = now.iter().find(|&&(a, s)| now.contains(&(a, !s))) {
+    let set: FxHashSet<Lit> = now.iter().copied().collect();
+    meter.charge(now.len())?;
+    if let Some(&(a, s)) = now.iter().find(|&&(a, s)| set.contains(&(a, !s))) {
         cores.push(vec![(a, s), (a, !s)]);
-        return;
+        return Some(());
     }
     let mut core = now.to_vec();
     let mut i = 0;
     while i < core.len() {
         let l = core.remove(i);
-        if !inconsistent(st, eq, &core) {
+        if !meter.inconsistent(st, eq, &core)? {
             core.insert(i, l);
             i += 1;
         }
     }
     cores.push(core);
+    Some(())
 }
 
 /// The literals, or some of them, if they contradict each other.
@@ -328,7 +429,8 @@ pub fn core(st: &Store, eq: SymId, lits: &[Lit]) -> Option<Vec<Lit>> {
         return Some(lits.to_vec());
     }
     let mut cores = Vec::new();
-    conflict(st, eq, lits, &mut cores);
+    // without a budget or a deadline, it does not stop
+    conflict(st, eq, lits, &mut cores, &mut Meter::new(usize::MAX, None))?;
     cores.pop()
 }
 
@@ -548,10 +650,10 @@ mod tests {
         assert!(!valid(&st, eq, &[(fba, false), (ab, true)]));
         assert!(valid(&st, eq, &[(ab, false), (pa, false), (pb, true)]));
         // a = b | p(f(b)) and p(f(a)) give p(f(b))
-        let ls = lemmas(&st, eq, &[(pb, true)], vec![vec![(ab, true), (pb, true)], vec![(pa, true)]]);
+        let ls = lemmas(&st, eq, &[(pb, true)], vec![vec![(ab, true), (pb, true)], vec![(pa, true)]], None);
         let ls = ls.unwrap();
         assert!(ls.len() == 1 && valid(&st, eq, &ls[0]));
-        assert!(lemmas(&st, eq, &[(pb, true)], vec![vec![(pa, true)]]).is_none());
+        assert_eq!(lemmas(&st, eq, &[(pb, true)], vec![vec![(pa, true)]], None), Err(NoLemmas::NotImplied));
     }
 
     /// Eight chains of ten atoms from `~p`, each ending in `q_j(f(b))`,
@@ -587,8 +689,67 @@ mod tests {
         }
         premises.extend(links.into_iter().rev().flatten());
         premises.push(last);
-        let ls = lemmas(&st, eq, &[], premises).unwrap();
+        let ls = lemmas(&st, eq, &[], premises, None).unwrap();
         assert!(ls.len() == 8 && ls.iter().all(|l| valid(&st, eq, l)));
+    }
+
+    /// `f(b) = c`, `~q(c)`, `~p`, then a chain of `n` atoms
+    /// `r(g(..g(e_i)..))`, with `depth` times `g`, from `p` to `q(f(b))`:
+    /// one lemma, at the end of a propagation through all.
+    fn chain(st: &mut Store, eq: SymId, n: usize, depth: usize) -> Vec<Vec<Lit>> {
+        let (f, g) = (st.sym("f", 1, false), st.sym("g", 1, false));
+        let (q, r) = (st.sym("q", 1, true), st.sym("r", 1, true));
+        let [b, c] = ["b", "c"].map(|n| {
+            let s = st.sym(n, 0, false);
+            st.app(s, vec![])
+        });
+        let fb = st.app(f, vec![b]);
+        let ps = st.sym("p", 0, true);
+        let mut prev = st.atom(ps, vec![]);
+        let mut premises = vec![vec![(st.atom(eq, vec![fb, c]), true)], vec![(st.atom(q, vec![c]), false)]];
+        premises.push(vec![(prev, false)]);
+        for i in 0..n {
+            let e = st.sym(&format!("e{i}"), 0, false);
+            let mut t = st.app(e, vec![]);
+            for _ in 0..depth {
+                t = st.app(g, vec![t]);
+            }
+            let a = st.atom(r, vec![t]);
+            premises.push(vec![(prev, i == 0), (a, true)]);
+            prev = a;
+        }
+        premises.push(vec![(prev, false), (st.atom(q, vec![fb]), true)]);
+        premises
+    }
+
+    /// The search for the lemmas stops past its budget, which counts the
+    /// term nodes of the consistency tests: a chain of 4 000 atoms needs
+    /// about 32 000 000 and one of 1 000 atoms with 20 `g` about
+    /// 22 000 000; one of 100 atoms is within it.
+    #[test]
+    fn the_search_for_lemmas_stops() {
+        let mut st = Store::new();
+        let eq = st.sym("=", 2, true);
+        let long = chain(&mut st, eq, 4000, 0);
+        assert_eq!(lemmas(&st, eq, &[], long, None), Err(NoLemmas::Stopped));
+        let deep = chain(&mut st, eq, 1000, 20);
+        assert_eq!(lemmas(&st, eq, &[], deep, None), Err(NoLemmas::Stopped));
+        let short = chain(&mut st, eq, 100, 0);
+        let ls = lemmas(&st, eq, &[], short, None).unwrap();
+        assert!(ls.len() == 1 && valid(&st, eq, &ls[0]));
+    }
+
+    /// The search for the lemmas stops at the deadline: a chain of 300
+    /// atoms, within the budget, stops if the deadline is past.
+    #[test]
+    fn the_search_for_lemmas_stops_at_the_deadline() {
+        let mut st = Store::new();
+        let eq = st.sym("=", 2, true);
+        let premises = chain(&mut st, eq, 300, 0);
+        let past = Some(Instant::now());
+        assert_eq!(lemmas(&st, eq, &[], premises.clone(), past), Err(NoLemmas::Stopped));
+        let ls = lemmas(&st, eq, &[], premises, None).unwrap();
+        assert!(ls.len() == 1 && valid(&st, eq, &ls[0]));
     }
 
     /// The previous `split`, by recursion, with a copy of the clauses left
@@ -618,7 +779,7 @@ mod tests {
             let ok = if cores.iter().any(|c| c.iter().all(|x| set.contains(x))) {
                 true
             } else if inconsistent(st, eq, now) {
-                conflict(st, eq, now, cores);
+                conflict(st, eq, now, cores, &mut Meter::new(usize::MAX, None)).unwrap();
                 true
             } else {
                 split_by_recursion(st, eq, &open, now, set, cores)
@@ -685,7 +846,8 @@ mod tests {
             let slices: Vec<&[Lit]> = clauses.iter().map(Vec::as_slice).collect();
             let old = split_by_recursion(&st, eq, &slices, &mut old_now, &mut set, &mut old_cores);
             let mut cores = Vec::new();
-            assert_eq!(split(&st, eq, &clauses, now, &mut cores), old);
+            let mut meter = Meter::new(usize::MAX, None);
+            assert_eq!(split(&st, eq, &clauses, now, &mut cores, &mut meter), Some(old));
             assert_eq!(cores, old_cores);
             closed += old as usize;
             with_lemmas += cores.iter().any(|c| c.iter().all(|&(a, s)| !c.contains(&(a, !s)))) as usize;
