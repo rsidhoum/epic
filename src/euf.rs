@@ -10,6 +10,7 @@ use crate::clausify::Lit;
 use crate::store::{Store, SymId, TermId, TermNode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
 use std::time::Instant;
 
 struct Closure {
@@ -455,6 +456,7 @@ enum Reason {
 
 /// Congruence closure that explains itself (after R. Nieuwenhuis and A.
 /// Oliveras, "Proof-Producing Congruence Closure", RTA 2005).
+#[derive(Default)]
 struct Explained {
     index: FxHashMap<TermId, usize>,
     apps: Vec<Option<(SymId, Vec<usize>)>>,
@@ -526,10 +528,14 @@ impl Explained {
             for u in std::mem::take(&mut self.uses[a]) {
                 if let Some((f, args)) = &self.apps[u] {
                     let sig = (*f, self.classes(args));
-                    match self.sigs.get(&sig) {
-                        Some(&v) if v != u => self.pending.push((u, v, Reason::Congruence)),
-                        _ => {
-                            self.sigs.insert(sig, u);
+                    // one hash of the signature, which may be long
+                    match self.sigs.entry(sig) {
+                        Entry::Occupied(v) if *v.get() != u => {
+                            self.pending.push((u, *v.get(), Reason::Congruence))
+                        }
+                        Entry::Occupied(_) => {}
+                        Entry::Vacant(v) => {
+                            v.insert(u);
                         }
                     }
                 }
@@ -578,59 +584,77 @@ impl Explained {
         }
         out.into_iter().collect()
     }
+
+    /// Empty, its tables keeping their room.
+    fn clear(&mut self) {
+        self.index.clear();
+        self.apps.clear();
+        self.class.clear();
+        self.members.clear();
+        self.uses.clear();
+        self.sigs.clear();
+        self.why.clear();
+        self.pending.clear();
+    }
 }
 
-/// Contradictions, in logic with equality, among the ground literals.
-pub fn conflicts(st: &Store, eq: SymId, lits: &[Lit]) -> Vec<Vec<Lit>> {
-    let equation = |&(a, _): &Lit| st.atoms[a as usize].pred == eq;
-    if !lits.iter().any(equation) {
-        return Vec::new();
-    }
-    let mut c = Explained {
-        index: FxHashMap::default(),
-        apps: Vec::new(),
-        class: Vec::new(),
-        members: Vec::new(),
-        uses: Vec::new(),
-        sigs: FxHashMap::default(),
-        why: Vec::new(),
-        pending: Vec::new(),
-    };
-    let nodes: Vec<Vec<usize>> = lits
-        .iter()
-        .map(|&(a, _)| st.atoms[a as usize].args.iter().map(|&t| c.node(st, t)).collect())
-        .collect();
-    for (k, l) in lits.iter().enumerate().rev() {
-        if equation(l) && l.1 {
-            c.pending.push((nodes[k][0], nodes[k][1], Reason::Equation(k)));
+/// The search for contradictions among ground literals, made on the
+/// model of every round of `fifo` and `cost`. Its tables stay from one
+/// search to the next, emptied but not freed: made anew each time, they
+/// grew from nothing every round, and the rehashing of the signatures
+/// (long ones, of epsilon terms with many parameters) took much of it.
+#[derive(Default)]
+pub struct Conflicts {
+    c: Explained,
+    /// By predicate and classes of the arguments, the first literal.
+    first: FxHashMap<(SymId, Vec<usize>), usize>,
+}
+
+impl Conflicts {
+    /// Contradictions, in logic with equality, among the ground literals.
+    pub fn find(&mut self, st: &Store, eq: SymId, lits: &[Lit]) -> Vec<Vec<Lit>> {
+        let equation = |&(a, _): &Lit| st.atoms[a as usize].pred == eq;
+        if !lits.iter().any(equation) {
+            return Vec::new();
         }
-    }
-    c.merge();
-    let mut out: Vec<Vec<Lit>> = Vec::new();
-    let mut first: FxHashMap<(SymId, Vec<usize>), usize> = FxHashMap::default();
-    for (k, l) in lits.iter().enumerate() {
-        let (pairs, mut core) = if equation(l) {
-            if l.1 || c.class[nodes[k][0]] != c.class[nodes[k][1]] {
-                continue;
+        let (c, first) = (&mut self.c, &mut self.first);
+        c.clear();
+        first.clear();
+        let nodes: Vec<Vec<usize>> = lits
+            .iter()
+            .map(|&(a, _)| st.atoms[a as usize].args.iter().map(|&t| c.node(st, t)).collect())
+            .collect();
+        for (k, l) in lits.iter().enumerate().rev() {
+            if equation(l) && l.1 {
+                c.pending.push((nodes[k][0], nodes[k][1], Reason::Equation(k)));
             }
-            (vec![(nodes[k][0], nodes[k][1])], vec![k])
-        } else {
-            let sig = (st.atoms[l.0 as usize].pred, c.classes(&nodes[k]));
-            let j = *first.entry(sig).or_insert(k);
-            if lits[j].1 == l.1 {
-                continue;
-            }
-            (nodes[j].iter().copied().zip(nodes[k].iter().copied()).collect(), vec![j, k])
-        };
-        core.extend(c.explain(pairs));
-        core.sort_unstable();
-        core.dedup();
-        out.push(core.into_iter().map(|i| lits[i]).collect());
-        if out.len() == MAX_CONFLICTS {
-            break;
         }
+        c.merge();
+        let mut out: Vec<Vec<Lit>> = Vec::new();
+        for (k, l) in lits.iter().enumerate() {
+            let (pairs, mut core) = if equation(l) {
+                if l.1 || c.class[nodes[k][0]] != c.class[nodes[k][1]] {
+                    continue;
+                }
+                (vec![(nodes[k][0], nodes[k][1])], vec![k])
+            } else {
+                let sig = (st.atoms[l.0 as usize].pred, c.classes(&nodes[k]));
+                let j = *first.entry(sig).or_insert(k);
+                if lits[j].1 == l.1 {
+                    continue;
+                }
+                (nodes[j].iter().copied().zip(nodes[k].iter().copied()).collect(), vec![j, k])
+            };
+            core.extend(c.explain(pairs));
+            core.sort_unstable();
+            core.dedup();
+            out.push(core.into_iter().map(|i| lits[i]).collect());
+            if out.len() == MAX_CONFLICTS {
+                break;
+            }
+        }
+        out
     }
-    out
 }
 
 #[cfg(test)]
@@ -860,6 +884,8 @@ mod tests {
         assert!(closed > 1000 && with_lemmas > 1000, "{closed} {with_lemmas}");
     }
 
+    /// One `Conflicts` serves several searches: the tables it keeps from
+    /// one do not change the next.
     #[test]
     fn explained_conflicts() {
         let mut st = Store::new();
@@ -875,12 +901,16 @@ mod tests {
         let mut pos = |x, y| (st.atom(eq, vec![x, y]), true);
         let (ab, bc, other) = (pos(a, b), pos(b, c), pos(ffc, b));
         let (pa, pc) = ((st.atom(p, vec![ffa]), true), (st.atom(p, vec![ffc]), false));
-        assert!(conflicts(&st, eq, &[ab, pa, pc]).is_empty());
-        let mut found = conflicts(&st, eq, &[ab, pa, bc, pc, other]);
-        assert_eq!(found.len(), 1);
-        found[0].sort_unstable();
+        let mut search = Conflicts::default();
+        assert!(search.find(&st, eq, &[ab, pa, pc]).is_empty());
         let mut want = vec![ab, bc, pa, pc];
         want.sort_unstable();
-        assert_eq!(found[0], want);
+        for _ in 0..2 {
+            let mut found = search.find(&st, eq, &[ab, pa, bc, pc, other]);
+            assert_eq!(found.len(), 1);
+            found[0].sort_unstable();
+            assert_eq!(found[0], want);
+            assert!(search.find(&st, eq, &[bc, other, pa, pc]).is_empty());
+        }
     }
 }

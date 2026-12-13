@@ -84,6 +84,8 @@ pub(super) struct Equality {
     pub(super) ground: Vec<Lit>,
     /// The model is refuted by equality lemmas.
     refuted: bool,
+    /// The search for those, with its tables.
+    conflicts: euf::Conflicts,
 
     facts: Vec<Fact>,
     known: FxHashMap<Lit, Vec<u32>>,
@@ -168,6 +170,7 @@ impl Equality {
             max_weight,
             ground: Vec::new(),
             refuted: false,
+            conflicts: euf::Conflicts::default(),
             facts: Vec::new(),
             known: FxHashMap::default(),
             on: Vec::new(),
@@ -693,7 +696,7 @@ impl InstGen<'_> {
         let mut ground = std::mem::take(&mut eq.ground);
         ground.sort_unstable();
         ground.dedup();
-        let cores = euf::conflicts(self.r.st, eq.pred, &ground);
+        let cores = eq.conflicts.find(self.r.st, eq.pred, &ground);
         eq.nlemmas += cores.len();
         eq.refuted = !cores.is_empty();
         for core in cores {
