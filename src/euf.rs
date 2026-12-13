@@ -9,6 +9,7 @@
 use crate::clausify::Lit;
 use crate::store::{Store, SymId, TermId, TermNode};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 
 struct Closure {
     index: FxHashMap<TermId, usize>,
@@ -129,16 +130,12 @@ pub fn lemmas(
     mut premises: Vec<Vec<Lit>>,
 ) -> Option<Vec<Vec<Lit>>> {
     premises.sort_by_key(Vec::len);
-    let mut now: Vec<Lit> = conclusion.iter().map(|&(a, s)| (a, !s)).collect();
+    let now: Vec<Lit> = conclusion.iter().map(|&(a, s)| (a, !s)).collect();
     let mut cores = Vec::new();
     if inconsistent(st, eq, &now) {
         conflict(st, eq, &now, &mut cores);
-    } else {
-        let clauses: Vec<&[Lit]> = premises.iter().map(Vec::as_slice).collect();
-        let mut set = now.iter().copied().collect();
-        if !split(st, eq, &clauses, &mut now, &mut set, &mut cores) {
-            return None;
-        }
+    } else if !split(st, eq, &premises, now, &mut cores) {
+        return None;
     }
     Some(
         cores
@@ -149,51 +146,158 @@ pub fn lemmas(
     )
 }
 
-/// Does every choice of a literal of each clause contradict `now` (whose
-/// literals `set` holds)? `cores` gets the contradictions. As in unit
-/// propagation: a clause with a literal in `now` needs no choice (that
-/// literal adds nothing to `now`); a literal whose complement is in `now`
-/// is a contradiction that needs no lemma; and the first clause left with
-/// at most one other literal goes first. A refutation by unit propagation,
-/// as the many premises of global subsumption, then gives one branch per
-/// clause, not one per choice of a literal of each.
-fn split(
-    st: &Store,
-    eq: SymId,
-    clauses: &[&[Lit]],
-    now: &mut Vec<Lit>,
-    set: &mut FxHashSet<Lit>,
-    cores: &mut Vec<Vec<Lit>>,
-) -> bool {
-    let mut open: Vec<&[Lit]> =
-        clauses.iter().copied().filter(|c| !c.iter().any(|l| set.contains(l))).collect();
-    if open.is_empty() {
-        return false;
-    }
-    let free = |c: &[Lit]| c.iter().filter(|&&(a, s)| !set.contains(&(a, !s))).nth(1).is_none();
-    let k = open.iter().position(|c| free(c)).unwrap_or(0);
-    let first = open.remove(k);
-    for &(a, s) in first {
-        if set.contains(&(a, !s)) {
-            continue;
+/// Does every choice of a literal of each clause contradict `now`?
+/// `cores` gets the contradictions.
+///
+/// As in unit propagation: a clause with a literal in `now` needs no
+/// choice (that literal adds nothing to `now`); a literal whose complement
+/// is in `now` is a contradiction that needs no lemma; and the first
+/// clause left with at most one other literal goes first, without a
+/// choice. Else the first clause left is a choice: each of its literals in
+/// turn, `now` cut back to its length at the choice before the next one.
+/// A refutation by unit propagation, as the many premises of global
+/// subsumption, then makes no choice; the memory is linear in the clauses.
+fn split(st: &Store, eq: SymId, clauses: &[Vec<Lit>], now: Vec<Lit>, cores: &mut Vec<Vec<Lit>>) -> bool {
+    let mut p = Premises::new(clauses, now);
+    // the choices: a clause, the place of its next literal to try, and the
+    // length of `now` before
+    let mut choices: Vec<(u32, usize, usize)> = Vec::new();
+    loop {
+        let mut closed = false;
+        while !closed && let Some(&c) = p.units.first() {
+            match p.free_from(c, 0) {
+                Some(i) => closed = p.add(st, eq, clauses[c as usize][i], cores),
+                // its literals are all false
+                None => closed = true,
+            }
         }
-        now.push((a, s));
-        set.insert((a, s));
-        let ok = if cores.iter().any(|c| c.iter().all(|x| set.contains(x))) {
-            true
-        } else if inconsistent(st, eq, now) {
-            conflict(st, eq, now, cores);
-            true
-        } else {
-            split(st, eq, &open, now, set, cores)
+        if !closed {
+            let Some(&c) = p.open.first() else { return false };
+            choices.push((c, 0, p.now.len()));
+        }
+        // the next literal of the last choice that leaves one
+        loop {
+            let Some(top) = choices.last_mut() else { return true };
+            p.undo(top.2);
+            let Some(i) = p.free_from(top.0, top.1) else {
+                choices.pop();
+                continue;
+            };
+            top.1 = i + 1;
+            if !p.add(st, eq, clauses[top.0 as usize][i], cores) {
+                break;
+            }
+        }
+    }
+}
+
+/// The clauses of `split` under the literals chosen, `now`, which `set`
+/// holds: a clause with a literal in `set` is closed, else open; a literal
+/// whose complement is in `set` is false.
+struct Premises<'a> {
+    clauses: &'a [Vec<Lit>],
+    now: Vec<Lit>,
+    /// By literal, the clauses it occurs in, once per occurrence.
+    occurs: FxHashMap<Lit, Vec<u32>>,
+    /// By clause, its literals in `set` and its literals false.
+    counts: Vec<[usize; 2]>,
+    /// The open clauses, and those of them with at most one literal not
+    /// false, by their place.
+    open: BTreeSet<u32>,
+    units: BTreeSet<u32>,
+    set: FxHashSet<Lit>,
+}
+
+impl<'a> Premises<'a> {
+    fn new(clauses: &'a [Vec<Lit>], now: Vec<Lit>) -> Self {
+        let mut occurs: FxHashMap<Lit, Vec<u32>> = FxHashMap::default();
+        for (c, lits) in clauses.iter().enumerate() {
+            for &l in lits {
+                occurs.entry(l).or_default().push(c as u32);
+            }
+        }
+        let mut p = Premises {
+            clauses,
+            now: Vec::new(),
+            occurs,
+            counts: vec![[0, 0]; clauses.len()],
+            open: (0..clauses.len() as u32).collect(),
+            units: BTreeSet::new(),
+            set: FxHashSet::default(),
         };
-        now.pop();
-        set.remove(&(a, s));
-        if !ok {
+        for &l in &now {
+            if p.set.insert(l) {
+                p.count(l, true);
+            }
+        }
+        p.now = now;
+        for (c, lits) in clauses.iter().enumerate() {
+            if p.counts[c][0] == 0 && lits.len() - p.counts[c][1] <= 1 {
+                p.units.insert(c as u32);
+            }
+        }
+        p
+    }
+
+    /// The counts of the clauses with literal `l` or its complement, as
+    /// `l` joins `set` (`up`) or leaves it.
+    fn count(&mut self, (a, s): Lit, up: bool) {
+        for (l, k) in [((a, s), 0), ((a, !s), 1)] {
+            let Some(cs) = self.occurs.get(&l) else { continue };
+            for &c in cs {
+                let n = &mut self.counts[c as usize];
+                if up {
+                    n[k] += 1;
+                } else {
+                    n[k] -= 1;
+                }
+                let [held, false_] = *n;
+                if held == 0 {
+                    self.open.insert(c);
+                } else {
+                    self.open.remove(&c);
+                }
+                if held == 0 && self.clauses[c as usize].len() - false_ <= 1 {
+                    self.units.insert(c);
+                } else {
+                    self.units.remove(&c);
+                }
+            }
+        }
+    }
+
+    /// The place of the first literal not false of clause `c` from place
+    /// `from` on.
+    fn free_from(&self, c: u32, from: usize) -> Option<usize> {
+        let lits = &self.clauses[c as usize];
+        (from..lits.len()).find(|&i| !self.set.contains(&(lits[i].0, !lits[i].1)))
+    }
+
+    /// `now` gets literal `l`, of an open clause and not false. Does it
+    /// contradict then? A contradiction found before may show it; else a
+    /// new one goes to `cores`.
+    fn add(&mut self, st: &Store, eq: SymId, l: Lit, cores: &mut Vec<Vec<Lit>>) -> bool {
+        self.now.push(l);
+        self.set.insert(l);
+        self.count(l, true);
+        if cores.iter().any(|c| c.iter().all(|x| self.set.contains(x))) {
+            return true;
+        }
+        if !inconsistent(st, eq, &self.now) {
             return false;
         }
+        conflict(st, eq, &self.now, cores);
+        true
     }
-    true
+
+    /// `now` back to its first `len` literals.
+    fn undo(&mut self, len: usize) {
+        while self.now.len() > len {
+            let l = self.now.pop().unwrap();
+            self.set.remove(&l);
+            self.count(l, false);
+        }
+    }
 }
 
 /// A minimal contradiction among `now`, added to `cores`.
@@ -485,6 +589,108 @@ mod tests {
         premises.push(last);
         let ls = lemmas(&st, eq, &[], premises).unwrap();
         assert!(ls.len() == 8 && ls.iter().all(|l| valid(&st, eq, l)));
+    }
+
+    /// The previous `split`, by recursion, with a copy of the clauses left
+    /// at each level, in memory quadratic in the clauses.
+    fn split_by_recursion(
+        st: &Store,
+        eq: SymId,
+        clauses: &[&[Lit]],
+        now: &mut Vec<Lit>,
+        set: &mut FxHashSet<Lit>,
+        cores: &mut Vec<Vec<Lit>>,
+    ) -> bool {
+        let mut open: Vec<&[Lit]> =
+            clauses.iter().copied().filter(|c| !c.iter().any(|l| set.contains(l))).collect();
+        if open.is_empty() {
+            return false;
+        }
+        let free = |c: &[Lit]| c.iter().filter(|&&(a, s)| !set.contains(&(a, !s))).nth(1).is_none();
+        let k = open.iter().position(|c| free(c)).unwrap_or(0);
+        let first = open.remove(k);
+        for &(a, s) in first {
+            if set.contains(&(a, !s)) {
+                continue;
+            }
+            now.push((a, s));
+            set.insert((a, s));
+            let ok = if cores.iter().any(|c| c.iter().all(|x| set.contains(x))) {
+                true
+            } else if inconsistent(st, eq, now) {
+                conflict(st, eq, now, cores);
+                true
+            } else {
+                split_by_recursion(st, eq, &open, now, set, cores)
+            };
+            now.pop();
+            set.remove(&(a, s));
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// On random clauses over the equations and the atoms `p(t)` of the
+    /// terms `a, b, c, f(a), f(b)`, and two propositional atoms, `split`
+    /// finds the contradictions of the recursion, in the same order.
+    #[test]
+    fn split_agrees_with_the_recursion() {
+        let mut st = Store::new();
+        let eq = st.sym("=", 2, true);
+        let (p, f) = (st.sym("p", 1, true), st.sym("f", 1, false));
+        let mut terms: Vec<TermId> = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+                let s = st.sym(n, 0, false);
+                st.app(s, vec![])
+            })
+            .collect();
+        terms.extend([terms[0], terms[1]].map(|t| st.app(f, vec![t])));
+        let mut atoms = Vec::new();
+        for (i, &t) in terms.iter().enumerate() {
+            atoms.extend(terms[i + 1..].iter().map(|&u| st.atom(eq, vec![t, u])));
+            atoms.push(st.atom(p, vec![t]));
+        }
+        for n in ["r", "s"] {
+            let s = st.sym(n, 0, true);
+            atoms.push(st.atom(s, vec![]));
+        }
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut next = move |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let draw = |next: &mut dyn FnMut(usize) -> usize, n: usize| -> Vec<Lit> {
+            (0..n).map(|_| (atoms[next(atoms.len())], next(2) == 0)).collect()
+        };
+        let (mut closed, mut with_lemmas) = (0, 0);
+        for _ in 0..5000 {
+            let n = next(3);
+            let now = draw(&mut next, n);
+            let clauses: Vec<Vec<Lit>> = (0..1 + next(14))
+                .map(|_| {
+                    let n = 1 + next(3);
+                    draw(&mut next, n)
+                })
+                .collect();
+            if inconsistent(&st, eq, &now) {
+                continue;
+            }
+            let (mut old_now, mut old_cores) = (now.clone(), Vec::new());
+            let mut set = now.iter().copied().collect();
+            let slices: Vec<&[Lit]> = clauses.iter().map(Vec::as_slice).collect();
+            let old = split_by_recursion(&st, eq, &slices, &mut old_now, &mut set, &mut old_cores);
+            let mut cores = Vec::new();
+            assert_eq!(split(&st, eq, &clauses, now, &mut cores), old);
+            assert_eq!(cores, old_cores);
+            closed += old as usize;
+            with_lemmas += cores.iter().any(|c| c.iter().all(|&(a, s)| !c.contains(&(a, !s)))) as usize;
+        }
+        assert!(closed > 1000 && with_lemmas > 1000, "{closed} {with_lemmas}");
     }
 
     #[test]
