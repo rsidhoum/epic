@@ -72,9 +72,11 @@ impl Eres {
     /// With `keepN`, when more than N clauses wait: delete the derived ones
     /// that the next N/2 picks would not take. Not again before N/2 more
     /// clauses wait, should input clauses that wait be more than N. A
-    /// waiting clause is named by no other (premises, indexes and tasks
-    /// name active clauses), so its literals and premises are freed; but a
-    /// clause made before the search (`prep`) may be a premise, and stays.
+    /// waiting clause that is not made is named by no other (premises,
+    /// indexes and tasks name active clauses, or made ones; `kept_units`
+    /// skips deleted clauses), so its literals and premises are freed; but
+    /// a made clause may be a premise, and stays: one made before the
+    /// search (`prep`, `gs`), or a unit made to delete literals (`kdel`).
     fn drop_worst(&mut self) {
         let keep = self.opts.keep as usize;
         let (held, grown) = self.queues.held();

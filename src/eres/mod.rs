@@ -66,7 +66,9 @@
 //! (a literal whose complement is an instance of one goes, and the unit
 //! counts as a premise); with `udel`, of the given clause too, which may
 //! have waited while units became active: the shorter clause is derived
-//! again in its place, from its premises and the units. With `fsr`,
+//! again in its place, from its premises and the units; with `kdel`, by
+//! the unit clauses that wait too, each made when first used, so that it
+//! is a premise as an active one is. With `fsr`,
 //! subsumption resolution, its generalization to any active clause `D`: a
 //! literal goes when `D s` lies in the new clause with that literal
 //! complemented, and `D` counts as a premise. With `cond`, condensation: a
@@ -282,6 +284,10 @@ struct Stats {
     /// With `udel`, given clauses replaced when picked by a shorter clause
     /// (with equality, also by one rewritten).
     pub given_cut: usize,
+    /// With `kdel`, literals deleted by unit clauses that wait, and those
+    /// units made before they are given, to be premises.
+    pub kept_deleted: usize,
+    pub kept_made: usize,
     /// Input clauses left out before the search: with a pure predicate
     /// (`pure`), blocked (`bce`), by the semantic filter (`semf`).
     pub pure: usize,
@@ -571,6 +577,8 @@ eres:udel   unit deletion of the given clause: the
             literals that active unit clauses delete
             go when it is picked (always so with
             equality)
+eres:kdel   unit deletion by the unit clauses that
+            wait too, each made when first used
 eres:nmN    name the subformulas of more than N
             clauses in every input (else only in
             inputs of more than 256 clauses, N 16);
@@ -758,6 +766,10 @@ pub struct Options {
     /// clauses became active loses the literals they delete when it is
     /// picked, as with equality, where it is also rewritten.
     pub udel: bool,
+    /// Unit deletion by the unit clauses that wait as well as by the active
+    /// ones, as in Vampire's Otter loop: such a unit is made when first
+    /// used, so that it is a premise as an active one is.
+    pub kdel: bool,
     /// Name the subformulas of more than this many clauses in every input
     /// (`nmN`), as Vampire's `naming`; without it, only the inputs of more
     /// than `MAX_CLAUSES` clauses are named, at `NAME_ABOVE`.
@@ -858,6 +870,7 @@ impl Default for Options {
             orphans: false,
             fv: false,
             udel: false,
+            kdel: false,
             naming: None,
             pure: false,
             bce: false,
@@ -940,6 +953,7 @@ impl Options {
             ("bsr", None) => self.bsr = true,
             ("orphans", None) => self.orphans = true,
             ("udel", None) => self.udel = true,
+            ("kdel", None) => self.kdel = true,
             ("nm", Some(n)) if n >= 1 => self.naming = Some(n),
             ("pure", None) => self.pure = true,
             ("bce", None) => self.bce = true,
@@ -1008,6 +1022,7 @@ impl Options {
             (self.bsr, "bsr"),
             (self.orphans, "orphans"),
             (self.udel, "udel"),
+            (self.kdel, "kdel"),
             (self.lvage, "lvage"),
             (self.rq, "rq"),
             (self.deepen, "deepen"),
@@ -1106,6 +1121,10 @@ pub struct Eres {
     queries: FxHashMap<(SymId, bool), u64>,
     /// Active unit clauses, for unit deletion.
     units: FxHashMap<(SymId, bool), DTree>,
+    /// With `kdel`, the unit clauses that wait (input and derived), by
+    /// their literal, for unit deletion too. Those given or deleted since
+    /// stay, and are skipped.
+    kept_units: FxHashMap<(SymId, bool), PDTree>,
     /// With `bs` or `bsr`, the active clauses under each of their
     /// literals, by predicate and sign, with the number of entries, for
     /// backward simplification. Dead ones stay, and are skipped.
@@ -1513,6 +1532,7 @@ impl Eres {
             pbuf: Vec::new(),
             queries: FxHashMap::default(),
             units: FxHashMap::default(),
+            kept_units: FxHashMap::default(),
             back: FxHashMap::default(),
             inputs_left: VecDeque::new(),
             queues: Queues::new(opts.plan()),
@@ -1623,6 +1643,14 @@ impl Eres {
         }
         if opts.plan().uses_class(Class::Hint) {
             me.hints = Hints::new(st, using.hints);
+        }
+        if opts.kdel {
+            for c in me.inputs_left.clone() {
+                let x = &me.clauses[c as usize];
+                if !x.dead && !x.definition && x.lits.len() == 1 {
+                    me.keep_unit(st, c);
+                }
+            }
         }
         if opts.wait {
             me.wait_inputs(st);
@@ -2221,7 +2249,11 @@ impl Eres {
         let mut k = 0;
         while k < lits.len() {
             let (a, s) = lits[k];
-            match self.unit_match(st, a, !s, under) {
+            let m = match self.unit_match(st, a, !s, under) {
+                None if self.opts.kdel => self.kept_unit_match(st, a, !s, under),
+                m => m,
+            };
+            match m {
                 Some(m) => {
                     lits.remove(k);
                     pv.push(m);
@@ -2348,9 +2380,86 @@ impl Eres {
         if self.preprocessing {
             self.inputs_left.push_back(id);
         } else {
+            if self.opts.kdel && self.clauses[id as usize].lits.len() == 1 {
+                self.keep_unit(st, id);
+            }
             self.enqueue(st, id, GUESS_COST * guesses);
         }
         self.stats.kept += 1;
+    }
+
+    /// With `kdel`: unit clause `c`, which waits, may delete literals of new
+    /// clauses.
+    fn keep_unit(&mut self, st: &Store, c: u32) {
+        let (a, s) = self.clauses[c as usize].lits[0];
+        let info = &st.atoms[a as usize];
+        self.kept_units.entry((info.pred, s)).or_insert_with(PDTree::new).insert(st, &info.args, c);
+    }
+
+    /// With `kdel`, when no active unit clause deletes the literal of atom
+    /// `a`: a unit clause of sign `s` that waits, whose atom generalizes
+    /// `a`, and the values of its variables. It must be neither given nor
+    /// deleted, and with `avatar` it must depend on no part outside `under`
+    /// (`usable`), as an active one. It is made first if it is not yet, so
+    /// that it is a premise as an active one is: its own premises are made,
+    /// and a made clause is never freed (`drop_worst`).
+    fn kept_unit_match(
+        &mut self,
+        st: &mut Store,
+        a: AtomId,
+        s: bool,
+        under: Option<&[u32]>,
+    ) -> Option<Premise> {
+        let (pred, args) = (st.atoms[a as usize].pred, st.atoms[a as usize].args.clone());
+        let mut u = self.kept_unit_args(st, pred, &args, s, under);
+        if u.is_none()
+            && let Some([x, y]) = self.sides(st, a)
+        {
+            u = self.kept_unit_args(st, pred, &[y, x], s, under);
+        }
+        let u = u?;
+        let bot = self.bot;
+        let vals = self.mbind.iter().map(|b| b.unwrap_or(bot)).collect();
+        if self.clauses[u as usize].just.is_none() {
+            let t0 = Instant::now();
+            self.make(st, u);
+            self.stats.us_make += t0.elapsed().as_micros() as u64;
+            self.stats.kept_made += 1;
+        }
+        self.stats.kept_deleted += 1;
+        Some((u, vals))
+    }
+
+    /// A unit clause of `kept_units` that `kept_unit_match` may use, of
+    /// predicate `pred` and sign `s`, whose arguments match onto `args`;
+    /// the values of its variables are left in `mbind`.
+    fn kept_unit_args(
+        &mut self,
+        st: &Store,
+        pred: SymId,
+        args: &[TermId],
+        s: bool,
+        under: Option<&[u32]>,
+    ) -> Option<u32> {
+        let tree = self.kept_units.get_mut(&(pred, s))?;
+        let (clauses, mbind, mtrail) = (&self.clauses, &mut self.mbind, &mut self.mtrail);
+        let mut hit = None;
+        tree.any_generalization(st, args, &mut |d| {
+            let x = &clauses[d as usize];
+            if x.active || x.dead || !usable(x, under) {
+                return false;
+            }
+            mbind.clear();
+            mbind.resize(x.nvars as usize, None);
+            mtrail.clear();
+            let atom = &st.atoms[x.lits[0].0 as usize];
+            let found = atom.args.iter().zip(args).all(|(&p, &t)| match_term(st, p, t, mbind, mtrail));
+            if found {
+                hit = Some(d);
+            }
+            found
+        });
+        hit
     }
 
     /// An active unit clause of sign `s` whose atom generalizes `a`, and
