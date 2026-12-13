@@ -759,11 +759,15 @@ fn by_name(records: Vec<Record>) -> FxHashMap<String, (u32, TermId)> {
 }
 
 /// Do `before` and `links` give `after`? Yes if the RUP checker refutes
-/// them with the negation of `after`.
+/// them with the negation of `after`; no past the deadline, which the
+/// encoding reads before each link.
 fn certified(st: &Store, before: FId, links: &[(TermId, TermId, FId)], after: FId, config: &Config) -> bool {
     let mut enc = Encoder::new();
     enc.assert(st, before, true, None);
     for l in links {
+        if config.expired() {
+            return false;
+        }
         enc.assert(st, l.2, true, None);
     }
     enc.assert(st, after, false, None);
@@ -1474,8 +1478,9 @@ mod tests {
         format!("! [X1] : ({f})")
     }
 
-    /// A walk past its steps or past the deadline gives up: the input
-    /// keeps its formula.
+    /// A walk past its steps or past the deadline gives up, and so does
+    /// the check of its links past the deadline: the input keeps its
+    /// formula.
     #[test]
     fn a_long_walk_falls_back() {
         let counts = |n: usize, config: &Config| {
@@ -1487,12 +1492,20 @@ mod tests {
         assert_eq!(counts(14, &config()), Counts { changed: 1, fallback: 1, links: 0 });
         let late = Config { deadline: Some(Instant::now()), ..config() };
         assert_eq!(counts(3, &late), Counts { changed: 1, fallback: 1, links: 0 });
-        // the check reads the clock too rarely to stop on so small a
-        // problem: there, the walk's own deadline makes the input fall back
-        let (mut st, problem) = problem(&[&chain(3)], None);
+        // past the deadline, the check stops at its first link
+        let (mut st, chain3) = problem(&[&chain(3)], None);
         let ms = Settings { ms: true, ..Settings::default() };
-        let r = rewrite(&mut st, &problem, ms, &config()).expect("first-order");
-        assert!(certified(&st, problem.inputs[0].form, &r.links, r.search[0], &late));
+        let r = rewrite(&mut st, &chain3, ms, &config()).expect("first-order");
+        let (before, after) = (chain3.inputs[0].form, r.search[0]);
+        assert!(certified(&st, before, &r.links, after, &config()));
+        assert!(!certified(&st, before, &r.links, after, &late));
+        // and the walk at its first step, even where it makes no link
+        let simp = Settings { simp: true, ..Settings::default() };
+        for (c, fallback) in [(config(), 0), (late, 1)] {
+            let (mut st, problem) = problem(&["(p | $false) & ! [X] : r(X)"], None);
+            let counts = rewrite(&mut st, &problem, simp, &c).expect("first-order").counts;
+            assert_eq!(counts, Counts { changed: 1, fallback, links: 0 });
+        }
     }
 
     /// Each copy walks only the subformulas with a quantifier left to

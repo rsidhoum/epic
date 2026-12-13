@@ -489,11 +489,15 @@ pub fn propose_lemmas(
 }
 
 /// Refute `clauses`, trusting only `Rup`. Returns the number of lemmas of
-/// the checked refutation.
+/// the checked refutation; `None` without one, or once `stop` says so.
 pub fn refute(clauses: &[Vec<i32>], max_conflicts: usize, stop: &dyn Fn() -> bool) -> Option<usize> {
     let lemmas = propose_lemmas(clauses, max_conflicts, stop)?;
     let mut rup = Rup::new();
-    for c in clauses {
+    for (k, c) in clauses.iter().enumerate() {
+        // the clock, every few hundred clauses: there may be millions
+        if k % 256 == 255 && stop() {
+            return None;
+        }
         rup.add(c);
     }
     let mut used = 0;
@@ -530,6 +534,17 @@ mod tests {
         assert!(r.is_rup(&[3]));
         r.add(&[-3]);
         assert!(r.inconsistent);
+    }
+
+    /// Past the deadline the check gives up, even while it reads the
+    /// clauses: here the solver finds the conflict before it reads the
+    /// clock.
+    #[test]
+    fn stops_while_reading_the_clauses() {
+        let mut cs = vec![vec![1], vec![-1000]];
+        cs.extend((1..1000).map(|v| vec![-v, v + 1]));
+        assert_eq!(refute(&cs, 10, &|| false), Some(0));
+        assert_eq!(refute(&cs, 10, &|| true), None);
     }
 
     #[test]
