@@ -10,7 +10,10 @@
 //! clause), so a two-literal or unit clause found subsumes it outright and
 //! a longer one has two literals matching at once before it is matched
 //! whole; a longer new clause asks a discrimination tree by one literal, as
-//! the pairs grow as the square of its length.
+//! the pairs grow as the square of its length. A new clause of one or two
+//! literals asks those exact trees alone, without the last subsumers: only
+//! a unit or two-literal clause can subsume it, and the trees hold them
+//! all.
 //!
 //! Also subsumption resolution (`fsr`), with the same matcher, and
 //! condensation (`cond`), a clause subsumed by an instance of itself.
@@ -96,6 +99,12 @@ impl Eres {
         fv: &[u8; 32],
         under: Option<&[u32]>,
     ) -> bool {
+        // only a clause of at most as many literals subsumes it, and the
+        // trees of units and pairs, exact, hold every such active clause:
+        // what `recent` finds, they find
+        if lits.len() <= 2 {
+            return self.subsumed_short(st, lits, under);
+        }
         self.subsumed_recent(st, lits, weight, mask, fv, under)
             || if lits.len() <= PAIR_MAX {
                 self.subsumed_short(st, lits, under)
@@ -584,14 +593,19 @@ impl Eres {
     }
 
     /// Clause `d` subsumed a new clause: it goes first among the recent
-    /// subsumers.
+    /// subsumers, once (a tree may find one that is there already).
     fn note_subsumer(&mut self, d: u32) {
-        if self.recent.len() < RECENT {
-            self.recent.push(d);
-        } else {
-            *self.recent.last_mut().unwrap() = d;
-        }
-        let k = self.recent.len() - 1;
+        let k = match self.recent.iter().position(|&r| r == d) {
+            Some(k) => k,
+            None if self.recent.len() < RECENT => {
+                self.recent.push(d);
+                self.recent.len() - 1
+            }
+            None => {
+                *self.recent.last_mut().unwrap() = d;
+                RECENT - 1
+            }
+        };
         self.recent[..=k].rotate_right(1);
     }
 }

@@ -1104,9 +1104,10 @@ pub struct Eres {
     /// candidate is tested once per new clause.
     stamp: Vec<u32>,
     round: u32,
-    /// The clauses that subsumed new ones last, most recent first: tested
-    /// before the index, as consecutive new clauses (from one given
-    /// clause) are often subsumed by the same one.
+    /// The clauses that subsumed new ones last, most recent first, each
+    /// once: tested before the index (on new clauses of three literals or
+    /// more), as consecutive new clauses (from one given clause) are often
+    /// subsumed by the same one.
     recent: Vec<u32>,
     mbind: Vec<Option<TermId>>,
     mtrail: Vec<u32>,
