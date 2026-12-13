@@ -147,7 +147,8 @@ fn clauses() {
 
 /// With several problems, each runs in a process of its own, in order,
 /// with the same options; a last line counts the statuses. The problems
-/// are given on the command line, or in a file of `--list`.
+/// are given on the command line, or in a file of `--list`. A child
+/// that only prints the problem has no status.
 #[test]
 fn batch() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
@@ -162,6 +163,29 @@ fn batch() {
     for mut command in [given, listed] {
         batch_output(command.output().expect("cannot run epic"));
     }
+    // a child that stops without a status by design gets none and is not
+    // counted; one that fails gets Error
+    let out = Command::new(env!("CARGO_BIN_EXE_epic"))
+        .args(["-t", "5", "--print-tptp"])
+        .args([&epr, &drinker])
+        .output()
+        .expect("cannot run epic");
+    assert!(out.status.success());
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.contains("% SZS status"), "{out}");
+    let last = out.lines().last().unwrap_or("");
+    // the number of problems and the time alone
+    assert!(last.starts_with("% problems: 2, ") && last.ends_with(" s"), "{out}");
+    assert_eq!(last.matches(", ").count(), 1, "{out}");
+    let out = Command::new(env!("CARGO_BIN_EXE_epic"))
+        .args(["-t", "5", "--print-clauses"])
+        .args([&epr, &root.join("ho-cantor.p")])
+        .output()
+        .expect("cannot run epic");
+    let out = String::from_utf8_lossy(&out.stdout);
+    let statuses: Vec<&str> = out.lines().filter(|l| l.starts_with("% SZS status ")).collect();
+    assert_eq!(statuses, ["% SZS status Error for ho-cantor"], "{out}");
+    assert!(out.lines().last().unwrap_or("").starts_with("% problems: 2, Error 1, "), "{out}");
 }
 
 /// The output of epr.p and drinker.p run as a batch.

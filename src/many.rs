@@ -38,26 +38,24 @@ pub fn run(args: &Args) -> ExitCode {
     // the statuses, in the order they first came
     let mut counts: Vec<(String, usize)> = Vec::new();
     for file in &args.files {
-        let status = one(&exe, args, file, limit);
+        let Some(status) = one(&exe, args, file, limit) else { continue };
         match counts.iter_mut().find(|c| c.0 == status) {
             Some(c) => c.1 += 1,
             None => counts.push((status, 1)),
         }
     }
-    let counts: Vec<String> = counts.iter().map(|(s, n)| format!("{s} {n}")).collect();
-    println!(
-        "% problems: {}, {}, {:.1} s",
-        args.files.len(),
-        counts.join(", "),
-        start.elapsed().as_secs_f64()
-    );
+    let mut parts = vec![format!("% problems: {}", args.files.len())];
+    parts.extend(counts.iter().map(|(s, n)| format!("{s} {n}")));
+    parts.push(format!("{:.1} s", start.elapsed().as_secs_f64()));
+    println!("{}", parts.join(", "));
     ExitCode::SUCCESS
 }
 
 /// Runs one problem in a child, whose output is printed line by line; its
-/// status. A child killed after `limit` that printed none gets Timeout,
-/// one that ended without a status gets Error: a line says so.
-fn one(exe: &Path, args: &Args, file: &Path, limit: Option<Duration>) -> String {
+/// status. A child that printed none gets Timeout if it was killed after
+/// `limit`, Error if it failed (a line says so), and no status if it
+/// ended well: it was asked to print something else (as --print-tptp).
+fn one(exe: &Path, args: &Args, file: &Path, limit: Option<Duration>) -> Option<String> {
     let name = name(file);
     let started = Command::new(exe)
         .args(&args.child_args)
@@ -70,7 +68,7 @@ fn one(exe: &Path, args: &Args, file: &Path, limit: Option<Duration>) -> String 
         Err(e) => {
             eprintln!("epic: cannot start a process: {e}");
             println!("% SZS status Error for {name}");
-            return "Error".into();
+            return Some("Error".into());
         }
     };
     let pipe = child.stdout.take();
@@ -91,6 +89,8 @@ fn one(exe: &Path, args: &Args, file: &Path, limit: Option<Duration>) -> String 
     });
     let end = limit.map(|l| Instant::now() + l);
     let mut killed = false;
+    // how the child ended by itself
+    let mut exit = None;
     loop {
         match child.try_wait() {
             Ok(None) if end.is_some_and(|e| Instant::now() >= e) => {
@@ -100,13 +100,18 @@ fn one(exe: &Path, args: &Args, file: &Path, limit: Option<Duration>) -> String 
                 break;
             }
             Ok(None) => std::thread::sleep(POLL),
-            Ok(Some(_)) | Err(_) => break,
+            Ok(Some(status)) => {
+                exit = Some(status);
+                break;
+            }
+            Err(_) => break,
         }
     }
     let status = reader.join().ok().flatten();
-    status.unwrap_or_else(|| {
-        let status = if killed { "Timeout" } else { "Error" };
-        println!("% SZS status {status} for {name}");
-        status.into()
-    })
+    if status.is_some() || exit.is_some_and(|e| e.success()) {
+        return status;
+    }
+    let status = if killed { "Timeout" } else { "Error" };
+    println!("% SZS status {status} for {name}");
+    Some(status.into())
 }
