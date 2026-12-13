@@ -46,7 +46,12 @@
 //! the check: an argument past the elements of its sort reads as 0
 //! (`subsorts::map_back`), which keeps every clause true. When every sort
 //! is bounded, the search stops past the largest bound: nothing new is
-//! ground there.
+//! ground there. The structure per sort can be renamed in each sort on
+//! its own, so the symmetries are broken in each: the clauses above are
+//! those of the constants of a sort, in their order, for each sort that
+//! gets the new element. (The clauses of all the constants together
+//! still hold then: the i-th constant has at most as many constants of
+//! its sort before it as i.)
 
 use crate::eres;
 use crate::model::{self, Checked, Structure};
@@ -67,7 +72,8 @@ fmb:sorts   infer sorts; a sort where no function
             of arity > 0 takes its values and no
             positive equation has a variable side
             has at most as many elements as it has
-            constants
+            constants; symmetries are broken in each
+            sort
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,8 +162,10 @@ pub struct Fmb<'a> {
     /// has one.
     sorted: Option<(Subsorts, Option<u32>)>,
     /// The constants of the clauses, in the order of their first
-    /// occurrence: that of the symmetry breaking.
-    constants: Vec<SymId>,
+    /// occurrence: that of the symmetry breaking. With sorts, a list per
+    /// sort with the most elements of the sort (`u32::MAX`: any); else
+    /// one list.
+    constants: Vec<(Vec<SymId>, u32)>,
     /// With every term a variable or closed: the number of closed terms,
     /// the largest size worth trying.
     bound: Option<u32>,
@@ -241,6 +249,20 @@ impl<'a> Fmb<'a> {
         let pcaps =
             preds.into_iter().map(|(p, arity)| (p, (1..=arity).map(|i| place(p, i)).collect())).collect();
         let largest = caps.iter().all(|&c| c < u32::MAX).then(|| caps.iter().copied().max().unwrap_or(1));
+        let constants = match &sorted {
+            Some(s) => {
+                let mut lists: Vec<(Option<u32>, Vec<SymId>)> = Vec::new();
+                for c in constants {
+                    let sort = s.place(c, 0);
+                    match lists.iter_mut().find(|l| l.0 == sort) {
+                        Some(l) => l.1.push(c),
+                        None => lists.push((sort, vec![c])),
+                    }
+                }
+                lists.into_iter().map(|(sort, list)| (list, cap(sort))).collect()
+            }
+            None => vec![(constants, u32::MAX)],
+        };
         let sorted = sorted.map(|s| (s, largest));
         let r = Refutation::new(st, problem, config);
         Some(Fmb {
@@ -329,21 +351,28 @@ impl<'a> Fmb<'a> {
     }
 
     /// The clauses that break symmetries (see the head of the module), for
-    /// the newest element `d`: the constants before the d-th are not `d`,
-    /// and the d-th is `d` only if one before it is `d - 1`.
+    /// the newest element `d`, in each list of constants whose sort gets
+    /// it: the constants before the d-th are not `d`, and the d-th is `d`
+    /// only if one before it is `d - 1`.
     fn break_symmetries(&mut self) {
         let d = self.n - 1;
-        for i in 0..self.constants.len().min(d as usize + 1) {
-            let x = self.value(self.constants[i], d);
-            if i < d as usize {
-                self.sat.add_clause([-x]);
-            } else if d > 0 {
-                let before: Vec<i32> = (0..i).map(|j| self.value(self.constants[j], d - 1)).collect();
-                self.sat.add_clause(before.into_iter().chain([-x]));
-            } else {
+        for k in 0..self.constants.len() {
+            if self.constants[k].1 < self.n {
                 continue;
             }
-            self.stats.symmetry += 1;
+            let list = self.constants[k].0.clone();
+            for i in 0..list.len().min(d as usize + 1) {
+                let x = self.value(list[i], d);
+                if i < d as usize {
+                    self.sat.add_clause([-x]);
+                } else if d > 0 {
+                    let before: Vec<i32> = (0..i).map(|j| self.value(list[j], d - 1)).collect();
+                    self.sat.add_clause(before.into_iter().chain([-x]));
+                } else {
+                    continue;
+                }
+                self.stats.symmetry += 1;
+            }
         }
     }
 
