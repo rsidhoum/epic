@@ -1,8 +1,8 @@
 //! Rewriting of the input formulas before the search, by settings common to
 //! every search: `simp` drops `$true` and `$false` and merges nested
-//! connectives (`simplify`), `ms` moves quantifiers inward (`miniscope`),
-//! `defimp` keeps one direction of a definition used in one polarity
-//! (`one_way`).
+//! connectives, outside the operands of `<=>` (`simplify`), `ms` moves
+//! quantifiers inward (`miniscope`), `defimp` keeps one direction of a
+//! definition used in one polarity (`one_way`).
 //!
 //! A strategy with such a setting rewrites each statement F into a formula
 //! M, in its own store. The search reads the translation of M in place of
@@ -54,8 +54,8 @@ const WALK_STEPS: usize = 10_000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     /// Drop `$true` and `$false`, double negations and quantifiers without
-    /// their variable, and merge nested conjunctions and disjunctions
-    /// (`simp`).
+    /// their variable, and merge nested conjunctions and disjunctions,
+    /// outside the operands of `<=>`, which stay as they are (`simp`).
     pub simp: bool,
     /// Move quantifiers inward (`ms`).
     pub ms: bool,

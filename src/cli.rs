@@ -63,9 +63,9 @@ Strategies:
                                       symbol in at most N formulas
                           NAME:updr   leave out the definitions of
                                       predicates used nowhere else
-                          NAME:simp   drop $true, $false and double
-                                      negations, merge nested & and |,
-                                      before the search
+                          NAME:simp   drop $true, $false and double negations,
+                                      merge nested & and |, outside the operands
+                                      of <=>, before the search
                           NAME:ms     move quantifiers inward
                                       (miniscoping) before the search
                           NAME:defimp keep p => F or F => p of a
