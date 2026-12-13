@@ -45,8 +45,9 @@ const CHECK_CONFLICTS: usize = 10_000;
 /// The most steps of the walks of one input formula, beyond one per node
 /// of its statements: past them, or past the deadline, the input keeps
 /// its formula. A universal quantifier with copies walks its body once per
-/// copy, and the quantifiers that float out of the copies with each copy:
-/// with such quantifiers nested, the walk grows exponentially.
+/// copy, and the quantifiers that float out of the copies beside one of
+/// them under a disjunction with each copy: with such quantifiers nested,
+/// the walk grows exponentially.
 const WALK_STEPS: usize = 10_000;
 
 /// The settings that rewrite the input formulas.
@@ -813,6 +814,51 @@ fn universal(exists: bool, pol: i8) -> bool {
     exists == (pol < 0)
 }
 
+/// A connective or a quantifier of a formula, for `Walk::once`.
+struct Node {
+    /// The node of which it is an operand, if any.
+    parent: Option<usize>,
+    /// Is it a conjunction in force: `&` asserted, `|` or `=>` denied?
+    conjunction: bool,
+    /// The quantifiers in it, itself included, in the preorder of
+    /// `quantifiers`: their start and end.
+    quantifiers: (usize, usize),
+}
+
+/// The connectives and quantifiers of `f`, of polarity `pol`, in `out`
+/// (`parent` is the node of which `f` is an operand), and in `of` the node
+/// of each quantifier, in the preorder of `quantifiers`.
+fn nodes(f: &PForm, pol: i8, parent: Option<usize>, out: &mut Vec<Node>, of: &mut Vec<usize>) {
+    let conjunction = match f {
+        PForm::True | PForm::False | PForm::Atom(..) | PForm::Eq(..) => return,
+        PForm::And(_) => pol > 0,
+        PForm::Or(_) | PForm::Imp(..) => pol < 0,
+        _ => false,
+    };
+    let me = out.len();
+    let start = of.len();
+    out.push(Node { parent, conjunction, quantifiers: (start, start) });
+    let mut operand = |f: &PForm, pol: i8, of: &mut Vec<usize>| nodes(f, pol, Some(me), out, of);
+    match f {
+        PForm::Not(a) => operand(a, -pol, of),
+        PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| operand(x, pol, of)),
+        PForm::Imp(a, b) => {
+            operand(a, -pol, of);
+            operand(b, pol, of);
+        }
+        PForm::Iff(a, b) => {
+            operand(a, 0, of);
+            operand(b, 0, of);
+        }
+        PForm::Forall(vs, body) | PForm::Exists(vs, body) => {
+            of.extend(vs.iter().map(|_| me));
+            operand(body, pol, of);
+        }
+        _ => {}
+    }
+    out[me].quantifiers.1 = of.len();
+}
+
 /// The walk down a statement F that gives the links to its rewriting M.
 struct Walk<'a> {
     st: &'a mut Store,
@@ -832,6 +878,10 @@ struct Walk<'a> {
     /// translations number their variables alike, so they need two maps.
     f_values: FxHashMap<u32, TermId>,
     m_values: FxHashMap<u32, TermId>,
+    /// The connectives and quantifiers of M, and per quantifier of M its
+    /// node (see `nodes`).
+    m_nodes: Vec<Node>,
+    node_of: Vec<usize>,
     /// Per quantifier of M: has the walk met it?
     met: Vec<bool>,
     links: &'a mut Links,
@@ -872,6 +922,8 @@ impl<'a> Walk<'a> {
             from.push(f_place.get(name)?.0);
             occurrences.entry(name.clone()).or_default().push(j);
         }
+        let (mut m_nodes, mut node_of) = (Vec::new(), Vec::new());
+        nodes(m, pol, None, &mut m_nodes, &mut node_of);
         let met = vec![false; m_quantifiers.len()];
         Some(Walk {
             st,
@@ -883,6 +935,8 @@ impl<'a> Walk<'a> {
             occurrences,
             f_values: FxHashMap::default(),
             m_values: FxHashMap::default(),
+            m_nodes,
+            node_of,
             met,
             links,
             steps,
@@ -940,7 +994,8 @@ impl<'a> Walk<'a> {
         let occ: Vec<usize> =
             self.occurrences.get(x).map_or(Vec::new(), |o| o.iter().copied().filter(|&m| may[m]).collect());
         if occ.is_empty() {
-            // the rewriting dropped it (a quantifier without its variable)
+            // the rewriting dropped it (a quantifier without its variable),
+            // or its occurrences go with another copy (`once`)
             self.f_values.insert(v, phi);
             return self.form(body, pol, may);
         }
@@ -980,7 +1035,9 @@ impl<'a> Walk<'a> {
         }
         if force {
             // each copy at its own term, with the quantifiers that float out
-            // of every copy, and none of those inside the other copies
+            // of every copy, and none of those inside the other copies; the
+            // floats that `once` gives go with the first copy only
+            let once = if occ.len() > 1 { self.once(&occ, &rest) } else { Vec::new() };
             for (k, &m) in occ.iter().enumerate() {
                 let (w, mu) = mus[k];
                 self.links.add(self.st, phi, mu);
@@ -989,6 +1046,9 @@ impl<'a> Walk<'a> {
                 let mut mine = rest.clone();
                 for &o in occ.iter().filter(|&&o| o != m) {
                     mine[o + 1..self.m_quantifiers[o].end].fill(false);
+                }
+                if k > 0 {
+                    mine.iter_mut().zip(&once).for_each(|(o, &one)| *o &= !one);
                 }
                 self.below(body, pol, &mine, place, &[m], mu == phi)?;
             }
@@ -1001,6 +1061,39 @@ impl<'a> Walk<'a> {
             }
             self.below(body, pol, &rest, place, &occ, mus[0].1 == phi)
         }
+    }
+
+    /// Of the quantifiers of M in `rest` that float out of every copy in
+    /// `occ` (the occurrences of a quantifier of universal force), those
+    /// whose last common node with each copy is a conjunction in force,
+    /// with the quantifiers inside them: they need the first copy only.
+    /// The other floats share a disjunction (or an implication, an
+    /// equivalence) with a copy, and go with every copy. Why this is
+    /// enough: read M in conjunctive normal form, with the copies and the
+    /// floats as atoms. `miniscope` joins the copies by conjunctions, so a
+    /// clause has at most one copy. With one, its floats share a
+    /// disjunction with it and go with it, and the instance of F's body at
+    /// that copy's term gives the clause; without, its floats all go with
+    /// the first copy, whose instance gives it. (Another M may fail the
+    /// check, and keep its input formula.)
+    fn once(&self, occ: &[usize], rest: &[bool]) -> Vec<bool> {
+        let mut once = rest.to_vec();
+        let mut shared = vec![false; rest.len()];
+        for &m in occ {
+            once[m + 1..self.m_quantifiers[m].end].fill(false);
+            // the quantifiers whose last common node with m is the node a
+            let mut child = self.node_of[m];
+            while let Some(a) = self.m_nodes[child].parent {
+                if !self.m_nodes[a].conjunction {
+                    let (outer, inner) = (self.m_nodes[a].quantifiers, self.m_nodes[child].quantifiers);
+                    shared[outer.0..inner.0].fill(true);
+                    shared[inner.1..outer.1].fill(true);
+                }
+                child = a;
+            }
+        }
+        once.iter_mut().zip(&shared).for_each(|(o, &s)| *o &= !s);
+        once
     }
 
     /// Walk down `body`, the body of the quantifier of F at `place` (see
@@ -1140,8 +1233,8 @@ mod tests {
         passes(&[], Some("? [X] : ! [Y] : (p(X) => p(Y))"), &[(0, "(! [X] : p(X)) => (! [Y] : p(Y))")], 2);
     }
 
-    /// A quantifier that floats out of both copies of a universal one is
-    /// walked with each.
+    /// A quantifier that floats out of both copies of a universal one, and
+    /// sits beside one under a disjunction, is walked with each.
     #[test]
     fn a_floating_quantifier_goes_with_every_copy() {
         let f = "! [X] : (a(X) & ! [Y] : (b(X) | c(Y)))";
@@ -1157,6 +1250,39 @@ mod tests {
         let (before, after) = (problem.inputs[0].form, r.search[0]);
         assert!(certified(&st, before, &r.links, after, &config()));
         assert!(!certified(&st, before, &r.links[..3], after, &config()));
+    }
+
+    /// Floats beside the copies under conjunctions only go with the first
+    /// copy: two links per variable, not 2^(n+1) - 2.
+    #[test]
+    fn a_floating_quantifier_beside_conjunctions_goes_once() {
+        let counts = |n: usize| {
+            let vars: Vec<String> = (1..=n).map(|i| format!("X{i}")).collect();
+            let body: Vec<String> = (1..=n).map(|i| format!("a{i}(X{i}) & b{i}(X{i})")).collect();
+            let (mut st, problem) =
+                problem(&[&format!("! [{}] : ({})", vars.join(","), body.join(" & "))], None);
+            let ms = Settings { ms: true, ..Settings::default() };
+            rewrite(&mut st, &problem, ms, &config()).expect("first-order").counts
+        };
+        assert_eq!(counts(3), Counts { changed: 1, fallback: 0, links: 6 });
+        assert_eq!(counts(14), Counts { changed: 1, fallback: 0, links: 28 });
+    }
+
+    /// Of two floats in one disjunction, Z beside the copy of c goes with
+    /// both copies, Y with the first only: the instance at the first gives
+    /// the disjunction of the two, the one at the second gives c's part.
+    #[test]
+    fn a_shared_float_also_goes_with_the_first_copy() {
+        let f = "! [X] : (a(X) & (((! [Y] : (q(Y) | (e(X) & $false))) & c(X)) | ! [Z] : (r(Z) | (e(X) & $false))))";
+        let m = "(! [X] : a(X)) & (((! [Y] : q(Y)) & (! [X] : c(X))) | (! [Z] : r(Z)))";
+        passes(&[f], None, &[(0, m)], 5);
+        // without Z at the first copy, the check fails
+        let (mut st, problem) = problem(&[f], None);
+        let r = rewritten(&mut st, &problem, &[(0, m)]);
+        let (before, after) = (problem.inputs[0].form, r.search[0]);
+        assert!(certified(&st, before, &r.links, after, &config()));
+        let without = [&r.links[..2], &r.links[3..]].concat();
+        assert!(!certified(&st, before, &without, after, &config()));
     }
 
     /// F and M number their variables from the same base: two maps.
