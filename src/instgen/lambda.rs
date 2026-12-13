@@ -239,7 +239,7 @@ impl InstGen<'_> {
         }
         for (d, u) in found {
             let cost = self.guess_cost(d, &u);
-            let cost = cost + self.atom_cost(atom);
+            let cost = cost.saturating_add(self.atom_cost(atom));
             for k in 0..self.lits[a].owners.len() {
                 let (inst, variant) = self.lits[a].owners[k];
                 self.push_pending(Pending { inst, variant, lit: a as u32, partner: GUESS + d as u32 }, cost);

@@ -117,7 +117,7 @@ pub fn canon_under(
                         break;
                     }
                 }
-                (if eps { w + 1 } else { w }, h)
+                (if eps { w.saturating_add(1) } else { w }, h)
             }
         }
     }
@@ -154,4 +154,32 @@ pub fn resolve_atom(
     let args = st.atoms[x as usize].args.clone();
     let new: Vec<TermId> = args.iter().map(|&t| u.resolve_memo(st, t, b, names, memo)).collect();
     st.atom(pred, new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::order::SATURATED;
+
+    #[test]
+    fn epsilon_weights_saturate_under_a_unifier() {
+        let mut st = Store::new();
+        let (p, q) = (st.sym("p", 1, true), st.sym("q", 2, true));
+        let (a, g) = (st.sym("a", 0, false), st.sym("g", 2, false));
+        let a = st.app(a, vec![]);
+        // d = g(d', d') 32 times from a: its weight saturates
+        let d = (0..32).fold(a, |d, _| st.app(g, vec![d, d]));
+        assert_eq!(st.terms[d as usize].weight, SATURATED);
+        // p(eps x. q(x, X)) with X bound to d: the epsilon term weighs one
+        // over d, which saturates as well
+        let (x, y) = (st.var(0), st.var(100));
+        let qyx = st.atom(q, vec![y, x]);
+        let body = st.f_atom(qyx);
+        let e = st.epsilon(100, body, true);
+        let pe = st.atom(p, vec![e]);
+        let mut u = Unifier::new(1, 0);
+        assert!(u.unify(&st, x, 0, d, 1));
+        let (w, _) = canon_under(&st, &u, pe, true, 0, u32::MAX, &mut Vec::new(), &mut Vec::new());
+        assert_eq!(w, SATURATED);
+    }
 }

@@ -387,7 +387,7 @@ impl Encoder {
                     body = Tm::op(C::Not, [body]);
                 }
                 let body = self.nf(&body)?;
-                if body.size() > 4 * b.size() + 200 {
+                if body.size() as u64 > 4 * b.size() as u64 + 200 {
                     return Some(Tm::op(*c, [Tm::lam(*ty, b)]));
                 }
                 self.solve_equations(&body)

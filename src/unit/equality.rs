@@ -404,8 +404,8 @@ impl Units {
                 let n = names.len() as u32;
                 let size = self.facts[f as usize].size;
                 if let Some(r) = self.new_rule(st, lits, n, base, eqs, size) {
-                    let w = self.rules[r as usize].lits.iter().map(|l| atom_weight(st, l.0)).sum();
-                    self.enqueue(st, Recipe::Rule(r), w);
+                    let ws = self.rules[r as usize].lits.iter().map(|l| atom_weight(st, l.0));
+                    self.enqueue(st, Recipe::Rule(r), ws.fold(0, u32::saturating_add));
                 }
             }
         }

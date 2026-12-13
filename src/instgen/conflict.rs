@@ -49,6 +49,16 @@ fn foreign(st: &Store, a: AtomId, conj: &FxHashSet<SymId>) -> u32 {
     !conj.contains(&a.pred) as u32 + a.args.iter().map(|&t| term(st, t, conj)).sum::<u32>()
 }
 
+/// The cost of a literal of atom `a`: the weights of its arguments, and 8
+/// per level of nesting of epsilon terms in each. The weights saturate
+/// (`crate::store::TermInfo`), and so does the cost.
+fn cost(st: &Store, a: AtomId) -> u32 {
+    st.atoms[a as usize].args.iter().fold(0u32, |c, &t| {
+        let ti = &st.terms[t as usize];
+        c.saturating_add(ti.weight.saturating_add(ti.eps_depth.saturating_mul(8)))
+    })
+}
+
 /// A literal that has been selected at some point.
 pub(super) struct Lit {
     pub(super) atom: AtomId,
@@ -152,12 +162,7 @@ impl InstGen<'_> {
     }
 
     pub(super) fn atom_cost(&self, a: AtomId) -> u32 {
-        let mut c = 0u32;
-        for &t in self.r.st.atoms[a as usize].args.iter() {
-            let ti = &self.r.st.terms[t as usize];
-            c = c.saturating_add(ti.weight + 8 * ti.eps_depth);
-        }
-        c
+        cost(self.r.st, a)
     }
 
     pub(super) fn push_pending(&mut self, p: Pending, cost: u32) {
@@ -186,7 +191,7 @@ impl InstGen<'_> {
         let b = (p.partner < GUESS).then(|| &self.lits[p.partner as usize]);
         let atoms = || std::iter::once(a.atom).chain(b.map(|b| b.atom));
         let size = |x: AtomId| {
-            1 + st.atoms[x as usize].args.iter().map(|&t| st.terms[t as usize].weight).sum::<u32>()
+            st.atoms[x as usize].args.iter().fold(1u32, |w, &t| w.saturating_add(st.terms[t as usize].weight))
         };
         let inst = &self.insts[p.inst as usize];
         let schema = &self.schemas[inst.schema as usize];
@@ -198,7 +203,7 @@ impl InstGen<'_> {
         Features {
             id,
             w: cost,
-            sym: atoms().map(size).sum(),
+            sym: atoms().map(size).fold(0, u32::saturating_add),
             depth: inst.depth + 1,
             lits: schema.pat.len() as u32,
             plits: 0,
@@ -251,7 +256,7 @@ impl InstGen<'_> {
                     continue;
                 }
                 // the partner relation already says that the literals unify
-                let cost = wa + self.atom_cost(lb.atom);
+                let cost = wa.saturating_add(self.atom_cost(lb.atom));
                 for k in 0..self.lits[a].owners.len() {
                     let (i, v) = self.lits[a].owners[k];
                     self.push_pending(
@@ -441,6 +446,25 @@ mod tests {
         for bad in ["q=1w@neg", "q=1plits", "q=1w@-horn", "q=1-ground.w", "q=1pos.w", "q=1x"] {
             assert!(!Settings::default().set(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn costs_saturate() {
+        let mut st = crate::store::Store::new();
+        let (p, q) = (st.sym("p", 1, true), st.sym("q", 2, true));
+        let (a, g) = (st.sym("a", 0, false), st.sym("g", 2, false));
+        let a = st.app(a, vec![]);
+        // d = g(d', d') 32 times from a: its weight saturates
+        let d = (0..32).fold(a, |d, _| st.app(g, vec![d, d]));
+        // eps x. q(x, d): as heavy, and one level of epsilon terms
+        let x = st.var(100);
+        let qxd = st.atom(q, vec![x, d]);
+        let body = st.f_atom(qxd);
+        let e = st.epsilon(100, body, true);
+        let sat = crate::order::SATURATED;
+        assert_eq!((st.terms[e as usize].weight, st.terms[e as usize].eps_depth), (sat, 1));
+        let pe = st.atom(p, vec![e]);
+        assert_eq!(super::cost(&st, pe), sat);
     }
 
     #[test]
