@@ -68,17 +68,18 @@
 //! have waited while units became active: the shorter clause is derived
 //! again in its place, from its premises and the units; with `kdel`, by
 //! the unit clauses that wait too, each made when first used, so that it
-//! is a premise as an active one is. With `fsr`,
-//! subsumption resolution, its generalization to any active clause `D`: a
-//! literal goes when `D s` lies in the new clause with that literal
-//! complemented, and `D` counts as a premise. With `cond`, condensation: a
-//! new clause `C` becomes `C s` when that is a part of `C` (so it subsumes
-//! `C`); its premises are those of `C` at their values under `s`. With
-//! `bs`, backward subsumption: a clause that becomes active deletes the
-//! active clauses it subsumes. With `bsr`, backward subsumption
-//! resolution: an active clause `C` that a clause `D` becoming active
-//! resolves a literal away from (as `fsr` does) is replaced by `C` without
-//! it, from `C` and `D` at its values. With `orphans`, when
+//! is a premise as an active one is. With `contractN`, the unit clauses
+//! given among the last N given clauses simplify the waiting clauses too,
+//! in one pass (`contract`). With `fsr`, subsumption resolution, its
+//! generalization to any active clause `D`: a literal goes when `D s` lies
+//! in the new clause with that literal complemented, and `D` counts as a
+//! premise. With `cond`, condensation: a new clause `C` becomes `C s` when
+//! that is a part of `C` (so it subsumes `C`); its premises are those of
+//! `C` at their values under `s`. With `bs`, backward subsumption: a clause
+//! that becomes active deletes the active clauses it subsumes. With `bsr`,
+//! backward subsumption resolution: an active clause `C` that a clause `D`
+//! becoming active resolves a literal away from (as `fsr` does) is replaced
+//! by `C` without it, from `C` and `D` at its values. With `orphans`, when
 //! an active clause is deleted so (or rewritten), the waiting clauses
 //! inferred from it are deleted too: what replaces it infers them again if
 //! need be. With `pure`, the input clauses with a predicate of one sign
@@ -110,6 +111,7 @@ mod abstraction;
 mod ac;
 mod avatar;
 mod beta;
+mod contract;
 mod elim;
 mod equality;
 mod flr;
@@ -288,6 +290,13 @@ struct Stats {
     /// units made before they are given, to be premises.
     pub kept_deleted: usize,
     pub kept_made: usize,
+    /// With `contractN`: passes over the waiting clauses, those deleted as
+    /// subsumed by a unit clause, those derived again shorter, and the
+    /// time (µs) of the passes.
+    pub contract_passes: usize,
+    pub contract_subsumed: usize,
+    pub contract_cut: usize,
+    pub us_contract: u64,
     /// Input clauses left out before the search: with a pure predicate
     /// (`pure`), blocked (`bce`), by the semantic filter (`semf`).
     pub pure: usize,
@@ -579,6 +588,12 @@ eres:udel   unit deletion of the given clause: the
             equality)
 eres:kdel   unit deletion by the unit clauses that
             wait too, each made when first used
+eres:contractN
+            every N given clauses, the unit clauses
+            among them simplify the waiting clauses:
+            those they subsume go, those with a
+            literal they delete are derived again
+            without it
 eres:nmN    name the subformulas of more than N
             clauses in every input (else only in
             inputs of more than 256 clauses, N 16);
@@ -770,6 +785,10 @@ pub struct Options {
     /// ones, as in Vampire's Otter loop: such a unit is made when first
     /// used, so that it is a premise as an active one is.
     pub kdel: bool,
+    /// Every this many given clauses (0: never), the unit clauses among
+    /// them simplify the waiting clauses: those they subsume go, those
+    /// with literals they delete are derived again shorter.
+    pub contract: u32,
     /// Name the subformulas of more than this many clauses in every input
     /// (`nmN`), as Vampire's `naming`; without it, only the inputs of more
     /// than `MAX_CLAUSES` clauses are named, at `NAME_ABOVE`.
@@ -871,6 +890,7 @@ impl Default for Options {
             fv: false,
             udel: false,
             kdel: false,
+            contract: 0,
             naming: None,
             pure: false,
             bce: false,
@@ -954,6 +974,7 @@ impl Options {
             ("orphans", None) => self.orphans = true,
             ("udel", None) => self.udel = true,
             ("kdel", None) => self.kdel = true,
+            ("contract", Some(n)) if n > 0 => self.contract = n,
             ("nm", Some(n)) if n >= 1 => self.naming = Some(n),
             ("pure", None) => self.pure = true,
             ("bce", None) => self.bce = true,
@@ -1042,8 +1063,13 @@ impl Options {
             (self.fv, "idx=fv"),
         ];
         out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
-        let numbers =
-            [(self.seed, "seed"), (self.act, "act"), (self.keep, "keep"), (self.satcheck, "satcheck")];
+        let numbers = [
+            (self.seed, "seed"),
+            (self.act, "act"),
+            (self.keep, "keep"),
+            (self.satcheck, "satcheck"),
+            (self.contract, "contract"),
+        ];
         out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
         out.extend(lrs_setting(self.lrs));
         out.extend(self.naming.map(|n| format!("nm{n}")));
@@ -1206,6 +1232,10 @@ pub struct Eres {
     /// With `satcheck`, the pairs of the clauses given since the last
     /// check, at `bot`.
     sat_pending: Vec<Pair>,
+    /// With `contractN`, the unit clauses made active since the last pass,
+    /// and how many clauses had been given at that pass.
+    fresh: Vec<u32>,
+    contracted: usize,
     /// With `gs`, the made clauses for global subsumption.
     ground: Option<Ground>,
     /// With `avatar`, the names of parts and their solver.
@@ -1441,6 +1471,10 @@ impl Saturate for Eres {
                 }
                 continue;
             }
+            if self.contract_due() {
+                self.contract(st);
+                continue;
+            }
             let Some(g) = self.pick() else {
                 // the clauses given since the last check, before giving up
                 return self.check().unwrap_or(self.no_further());
@@ -1572,6 +1606,8 @@ impl Eres {
             fsd_slots: Vec::new(),
             fsd_chain: 0,
             sat_pending: Vec::new(),
+            fresh: Vec::new(),
+            contracted: 0,
             ground: None,
             avatar: (opts.avatar && !using.native && using.higher.is_none())
                 .then(|| Avatar::new(opts.avsoft)),
@@ -1968,6 +2004,9 @@ impl Eres {
                 .entry((pred, s))
                 .or_insert_with(|| DTree::with_large(crate::under::index_large(st)))
                 .insert(st, &st.atoms[a as usize].args, g);
+            if self.opts.contract > 0 {
+                self.fresh.push(g);
+            }
         }
         // backward subsumption, and subsumption resolution, of the active
         // clauses

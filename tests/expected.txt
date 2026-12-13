@@ -83,6 +83,7 @@ orphans.p                    Unsatisfiable        --strategies eres:bsr:orphans
 fv.p                         Unsatisfiable        --strategies eres:idx=fv
 udel.p                       Unsatisfiable        --strategies eres:udel
 kdel.p                       Unsatisfiable        --strategies eres:kdel
+contract.p                   Unsatisfiable        --strategies eres:contract1
 satcheck.p                   Unsatisfiable        --strategies eres:satcheck1
 global.p                     Unsatisfiable        --strategies eres:gs
 global.p                     Unsatisfiable        --strategies eres:gsi

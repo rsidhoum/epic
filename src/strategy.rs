@@ -560,6 +560,8 @@ mod tests {
             "eres:udel",
             "eres:kdel",
             "eres:avatar:udel:kdel",
+            "eres:contract500",
+            "eres:avatar:udel:contract100",
             "eres:lam:noext",
             "eres:sine",
             "eres:sine15",
