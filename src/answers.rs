@@ -23,6 +23,10 @@
 //! only miss answers. Then each tuple that the refutation does not need
 //! is left out. If the axioms refute without any tuple, they imply every
 //! answer, and none is given.
+//!
+//! A search may have named closed terms by epsilon terms `eps x. x = t`
+//! (`Store::closed_name`), which then stand in its witnesses. Such a name
+//! is `t` under every choice function, so the answer has `t` in its place.
 
 use crate::check;
 use crate::cnf::Encoder;
@@ -134,6 +138,10 @@ pub fn find(r: &mut Refutation, problem: &Problem, proof: &Proof) -> Result<Vec<
     if tuples.is_empty() {
         return Err("the axioms alone are contradictory");
     }
+    let mut tuples: Vec<Vec<TermId>> =
+        tuples.into_iter().map(|tuple| tuple.into_iter().map(|t| unnamed(st, t)).collect()).collect();
+    tuples.sort_unstable();
+    tuples.dedup();
     Ok(generalize(st, problem, tuples))
 }
 
@@ -206,9 +214,22 @@ fn close(st: &mut Store, open: crate::store::FId, own: &[(u32, TermId)]) -> crat
     substitute(st, open, own, &values)
 }
 
-/// Does `t` have a subterm whose epsilon type is one that `bad` says?
+/// Does `t` have a subterm whose epsilon type is one that `bad` says? A
+/// name counts as the term it names.
 fn has_type(st: &Store, t: TermId, bad: &dyn Fn(u32) -> bool) -> bool {
-    st.eps_type(t).is_some_and(bad) || st.args(t).iter().any(|&a| has_type(st, a, bad))
+    st.eps_type(t).is_some_and(bad)
+        || st.named(t).is_some_and(|s| has_type(st, s, bad))
+        || st.args(t).iter().any(|&a| has_type(st, a, bad))
+}
+
+/// `t` where each name (`Store::closed_name`) is the term it names.
+fn unnamed(st: &mut Store, t: TermId) -> TermId {
+    if let Some(s) = st.named(t) {
+        return unnamed(st, s);
+    }
+    let TermNode::App(f, args) = st.terms[t as usize].node.clone() else { return t };
+    let new: Vec<TermId> = args.iter().map(|&a| unnamed(st, a)).collect();
+    if new[..] == args[..] { t } else { st.app(f, new) }
 }
 
 /// The tuples where each constant that no statement has is a variable

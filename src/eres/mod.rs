@@ -105,7 +105,9 @@
 //! parts without common variables is split, as in Vampire's AVATAR: a
 //! second SAT solver, over names of the parts, chooses the parts that
 //! hold, and clauses carry the names they depend on (`avatar`). On
-//! problems with equality, superposition and rewriting (`equality`).
+//! problems with equality, superposition and rewriting (`equality`); with
+//! `tgt`, the closed terms of the goal clauses are first named by epsilon
+//! terms, constants that they rewrite to (`names`).
 
 mod abstraction;
 mod ac;
@@ -119,6 +121,7 @@ mod fsd;
 mod given;
 mod global;
 mod hints;
+mod names;
 mod prep;
 mod prune;
 mod select;
@@ -180,7 +183,9 @@ const GS_CONE: usize = 64;
 const PROBE_BUDGET: usize = 1_000_000;
 
 enum Origin {
-    /// A clause of an input formula: it stands at the input's terms.
+    /// A clause of an input formula: it stands at the input's terms. Or
+    /// the naming clause of a closed term (`names`), a critical formula:
+    /// its pair is its justification.
     Input,
     /// The premises at the values of their variables, over the clause's
     /// variables (`0..nvars`) and further ones, which stand for `bot`.
@@ -418,6 +423,11 @@ struct Stats {
     /// Subsumption demodulations (`fsd`): new or given clauses with a
     /// literal rewritten by an active clause with an equation.
     pub fsd: usize,
+    /// Closed terms named by epsilon terms (`tgt`), and those left without
+    /// a name: the order does not put them above it, or their unit is not
+    /// kept.
+    pub named: usize,
+    pub unnamed: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -558,6 +568,13 @@ eres:fsd    with native equality, subsumption
             Vampire's forward subsumption
             demodulation (not in higher-order
             problems)
+eres:tgt    name the closed subterms of the goal
+            clauses (not constants) by epsilon
+            terms: the name e of t is eps x. x = t,
+            a constant; its critical formula at t
+            gives t = e, which rewrites t to e, as
+            Vampire's tgt=ground (with native
+            equality, not in higher-order problems)
 eres:fsr    subsumption resolution: a literal of a
             new clause goes when an active clause
             resolves it away
@@ -712,6 +729,9 @@ pub struct Options {
     /// `r` in a clause that contains `C`, at the values that put it
     /// there: subsumption demodulation (`fsd`).
     pub fsd: bool,
+    /// Name the closed subterms of the goal clauses by epsilon terms,
+    /// which they rewrite to (`names`), as Twee's goal transformation.
+    pub tgt: bool,
     /// Make lambda terms in the search (`abstraction`).
     pub pattern: bool,
     /// Of every nine clauses given, this many (1 if not set) are the
@@ -868,6 +888,7 @@ impl Default for Options {
             etr: false,
             irw: false,
             fsd: false,
+            tgt: false,
             pattern: false,
             age: None,
             depth: false,
@@ -956,6 +977,7 @@ impl Options {
             ("etr", None) => self.etr = true,
             ("irw", None) => self.irw = true,
             ("fsd", None) => self.fsd = true,
+            ("tgt", None) => self.tgt = true,
             ("wait", None) => self.wait = true,
             ("lvage", None) => self.lvage = true,
             ("seed", Some(n)) => self.seed = n,
@@ -1036,6 +1058,7 @@ impl Options {
             (self.etr, "etr"),
             (self.irw, "irw"),
             (self.fsd, "fsd"),
+            (self.tgt, "tgt"),
             (self.pattern, "pattern"),
             (self.fsr, "fsr"),
             (self.cond, "cond"),
@@ -1669,6 +1692,11 @@ impl Eres {
             if !opts.gs {
                 me.ground = None;
             }
+        }
+        // before the symbols of the goal clauses are read: the names are
+        // among them, as the terms they name
+        if opts.tgt && me.eq.is_some() && me.beta.is_none() && me.refuted.is_none() {
+            me.name_goal_terms(st);
         }
         let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);
         me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));

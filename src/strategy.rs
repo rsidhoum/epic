@@ -667,6 +667,7 @@ mod tests {
             "eres:nm2:pe:fsr",
             "eres:split",
             "eres:nosel:split:nm4:prep",
+            "eres:tgt",
             "herbrand",
             "herbrand:i50",
             "herbrand:nodw@2",

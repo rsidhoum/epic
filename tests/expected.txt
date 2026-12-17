@@ -160,6 +160,16 @@ group.p                      Unsatisfiable        --strategies eres:irw
 # fsd 2)
 fsd.p                        Unsatisfiable        --strategies eres:fsd
 group.p                      Unsatisfiable        --strategies eres:fsd
+# the closed terms of the goal named by epsilon terms, constants that
+# they rewrite to (tests/output.rs checks the names in the proofs); in a
+# goal with an epsilon term; no name in an order that puts the names
+# first, nor without native equality, nor in a higher-order problem
+tgt.p                        Unsatisfiable        --strategies eres:tgt
+tgt-eps.p                    Theorem              --strategies eres:tgt
+tgt.p                        Unsatisfiable        --strategies eres:tgt:lpo:prec=arity+eps
+tgt.p                        Unsatisfiable        --strategies eres:tgt:axioms
+tgt.p                        Unsatisfiable        --strategies eres:tgt:sos
+ho-leibniz.p                 Theorem              --strategies eres:tgt
 # Horn rules that must compose, and a definition rewritten away
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7
 principia.p                  Unsatisfiable
@@ -628,6 +638,7 @@ question.p                   Inappropriate        --strategies eres
 question-pair.p              Theorem              --strategies eres --answers
 question-shared.p            Theorem              --strategies eres --answers
 question-any.p               Theorem              --strategies eres --answers
+tgt-question.p               Theorem              --strategies eres:tgt --answers
 # --answers also answers an existential conjecture
 drinker.p                    Theorem              --answers
 # --answers: no answer when the axioms alone are contradictory, since they
@@ -640,6 +651,8 @@ cax.p                        Theorem
 drinker.p                    Theorem              --cax
 cax-core.p                   ContradictoryAxioms  --strategies fifo --cax
 cax-core.p                   Theorem              --strategies fifo
+tgt-cax.p                    ContradictoryAxioms  --strategies eres:tgt --cax
+tgt-cax.p                    Theorem              --strategies eres:tgt
 # --proof-graph: the proof, then the same as a DOT graph (tests/output.rs)
 drinker.p                    Theorem              --proof-graph
 # -v: the figures of the proof after the statistics (tests/output.rs)

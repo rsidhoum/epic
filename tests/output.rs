@@ -1,7 +1,8 @@
 //! What εpic prints beside the status: the answers to questions and
-//! existential conjectures, the proof as a graph, the figures of the
-//! proof; and what it prints instead of searching: the translation, the
-//! clauses; and what it prints for several problems.
+//! existential conjectures, the names of terms in a proof, the proof as a
+//! graph, the figures of the proof; and what it prints instead of
+//! searching: the translation, the clauses; and what it prints for several
+//! problems.
 
 use std::path::Path;
 use std::process::Command;
@@ -34,6 +35,7 @@ fn answers() {
         ("question-pair.p", "eres", "[([a,b]|[b,a])|_] for question-pair"),
         ("question-shared.p", "eres", "[[eps1,eps0(eps1)]|_] for question-shared"),
         ("question-any.p", "eres", "[[X1]|_] for question-any"),
+        ("tgt-question.p", "eres:tgt", "[[g(f(a))]|_] for tgt-question"),
     ];
     for (file, strategy, want) in cases {
         let out = run(&["--answers", "-s", strategy], file);
@@ -43,6 +45,10 @@ fn answers() {
     // what the epsilon symbols of an answer stand for
     let out = run(&["--answers", "-s", "unit:neg", "--no-proof"], "question.p");
     assert!(out.contains("\n% eps2 = @+[X0] : ~ ~ p(X0)\n"), "{out}");
+    // a term that eres:tgt named is in the answer, not its name: no
+    // epsilon symbol to explain
+    let out = run(&["--answers", "-s", "eres:tgt", "--no-proof"], "tgt-question.p");
+    assert!(!out.contains("eps"), "{out}");
     // the answer to the drinker's conjecture is anyone who does not drink,
     // whichever strategy proves it
     let out = run(&["--answers", "--no-proof"], "drinker.p");
@@ -61,6 +67,35 @@ fn answers() {
         assert_eq!(answer(&out), None, "{strategy:?}:\n{out}");
         assert!(out.contains("% no answer: the axioms alone are contradictory"), "{strategy:?}:\n{out}");
     }
+}
+
+/// With eres:tgt, the closed terms of the goal get names, epsilon terms
+/// `eps x. x = t` that are constants. A proof that uses a name has its
+/// choice axiom, `(? [X0] : X0 = t) => name = t` with `t` whole, which
+/// introduces the name without arguments, and its critical formula at
+/// `t`. In tgt-eps.p a named term holds an epsilon term.
+#[test]
+fn names() {
+    let proof = |file: &str, named: usize| {
+        let out = run(&["-v", "-s", "eres:tgt"], file);
+        assert!(out.contains(&format!(" named: {named}, unnamed: 0 ")), "{out}");
+        let mut found = 0;
+        for line in out.lines() {
+            let Some((_, rest)) = line.split_once(",plain,((? [X0] : (X0 = ") else { continue };
+            let (t, rest) = rest.split_once(")) => (").expect("no choice axiom");
+            let (name, rest) = rest.split_once(" = ").expect("no equation");
+            let skolem = format!("new_symbols(skolem,[{name}]),skolemize(Y,{name})],[");
+            assert!(rest.starts_with(&format!("{t})),inference(skolemize,[status(esa),{skolem}")), "{line}");
+            let critical = format!(",plain,(({t} = {t}) => ({name} = {t})),inference(critical_instance,");
+            assert!(out.contains(&critical), "{name}:\n{out}");
+            found += 1;
+        }
+        assert!(found > 0, "{out}");
+        out
+    };
+    proof("tgt.p", 4);
+    let out = proof("tgt-eps.p", 3);
+    assert!(out.lines().any(|l| l.contains(",definition,t0 = f(eps") && l.contains("(g(c)))")), "{out}");
 }
 
 /// With --proof-graph, the proof is also printed as a DOT graph, after

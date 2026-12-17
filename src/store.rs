@@ -33,6 +33,19 @@
 //! has to find it again as the term of the calculus that it is, and the
 //! terms of nested quantifiers, which repeat each other at each occurrence
 //! of a variable, then cost what they cost in any other problem.
+//! # Names
+//!
+//! `closed_name` makes the epsilon term `eps x. x = t` of a closed term `t`
+//! otherwise: as a constant, the symbol of a type without parameters whose
+//! body `X0 = t` keeps `t` whole. The canonical term has `t` as an
+//! argument, so every simplification order puts it above `t`; the constant
+//! can be below `t`, which then rewrites to it. Names are the one exception
+//! to "one `TermId` per epsilon term": the canonical term of the same
+//! epsilon term may exist beside the name. That is sound. Two `TermId`s for
+//! one epsilon term only lose identifications, and a refutation that
+//! treats them as distinct stays one when they are identified. A canonical
+//! body holds no closed subterm, so the type of a name is never the type
+//! of a canonical body.
 
 use rustc_hash::FxHashMap;
 
@@ -636,6 +649,42 @@ impl Store {
         }
     }
 
+    /// The name of the closed term `t`: the epsilon term `eps x. x = t` as a
+    /// constant, the symbol of a type without parameters whose body
+    /// `X0 = t` keeps `t` whole (see the module comment); `eq` is the
+    /// equality predicate. The same `t` gives the same name. Its critical
+    /// formula at `t` is `(t = t) => (name = t)`.
+    pub fn closed_name(&mut self, eq: SymId, t: TermId) -> TermId {
+        assert!(self.is_ground(t), "a name is for a closed term");
+        debug_assert_eq!(self.find_sym("=", 2, true), Some(eq), "a name is made with equality");
+        let x = self.var(0);
+        let a = self.atom(eq, vec![x, t]);
+        let body = self.f_atom(a);
+        // no canonical body has this key: `t` is closed
+        let k = self.intern_type(body, 0, true, 0);
+        self.app(self.types[k as usize].sym, Vec::new())
+    }
+
+    /// The closed term that the epsilon term `e` names, if `e` is a name
+    /// (`closed_name`): its type has no parameter, and its body is the
+    /// equation of `X0` and a closed term, which no canonical body is.
+    pub fn named(&self, e: TermId) -> Option<TermId> {
+        let ty = &self.types[self.eps_type(e)? as usize];
+        let FNode::Atom(a) = self.forms[ty.body as usize] else { return None };
+        let info = &self.atoms[a as usize];
+        match info.args[..] {
+            [x, t]
+                if ty.nparams == 0
+                    && self.syms[info.pred as usize].name == "="
+                    && self.is_var(x) == Some(0)
+                    && self.is_ground(t) =>
+            {
+                Some(t)
+            }
+            _ => None,
+        }
+    }
+
     // ---- import from a copy
 
     fn canon_term(&mut self, t: TermId, c: &mut Canon) -> TermId {
@@ -983,6 +1032,87 @@ mod tests {
             st.vars_dag(t).for_each(|v| dag = dag.max(v + 1));
             assert_eq!(tree, dag);
         }
+    }
+
+    /// `f(a)`, the equality predicate, and the canonical `eps x. x = f(a)`.
+    fn named_setup(st: &mut Store, a: TermId) -> (TermId, SymId, TermId) {
+        let f = st.sym("f", 1, false);
+        let fa = st.app(f, vec![a]);
+        let eq = st.sym("=", 2, true);
+        let x = st.var(100);
+        let xfa = st.atom(eq, vec![x, fa]);
+        let body = st.f_atom(xfa);
+        let canonical = st.epsilon(100, body, true);
+        (fa, eq, canonical)
+    }
+
+    #[test]
+    fn a_name_is_a_constant_whose_critical_formula_defines_it() {
+        let (mut st, _, a) = setup();
+        let (fa, eq, _) = named_setup(&mut st, a);
+        let e = st.closed_name(eq, fa);
+        assert!(st.is_ground(e) && st.args(e).is_empty());
+        assert_eq!(st.named(e), Some(fa));
+        // (f(a) = f(a)) => (e = f(a))
+        let c = st.critical(e, fa);
+        let tt = st.atom(eq, vec![fa, fa]);
+        let et = st.atom(eq, vec![e, fa]);
+        let (tt, et) = (st.f_atom(tt), st.f_atom(et));
+        assert_eq!(c, st.f_imp(tt, et));
+        // at another witness: (a = f(a)) => (e = f(a))
+        let c = st.critical(e, a);
+        let at = st.atom(eq, vec![a, fa]);
+        let at = st.f_atom(at);
+        assert_eq!(c, st.f_imp(at, et));
+    }
+
+    #[test]
+    fn a_term_has_one_name() {
+        let (mut st, _, a) = setup();
+        let (fa, eq, _) = named_setup(&mut st, a);
+        let e = st.closed_name(eq, fa);
+        let types = st.types.len();
+        assert_eq!(st.closed_name(eq, fa), e);
+        assert_eq!(st.types.len(), types);
+        // another term, another name; a name may be named
+        let e2 = st.closed_name(eq, a);
+        let e3 = st.closed_name(eq, e);
+        assert!(e2 != e && e3 != e && e3 != e2);
+        assert_eq!((st.named(e2), st.named(e3)), (Some(a), Some(e)));
+    }
+
+    #[test]
+    fn a_name_is_not_a_canonical_type() {
+        let (mut st, p, a) = setup();
+        let (fa, eq, canonical) = named_setup(&mut st, a);
+        // the canonical term has f(a) as its argument: eps_k(f(a))
+        assert_eq!(st.args(canonical), [fa]);
+        let e = st.closed_name(eq, fa);
+        let (k, n) = (st.eps_type(canonical).unwrap(), st.eps_type(e).unwrap());
+        assert!(e != canonical && k != n);
+        assert_eq!((st.types[k as usize].nparams, st.types[n as usize].nparams), (1, 0));
+        assert_eq!(st.named(canonical), None);
+        // the canonical term is the same after the name is made
+        let x = st.var(7);
+        let xfa = st.atom(eq, vec![x, fa]);
+        let body = st.f_atom(xfa);
+        assert_eq!(st.epsilon(7, body, true), canonical);
+        // the body of a name keeps its term, epsilon terms included, and
+        // the name is closed; a canonical body has only variables there
+        let x = st.var(100);
+        let px = p_of(&mut st, p, x);
+        let ex = st.epsilon(100, px, true);
+        let g = st.sym("g", 2, false);
+        let t = st.app(g, vec![ex, canonical]);
+        let name = st.closed_name(eq, t);
+        assert!(st.is_ground(name) && st.args(name).is_empty());
+        assert_eq!(st.named(name), Some(t));
+        // no other epsilon term is a name
+        assert_eq!(st.named(ex), None);
+        let xx = st.atom(eq, vec![x, x]);
+        let body = st.f_atom(xx);
+        let exx = st.epsilon(100, body, true);
+        assert_eq!((st.args(exx).len(), st.named(exx)), (0, None));
     }
 
     #[test]
