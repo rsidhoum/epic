@@ -1,0 +1,99 @@
+# Problems with epsilon terms
+
+A problem may have epsilon terms of its own: `@+[X] : F` is the term
+`eps x. F`, an element that satisfies `F` if some element does. εpic
+then reads the problem as formulas of the epsilon calculus, not as the
+translation of a first-order problem.
+
+```
+fof(c1, axiom, p(@+[X] : ~ (p(X) | q(X)))).
+fof(c2, axiom, ~ p(@+[X] : p(X))).
+```
+
+With `e = eps x. ~ (p(x) | q(x))` and `d = eps x. p(x)`, these are `p(e)`
+and `~ p(d)`. One critical formula refutes them: `p(e) => p(d)`, of the
+term `d` at `e` (`examples/eps-schema.p`).
+
+## What such a problem means
+
+A proof is what it always is: critical formulas `A(t) => A(eps x. A)`
+that, with the formulas of the problem, are propositionally
+unsatisfiable. Quantifiers are replaced by their epsilon terms as in
+any problem (`! [X] : F` is `F` at `eps x. ~ F`), also a quantifier in
+the body of an epsilon term.
+
+The calculus is intensional. Two epsilon terms are the same term when
+they differ only by the names of their bound variables
+(`examples/eps-alpha.p`), and the instance of an epsilon term is the
+epsilon term of the instance (`examples/eps-subst.p`). Two terms with
+equivalent bodies are two terms, which may choose different elements:
+`eps x. (p(x) & q(x))` and `eps x. (q(x) & p(x))` are not
+interchangeable, and εpic gives up on `examples/eps-intensional.p`.
+
+## The schema of an epsilon term
+
+An epsilon term may stand anywhere: outside its own body, in the body
+of another term, under a quantifier. Under a quantifier a refutation
+may need a critical formula of a term that the problem does not have:
+
+```
+fof(a1, axiom, r(c, a)).
+fof(a2, axiom, ! [Z] : ~ s(@+[Y] : r(Y, Z))).
+fof(a3, axiom, ! [Y, W] : (r(Y, W) => s(Y))).
+```
+
+With `E(z) = eps y. r(y,z)`, the refutation takes `Z := a` and the
+critical formula `r(c,a) => r(E(a),a)` of the term `E(a)`
+(`examples/eps-parameter.p`). The critical formulas of all the terms
+`E(t)` are the instances of one formula, the *schema* of the term
+`E(Z)`:
+
+```
+! [Z,Y] : (r(Y,Z) => r(E(Z),Z))
+```
+
+εpic adds to the problem the schema of each of its epsilon terms, closed
+over the variables of the term (a closed term has the schema
+`! [Y] : (A(Y) => A(e))`). The terms that get one are the terms written
+in the problem and the epsilon terms in their bodies: nested terms, and
+the terms of the quantifiers of a body (`examples/eps-nested-schema.p`,
+`examples/eps-quantifier-body.p`). A term that is an instance of
+another one needs no schema of its own.
+
+The formulas of the problem are refuted by critical formulas exactly
+when, with these schemas, they are unsatisfiable in first-order logic,
+each epsilon term read as a function term `eps_k(..)`. So every search
+reads the epsilon terms of the problem as plain function terms and the
+schemas as formulas: it needs no rule of its own for them, and it finds
+a refutation when it finds one of that first-order problem.
+
+A schema is no assumption. Translated as a formula is,
+`! [Z,Y] : (A(Y,Z) => A(E(Z),Z))` becomes `A(ty,tz) => A(E(tz),tz)`,
+where `tz` and `ty` are the epsilon terms of its quantifiers: this is
+the critical formula of the term `E(tz)` at `ty`. A proof has it as a
+critical formula, checked as the others are, and the leaves of the
+proof are the formulas of the file. `-v` gives the number of schemas
+(`schemas of epsilon terms 2`), and `--print-translation` lists them
+among the critical formulas.
+
+## What is not covered
+
+- **Equality.** In a problem with epsilon terms, equality is a
+  predicate with its axioms, and for each epsilon term written in the
+  problem the formula that says that equal parameters make equal terms
+  (`examples/eps-equality.p`). No search is known to be complete on
+  such problems.
+- **Models.** εpic reports no model of a problem with epsilon terms:
+  the searches that build models give up. `GaveUp` says that no proof
+  was found, never that there is none.
+- **Terms with many variables.** In such a problem the epsilon term of
+  a quantifier has one parameter per occurrence of each outer variable,
+  and their number grows very fast with the number of nested
+  quantifiers. The schema of a term with five variables has six, and
+  is too large to translate. The problem then gets no schema at all
+  (`-v`: `schemas of epsilon terms too large`), and the searches read
+  it as they did before there were schemas: they may miss a refutation
+  that needs a critical formula as the one of `E(a)` above
+  (`examples/eps-variables.p`).
+- **Higher-order problems** (`thf`) get no schemas.
+- `--print-clauses` is refused for a problem with epsilon terms.

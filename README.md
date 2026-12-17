@@ -5,6 +5,7 @@ It reads TPTP problems and prints TSTP proofs.
 
 It replaces quantifiers with epsilon terms, then looks for **critical formulas** `A(t) => A(eps x. A)` that make the problem propositionally unsatisfiable.
 A proof is a list of critical formulas and a propositional refutation.
+A problem may have epsilon terms of its own, `@+[X] : F`: see [docs/epsilon-terms.md](docs/epsilon-terms.md).
 
 ## Building
 
