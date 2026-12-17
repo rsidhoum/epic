@@ -653,6 +653,8 @@ eps-quantifier-body.p        Theorem              --strategies cost
 eps-quantifier-body.p        Theorem              --strategies eres
 eps-quantifier-body.p        Theorem              --strategies unit
 eps-quantifier-body-nested.p Theorem
+eps-quantifier-body-nested.p Theorem              --strategies fifo
+eps-quantifier-body-nested.p Theorem              --strategies cost
 eps-quantifier-body-nested.p Theorem              --strategies eres
 eps-quantifier-body-nested.p Theorem              --strategies unit
 eps-quantifier-body-other.p  GaveUp
@@ -671,3 +673,9 @@ eps-parameters.p             Unsatisfiable        --strategies unit
 # read without schemas (tests/output.rs)
 eps-variables.p              Theorem
 eps-variables.p              Theorem              --strategies eres
+# a block of quantifiers in a problem with an epsilon term: with
+# parameters one per occurrence, fifo and cost ask at the term whether a
+# nested term is the quantifier just inside
+eps-block.p                  Unsatisfiable
+eps-block.p                  Unsatisfiable        --strategies fifo
+eps-block.p                  Unsatisfiable        --strategies cost

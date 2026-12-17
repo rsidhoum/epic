@@ -17,7 +17,8 @@ pub(super) struct TypeInfo {
     pub(super) occ: Vec<AtomId>,
     /// Nested epsilon terms of the canonical body that occur only inside
     /// their own instantiated body `B(n)`: when such a term is active, the
-    /// matrix holds for every value in its place.
+    /// matrix holds for every value in its place. (With parameters one
+    /// per occurrence, a schema asks `liftable_in` for those of its term.)
     pub(super) liftable: FxHashSet<TermId>,
     /// All nested epsilon terms of the body that depend on `X0` and may
     /// need instances.
@@ -128,18 +129,37 @@ impl InstGen<'_> {
                 nested.push(t);
             }
         }
-        let mut liftable = FxHashSet::default();
-        let nested_all = nested.clone();
+        let liftable = nested.iter().copied().filter(|&n| liftable(self.r.st, body, n)).collect();
+        self.type_info.insert(k, TypeInfo { shape, occ, liftable, nested });
+    }
+
+    /// The nested terms of the canonical body of type `k` that are liftable
+    /// in the body of the closed term `e` of that type. With one parameter
+    /// per occurrence, the canonical body does not say which parameters of
+    /// `e` are the same term, and a nested term then seems to occur
+    /// outside its own body: in `! [Z,W] : r(a,Z,W)`, the term of `W` is
+    /// `eps w. ~ r(X2,X0,w)`, in the body `~ r(X1,X0,..)` of the term of
+    /// `Z`. So the question is asked of the body at the parameters of `e`,
+    /// where both are `a`.
+    fn liftable_in(&mut self, e: TermId, k: u32) -> FxHashSet<TermId> {
+        let info = &self.type_info[&k];
+        if !self.r.st.per_occurrence || info.nested.is_empty() {
+            return info.liftable.clone();
+        }
+        let nested = info.nested.clone();
+        let st = &mut *self.r.st;
+        let params: Vec<TermId> = st.args(e).to_vec();
+        let env = |v: u32| if v == 0 { None } else { params.get(v as usize - 1).copied() };
+        let mut memo = FxHashMap::default();
+        let body = st.subst_form(st.types[k as usize].body, &env, &mut memo, &mut FxHashMap::default());
+        let mut out = FxHashSet::default();
         for n in nested {
-            let mut own = self.r.st.instantiate_body(n, n);
-            while let FNode::Not(a) = self.r.st.forms[own as usize] {
-                own = a;
-            }
-            if !occurs_outside(self.r.st, body, n, own) {
-                liftable.insert(n);
+            let at = st.subst_term(n, &env, &mut memo);
+            if liftable(st, body, at) {
+                out.insert(n);
             }
         }
-        self.type_info.insert(k, TypeInfo { shape, occ, liftable, nested: nested_all });
+        out
     }
 
     /// The activity record of a closed epsilon term.
@@ -172,7 +192,7 @@ impl InstGen<'_> {
 
     pub(super) fn add_schema(&mut self, e: TermId, k: u32, act: u32) {
         let occ = self.type_info[&k].occ.clone();
-        let liftable = self.type_info[&k].liftable.clone();
+        let liftable = self.liftable_in(e, k);
         let params: Vec<TermId> = self.r.st.args(e).to_vec();
         // pattern atoms
         let mut templates = vec![e];
@@ -390,6 +410,16 @@ pub(super) fn types_of(st: &Store, f: FId, out: &mut FxHashSet<u32>) {
             types_of(st, *b, out);
         }
     }
+}
+
+/// Does the epsilon term `n`, nested in the body `body`, occur there only
+/// inside its own body at itself?
+fn liftable(st: &mut Store, body: FId, n: TermId) -> bool {
+    let mut own = st.instantiate_body(n, n);
+    while let FNode::Not(a) = st.forms[own as usize] {
+        own = a;
+    }
+    !occurs_outside(st, body, n, own)
 }
 
 /// Does `n` occur in `f` outside the subformula `own`?
