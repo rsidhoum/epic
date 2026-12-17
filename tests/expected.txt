@@ -679,3 +679,10 @@ eps-variables.p              Theorem              --strategies eres
 eps-block.p                  Unsatisfiable
 eps-block.p                  Unsatisfiable        --strategies fifo
 eps-block.p                  Unsatisfiable        --strategies cost
+# terms whose variable is not in their body: the schema has no epsilon
+# term, and its parameters are still one per occurrence
+eps-vacuous.p                Unsatisfiable
+eps-vacuous.p                Unsatisfiable        --strategies fifo
+eps-vacuous.p                Unsatisfiable        --strategies cost
+eps-vacuous.p                Unsatisfiable        --strategies eres
+eps-vacuous.p                Unsatisfiable        --strategies unit

@@ -381,6 +381,9 @@ pub fn translate(
     statements: &[Statement],
     sorts: Option<&Sorts>,
 ) -> Result<Vec<Input>, String> {
+    // epsilon terms in the input are identified as in the epsilon calculus,
+    // which needs one parameter per occurrence (see `store`)
+    st.per_occurrence = statements.iter().any(|s| has_eps(&s.form));
     Ok(translate_with(st, statements, sorts, false)?.0)
 }
 
@@ -390,10 +393,19 @@ pub fn translate_recorded(
     st: &mut Store,
     statements: &[Statement],
 ) -> Result<(Vec<Input>, Vec<Record>), String> {
+    st.per_occurrence = statements.iter().any(|s| has_eps(&s.form));
     translate_with(st, statements, None, true)
 }
 
-/// `translate`, and with `record` the records of `translate_recorded`.
+/// Translate statements added to a problem that `translate` has
+/// translated: epsilon terms keep the parameters that the problem gives
+/// them, also when no added statement has an epsilon term.
+pub fn translate_added(st: &mut Store, statements: &[Statement]) -> Result<Vec<Input>, String> {
+    Ok(translate_with(st, statements, None, false)?.0)
+}
+
+/// `translate` once the store knows how parameters are counted, and with
+/// `record` the records of `translate_recorded`.
 fn translate_with(
     st: &mut Store,
     statements: &[Statement],
@@ -401,9 +413,6 @@ fn translate_with(
     record: bool,
 ) -> Result<(Vec<Input>, Vec<Record>), String> {
     let mut inputs = Vec::new();
-    // epsilon terms in the input are identified as in the epsilon calculus,
-    // which needs one parameter per occurrence (see `store`)
-    st.per_occurrence = statements.iter().any(|s| has_eps(&s.form));
     let mut tr = Translator::new(st, sorts);
     if record {
         tr.record = Some(Vec::new());

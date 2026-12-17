@@ -558,6 +558,16 @@ mod tests {
     }
 
     #[test]
+    fn a_term_without_its_variable_has_a_schema() {
+        // the schema has no epsilon term: its translation must still count
+        // parameters as the problem does, one per occurrence
+        let (mut st, problem) = problem(&["! [Q] : p(@+[E] : (q(b) | q(Q)))"]);
+        assert_eq!(written(&problem), ["(! [X1,Y] : ((q(b) | q(X1)) => (q(b) | q(X1))))"]);
+        assert!(st.per_occurrence);
+        assert_eq!(problem.lift(&mut st).map(|l| l.len()), Some(2));
+    }
+
+    #[test]
     fn no_schema_without_epsilon_terms() {
         let (st, problem) = problem(&["! [X] : ? [Y] : r(X, Y)", "~ r(a, b)"]);
         assert!(written(&problem).is_empty() && st.types.iter().all(|t| !t.raw));

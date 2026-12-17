@@ -137,7 +137,7 @@ impl Problem {
             let schemas = raw::schemas(st, &mut statements).map_err(inappropriate)?;
             if !schemas.is_empty() {
                 let added = &statements[given..];
-                let mut more = translate::translate(st, added, None).map_err(inappropriate)?;
+                let mut more = translate::translate_added(st, added).map_err(inappropriate)?;
                 assert_eq!(more.len(), schemas.len(), "an input per schema");
                 for (input, (place, (e, t))) in more.iter_mut().zip(schemas) {
                     // nothing new is trusted: the searches get the very
