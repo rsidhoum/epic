@@ -46,6 +46,15 @@
 //! With native equality, unit superposition between the selected literals
 //! asks for instances too (see `equality`).
 //!
+//! An epsilon term of a raw type (the type of a term written in the
+//! input, when the problem has the schemas of its epsilon terms, see
+//! `crate::raw`) is a plain function term here: it heads no schema, it is
+//! no variable of one, and it is never active, so that its atoms are
+//! selected like the others. The critical formulas that a refutation
+//! needs of it are instances of those schemas (not to be confused with
+//! the schemas of this module), which are formulas of the problem: their
+//! quantifiers are epsilon terms that head schemas as above.
+//!
 //! Without conflicts the search would give up. Before it does, it gives a
 //! schema to the active terms that no instance looks after, and tracks the
 //! activity of every term (normally only roots of blocks, nested terms of
@@ -643,7 +652,7 @@ impl<'a> InstGen<'a> {
         let n = self.r.st.types.len();
         let (mut lifted, mut opaque) = (vec![false; n], vec![false; n]);
         for k in 0..n as u32 {
-            if !self.r.st.types[k as usize].gamma {
+            if !self.r.st.type_needs_instances(k) {
                 continue;
             }
             self.type_info(k);
@@ -665,7 +674,9 @@ impl<'a> InstGen<'a> {
         if self.r.contains((e, t)) {
             return;
         }
-        if !self.r.st.eps_type(e).is_some_and(|k| self.quiet(k)) {
+        // a term of a raw type is a function term: its activity says nothing
+        let st = &*self.r.st;
+        if !st.eps_type(e).is_some_and(|k| self.quiet(k) || st.types[k as usize].raw) {
             self.ensure_act(e);
         }
         let atoms = self.r.add((e, t));

@@ -613,24 +613,33 @@ named-clauses.p              <none>               --print-clauses
 eps-critical.p               <none>               --print-clauses
 # epsilon terms written in the input: the searches read their schemas
 # with the formulas (-v: schemas of epsilon terms 2), and a proof has
-# them as critical formulas (tests/output.rs); eres and unit read the
-# terms as function terms
+# them as critical formulas (tests/output.rs); every search reads the
+# terms as function terms (fifo and cost: no schema of their own at such
+# a term, its atoms are selected like the others)
 eps-schema.p                 Unsatisfiable
+eps-schema.p                 Unsatisfiable        --strategies fifo
+eps-schema.p                 Unsatisfiable        --strategies cost
 eps-schema.p                 Unsatisfiable        --strategies eres
 eps-schema.p                 Unsatisfiable        --strategies unit
 # a term under a quantifier, its parameter the bound variable: the proof
 # needs a term of its type that the input does not have; then with the
 # quantifier written as an epsilon term
 eps-parameter.p              Unsatisfiable
+eps-parameter.p              Unsatisfiable        --strategies fifo
+eps-parameter.p              Unsatisfiable        --strategies cost
 eps-parameter.p              Unsatisfiable        --strategies eres
 eps-parameter.p              Unsatisfiable        --strategies unit
 eps-parameter-term.p         Unsatisfiable
+eps-parameter-term.p         Unsatisfiable        --strategies fifo
+eps-parameter-term.p         Unsatisfiable        --strategies cost
 eps-parameter-term.p         Unsatisfiable        --strategies eres
 eps-parameter-term.p         Unsatisfiable        --strategies unit
 # nested terms, the inner one with the variable of the outer one (unit
 # gives up on the first-order reading too); a term that binds the
 # variable of the term around it again
 eps-nested-schema.p          Theorem
+eps-nested-schema.p          Theorem              --strategies fifo
+eps-nested-schema.p          Theorem              --strategies cost
 eps-nested-schema.p          Theorem              --strategies eres
 eps-nested-schema.p          GaveUp               --strategies unit
 eps-shadow.p                 Theorem
@@ -639,6 +648,8 @@ eps-shadow.p                 Theorem              --strategies unit
 # a quantifier in the body of a term is an epsilon term of the body, with
 # a schema too; around a nested term; not a theorem
 eps-quantifier-body.p        Theorem
+eps-quantifier-body.p        Theorem              --strategies fifo
+eps-quantifier-body.p        Theorem              --strategies cost
 eps-quantifier-body.p        Theorem              --strategies eres
 eps-quantifier-body.p        Theorem              --strategies unit
 eps-quantifier-body-nested.p Theorem
@@ -648,6 +659,7 @@ eps-quantifier-body-other.p  GaveUp
 eps-quantifier-body-other.p  GaveUp               --strategies eres
 # the type of a quantifier of the input is the type of a written term
 eps-quantifier-type.p        Theorem
+eps-quantifier-type.p        Theorem              --strategies fifo
 eps-quantifier-type.p        Theorem              --strategies eres
 eps-quantifier-type.p        Theorem              --strategies unit
 # a closed term with many parameters: its schema has one quantifier (a

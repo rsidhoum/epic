@@ -89,7 +89,7 @@ impl InstGen<'_> {
             self.register_term(a);
         }
         if let Some(k) = self.r.st.eps_type(t)
-            && self.r.st.types[k as usize].gamma
+            && self.r.st.type_needs_instances(k)
             && !self.quiet(k)
         {
             // the terms of the input and the roots of blocks get their

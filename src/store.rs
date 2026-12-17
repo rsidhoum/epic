@@ -237,9 +237,19 @@ impl Store {
         }
     }
 
-    /// Is `t` an epsilon term that may need critical formulas?
+    /// Is `t` an epsilon term for which a search may have to find
+    /// critical formulas?
     pub fn needs_instances(&self, t: TermId) -> bool {
-        self.eps_type(t).is_some_and(|k| self.types[k as usize].gamma)
+        self.eps_type(t).is_some_and(|k| self.type_needs_instances(k))
+    }
+
+    /// May a search have to find critical formulas for the terms of type
+    /// `k`? Not for those of a raw type: the schemas of its terms, which
+    /// the search reads, give those that a refutation needs, and the
+    /// terms are plain function terms.
+    pub fn type_needs_instances(&self, k: u32) -> bool {
+        let ty = &self.types[k as usize];
+        ty.gamma && !ty.raw
     }
 
     /// The epsilon type of a term, if it is an epsilon term.
