@@ -345,8 +345,11 @@ impl<'r> Run<'r> {
             r.stats.levels,
             r.stats.goals,
             match self.problem.inputs.len() - self.problem.assumptions() {
+                0 if r.st.per_occurrence && self.problem.sorts.is_none() => {
+                    ", schemas of epsilon terms too large".to_string()
+                }
                 0 => String::new(),
-                n => format!(", schemas of epsilon types {n}"),
+                n => format!(", schemas of epsilon terms {n}"),
             },
             match self.problem.hints.len() {
                 0 => String::new(),

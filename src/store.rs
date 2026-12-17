@@ -108,11 +108,13 @@ pub struct EpsType {
     /// In a higher-order problem, the type of `X0` plus one; 0 if it is not
     /// given, and always in a first-order problem.
     pub sort: u32,
-    /// Is it the type of an epsilon term written in the input, or of an
-    /// epsilon term in the body of such a type? The problem then has the
-    /// schema of the type, which gives every critical formula of its
-    /// terms, and the searches read them as plain function terms
-    /// (`crate::raw`).
+    /// Is it the type of an epsilon term written in the input?
+    pub written: bool,
+    /// Does the problem have the schemas of the terms of this type
+    /// (`crate::raw`)? It is then the type of an epsilon term written in
+    /// the input, or of an epsilon term in the body of such a term. The
+    /// schemas give the critical formulas that a refutation needs of
+    /// these terms, and the searches read them as plain function terms.
     pub raw: bool,
 }
 
@@ -590,7 +592,15 @@ impl Store {
                     kind: SymKind::Eps(k),
                     weight: 1,
                 });
-                self.types.push(EpsType { sym, nparams, body: canon, gamma, sort, raw: false });
+                self.types.push(EpsType {
+                    sym,
+                    nparams,
+                    body: canon,
+                    gamma,
+                    sort,
+                    written: false,
+                    raw: false,
+                });
                 self.type_map.insert((canon, sort), k);
                 k
             }

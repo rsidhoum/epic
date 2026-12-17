@@ -23,7 +23,7 @@ pub struct Input {
     /// those of quantifiers of existential force (or of both forces, under
     /// an equivalence). A quantifier of universal force only instantiates.
     pub choice: Vec<u32>,
-    /// If the formula is the schema of an epsilon type of the input
+    /// If the formula is the schema of an epsilon term of the input
     /// (`crate::raw`): the (epsilon term, witness) whose critical formula
     /// it is. It is then no assumption: a refutation has it as a critical
     /// formula.
@@ -106,7 +106,7 @@ impl<'a> Translator<'a> {
                 // its type by the choice axiom
                 let e = self.st.epsilon(v, b?, true);
                 let k = self.st.eps_type(e).expect("an epsilon term");
-                self.st.types[k as usize].raw = true;
+                self.st.types[k as usize].written = true;
                 self.choice.push(k);
                 Ok(e)
             }

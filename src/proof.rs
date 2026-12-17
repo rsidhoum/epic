@@ -574,8 +574,8 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof, graph: bool) {
 /// axioms of the epsilon symbols that the translation relies on, and the
 /// translation of each input formula (a ground formula without
 /// quantifiers is its own translation). A problem with epsilon terms of
-/// its own also has the schemas of their types, which the searches read
-/// with its formulas: they are printed as the critical formulas they are.
+/// its own also has their schemas, which the searches read with its
+/// formulas: they are printed as the critical formulas they are.
 pub fn print_translation(st: &mut Store, problem: &Problem) {
     let schemas = problem.inputs.iter().filter_map(|i| i.critical);
     let core = schemas.map(|(e, t)| (e, t, st.critical(e, t))).collect();

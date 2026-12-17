@@ -131,16 +131,28 @@ impl Problem {
         let inappropriate = |message| Rejected { status: "Inappropriate", message };
         let mut inputs = translate::translate(st, &statements, sorts.as_ref()).map_err(inappropriate)?;
         if sorts.is_none() && st.per_occurrence {
-            // the schemas of the types of its epsilon terms, each one the
-            // critical formula of its pair
+            // the schemas of its epsilon terms, each one the critical
+            // formula of its pair
+            let given = statements.len();
             let schemas = raw::schemas(st, &mut statements).map_err(inappropriate)?;
-            inputs = translate::translate(st, &statements, None).map_err(inappropriate)?;
-            for (place, (e, t)) in schemas {
-                let input = inputs.iter_mut().find(|i| i.sources == [place]).expect("an input per axiom");
-                // nothing new is trusted: the searches get the very
-                // formula that the constructor of critical formulas makes
-                assert_eq!(st.critical(e, t), input.form, "the schema of an epsilon type is not critical");
-                input.critical = Some((e, t));
+            if !schemas.is_empty() {
+                let added = &statements[given..];
+                let mut more = translate::translate(st, added, None).map_err(inappropriate)?;
+                assert_eq!(more.len(), schemas.len(), "an input per schema");
+                for (input, (place, (e, t))) in more.iter_mut().zip(schemas) {
+                    // nothing new is trusted: the searches get the very
+                    // formula that the constructor of critical formulas
+                    // makes
+                    let critical = st.critical(e, t);
+                    assert_eq!(critical, input.form, "the schema of an epsilon term is not critical");
+                    input.sources = vec![place];
+                    input.critical = Some((e, t));
+                }
+                // the conjecture stays the last input, as `translate::lift`
+                // has it
+                let conjecture = inputs.last().is_some_and(|i| i.role == Role::Conjecture);
+                let at = inputs.len() - conjecture as usize;
+                inputs.splice(at..at, more);
             }
         }
         let symbols = Symbols::new(&statements);
@@ -148,7 +160,7 @@ impl Problem {
     }
 
     /// The number of input formulas that are assumptions: all of them, but
-    /// the schemas of the epsilon types of the input (`crate::raw`).
+    /// the schemas of the epsilon terms of the input (`crate::raw`).
     pub fn assumptions(&self) -> usize {
         self.inputs.iter().filter(|i| i.critical.is_none()).count()
     }

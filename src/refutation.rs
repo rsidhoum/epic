@@ -202,7 +202,7 @@ impl<'a> Refutation<'a> {
     }
 
     /// The same, without those that `left_out` marks. The schema of an
-    /// epsilon type (`crate::raw`) is no assumption: it is added as the
+    /// epsilon term (`crate::raw`) is no assumption: it is added as the
     /// critical formula of its pair, which the search must read.
     pub fn add_inputs_except(&mut self, left_out: &[bool]) -> Vec<AtomId> {
         for i in 0..self.search.len() {
@@ -213,7 +213,7 @@ impl<'a> Refutation<'a> {
             match self.inputs[i].critical {
                 Some(pair) => {
                     let critical = self.assert_critical(pair);
-                    assert_eq!(critical, form, "the schema of an epsilon type is not critical");
+                    assert_eq!(critical, form, "the schema of an epsilon term is not critical");
                 }
                 None => self.enc.assert(self.st, form, true, None),
             }
@@ -444,7 +444,7 @@ impl<'a> Refutation<'a> {
     /// The inputs and instances that a refutation uses, found by a fresh
     /// solver under assumptions, then reduced while time allows. The links
     /// count as instances: the inputs give the search's formulas through
-    /// them. The schema of an epsilon type is no input here: it is among
+    /// them. The schema of an epsilon term is no input here: it is among
     /// the instances, and its guard guards nothing.
     fn core(&self) -> Option<Proof> {
         let mut enc = Encoder::new();

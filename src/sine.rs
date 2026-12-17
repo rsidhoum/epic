@@ -18,7 +18,7 @@
 //! changes no formula; it only says where the selection starts.
 
 use crate::hol::{DEFINITIONS, EXTENSIONALITY, TEMPLATES};
-use crate::raw::EPSILON_TYPES;
+use crate::raw::EPSILON_TERMS;
 use crate::strategy::setting;
 use crate::tptp::{EQUALITY_AXIOMS, PForm, PTerm, Role, Statement};
 use rustc_hash::FxHashMap;
@@ -155,7 +155,7 @@ impl Settings {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// An axiom that εpic adds itself (equality, higher-order encoding),
-    /// or the schema of an epsilon type of the input: always kept, as the
+    /// or the schema of an epsilon term of the input: always kept, as the
     /// problem needs it.
     Own,
     /// A conjecture or negated conjecture: where the selection starts.
@@ -183,7 +183,7 @@ impl Symbols {
         let mut me = Symbols::default();
         let mut ids = FxHashMap::default();
         for s in statements {
-            let own = [EQUALITY_AXIOMS, DEFINITIONS, EXTENSIONALITY, TEMPLATES, EPSILON_TYPES];
+            let own = [EQUALITY_AXIOMS, DEFINITIONS, EXTENSIONALITY, TEMPLATES, EPSILON_TERMS];
             let kind = if own.contains(&&*s.file) {
                 Kind::Own
             } else if matches!(s.role, Role::Conjecture | Role::NegatedConjecture) {

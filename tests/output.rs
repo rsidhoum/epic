@@ -116,24 +116,28 @@ fn translation() {
     }
 }
 
-/// The schema of the type of an epsilon term of the input is no formula of
-/// the problem: a proof has it as a critical formula, and its leaves are
-/// the formulas of the file. --print-translation shows the schemas so.
+/// The schema of an epsilon term of the input is no formula of the
+/// problem: a proof has it as a critical formula, and its leaves are the
+/// formulas of the file. --print-translation shows the schemas so.
 #[test]
-fn schemas_of_epsilon_types() {
+fn schemas_of_epsilon_terms() {
     let out = run(&["-s", "eres", "-v"], "eps-schema.p");
     assert!(out.starts_with("% features:") && out.contains("\n% SZS status Unsatisfiable for eps-schema\n"));
     assert_eq!(out.lines().filter(|l| l.contains(",file(")).count(), 2, "{out}");
-    assert!(!out.contains("epic_epsilon_type"), "{out}");
+    assert!(!out.contains("epic_epsilon_schema"), "{out}");
     // of d = eps1 = eps x. p(x), at the epsilon term of the variable Y
     assert!(out.contains(",plain,(p(eps3(eps1)) => p(eps1)),inference(critical_instance,"), "{out}");
     assert!(out.contains("% The refutation uses 2 of the 2 input formulas and 2 of the 3 critical"), "{out}");
-    assert!(out.contains("% inputs: kept 4 of 4, levels 1, goals 0, schemas of epsilon types 2\n"), "{out}");
+    assert!(out.contains("% inputs: kept 4 of 4, levels 1, goals 0, schemas of epsilon terms 2\n"), "{out}");
     let out = run(&["--print-translation"], "eps-schema.p");
     assert_eq!(out.lines().filter(|l| l.contains(",file(")).count(), 2, "{out}");
     assert_eq!(out.lines().filter(|l| l.contains("inference(critical_instance,")).count(), 2, "{out}");
+    // a schema that is too large to translate: none at all
+    let out = run(&["-s", "eres", "-v"], "eps-variables.p");
+    assert!(out.contains("\n% SZS status Theorem for eps-variables\n"), "{out}");
+    assert!(out.contains("goals 1, schemas of epsilon terms too large\n"), "{out}");
     // no schema without epsilon terms in the input
-    assert!(!run(&["-s", "eres", "-v"], "drinker.p").contains("schemas of epsilon types"));
+    assert!(!run(&["-s", "eres", "-v"], "drinker.p").contains("schemas of epsilon terms"));
 }
 
 /// --print-clauses prints the clauses that eres starts from, and stops;

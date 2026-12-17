@@ -611,10 +611,10 @@ named-clauses.p              Theorem
 epr.p                        <none>               --print-clauses
 named-clauses.p              <none>               --print-clauses
 eps-critical.p               <none>               --print-clauses
-# epsilon terms written in the input: the searches read the schemas of
-# their types with the formulas (-v: schemas of epsilon types 2), and a
-# proof has them as critical formulas (tests/output.rs); eres and unit
-# read the terms as function terms
+# epsilon terms written in the input: the searches read their schemas
+# with the formulas (-v: schemas of epsilon terms 2), and a proof has
+# them as critical formulas (tests/output.rs); eres and unit read the
+# terms as function terms
 eps-schema.p                 Unsatisfiable
 eps-schema.p                 Unsatisfiable        --strategies eres
 eps-schema.p                 Unsatisfiable        --strategies unit
@@ -636,8 +636,8 @@ eps-nested-schema.p          GaveUp               --strategies unit
 eps-shadow.p                 Theorem
 eps-shadow.p                 Theorem              --strategies eres
 eps-shadow.p                 Theorem              --strategies unit
-# a quantifier in the body of a term is an epsilon term of the body, whose
-# type has a schema too; around a nested term; not a theorem
+# a quantifier in the body of a term is an epsilon term of the body, with
+# a schema too; around a nested term; not a theorem
 eps-quantifier-body.p        Theorem
 eps-quantifier-body.p        Theorem              --strategies eres
 eps-quantifier-body.p        Theorem              --strategies unit
@@ -650,3 +650,12 @@ eps-quantifier-body-other.p  GaveUp               --strategies eres
 eps-quantifier-type.p        Theorem
 eps-quantifier-type.p        Theorem              --strategies eres
 eps-quantifier-type.p        Theorem              --strategies unit
+# a closed term with many parameters: its schema has one quantifier (a
+# schema with a variable per parameter could not be translated)
+eps-parameters.p             Unsatisfiable
+eps-parameters.p             Unsatisfiable        --strategies eres
+eps-parameters.p             Unsatisfiable        --strategies unit
+# a term with five variables: its schema is too large, the problem is
+# read without schemas (tests/output.rs)
+eps-variables.p              Theorem
+eps-variables.p              Theorem              --strategies eres
