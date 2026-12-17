@@ -183,6 +183,43 @@ independently checked. Only the SAT solver of the search vouches for
 such a status. With `--no-proof` and without `-v`, nothing shows it; a
 `--soft-time` below the limit leaves the check its time.
 
+## Waiting clauses
+
+`eres` simplifies a new clause with the active clauses only, when it is
+derived: an active clause that subsumes it deletes it, and an active
+unit clause deletes the literals it contradicts (unit deletion). A
+clause that waits is looked at again once, when it is picked: for
+subsumption, and on problems with equality for rewriting and unit
+deletion. So without equality a unit clause that becomes active after a
+clause was derived does not shorten it, and a unit clause that waits
+simplifies nothing. These settings of `eres` let unit clauses do more:
+
+| Setting | |
+|---|---|
+| `udel` | unit deletion of the given clause: when a clause is picked, the literals that active unit clauses delete go, and the shorter clause waits in its place, with its new weight (always so with equality) |
+| `kdel` | unit deletion of a new clause by the unit clauses that wait too |
+| `contractN` | every N given clauses, one pass over the waiting clauses with the unit clauses given since the last pass: a clause that one of them subsumes is deleted, and a clause with a literal that one of them deletes is derived again without it |
+
+A shorter clause is derived as any other: from the premises of the
+clause it replaces and the unit clauses used, with its own
+justification. A waiting unit clause that `kdel` uses gets its
+justification then, as if it were given, and is never dropped by
+`keepN`. A clause deleted needs none.
+
+With `contractN` a waiting clause that a unit clause subsumes no longer
+takes a turn of its queue only to be deleted when picked, and a
+shortened clause moves forward in the queues by weight. A pass reads
+every literal that waits, so N should not be small on problems that keep
+hundreds of thousands of clauses. There is no pass while the input
+clauses are given first; with `wait` they are waiting clauses as the
+others.
+
+What to expect: on the problems tried, clauses seldom wait while a unit
+clause that would shorten them becomes active, and waiting unit clauses
+seldom match a literal of a new clause. `udel` mostly shortens input
+clauses: an input clause needs no justification, and the clause derived
+in its place does.
+
 ## Hints
 
 `--hints FILE` reads formulas (FOF or CNF) that the search may aim at,
@@ -268,6 +305,10 @@ eres:q=1age/2w@lv0/2w@-lv0       the goal level and the others in turn
 eres:act2000:lrs                 at most 2000 given clauses; what they cannot
                                  reach is dropped early
 eres:keep200000                  at most 200 000 waiting clauses
+eres:udel:kdel                   unit deletion at the pick, and by the
+                                 unit clauses that wait
+eres:udel:contract100            a pass over the waiting clauses every
+                                 100 given clauses
 unit:w32:deepen                  facts of at most 32 symbols, then 64, ...
 eres:seed7:q=1age/4rnd           a random order, the same for seed 7
 eres:idx=fv                      long clauses find their subsumers by
@@ -276,4 +317,6 @@ eres:idx=fv                      long clauses find their subsumers by
 
 `-v` prints the counters of the search: `given`, `kept`, and those of
 the settings (`unqueued`, `unsupported`, `limited`, `pruned`, `hinted`,
-`hints_met`, `deepened`).
+`hints_met`, `deepened`; `given_cut` for `udel`, `kept_deleted` and
+`kept_made` for `kdel`, `contract_passes`, `contract_subsumed` and
+`contract_cut` for `contractN`).

@@ -10,7 +10,9 @@ what a proof is: whatever they find reaches the proof as critical
 formulas, checked as any other.
 
 Settings follow the name of the search, separated by colons:
-`epic -s eres:avatar FILE`. `epic --help` lists them all.
+`epic -s eres:avatar FILE`. `epic --help` lists them all. The last
+section is about the converse, a setting of `fifo` and `cost`: `eres`
+in the SAT problem of their search.
 
 | Setting | |
 |---|---|
@@ -104,6 +106,59 @@ them, and the clauses that depend on one of these are in the class
 clauses of an unsatisfiable core: `eres:avatar:avsoft:q=1age/4core.w`
 gives them first.
 
+## `eres` in the SAT problem of `fifo` and `cost`
+
+`fifo` and `cost` (instance generation) keep one SAT problem for the
+whole search: each round solves it, and its model says which instances
+to make next. With `fifo:resN` or `cost:resN`, `eres` runs in turn with
+that search, on its SAT problem, as iProver combines instantiation and
+resolution (`--comb_mode`, with `--res_to_prop_solver active`):
+
+1. instance generation makes one round;
+2. `eres` gives N clauses, and their critical formulas go to the SAT
+   problem, with the variables of each clause at one constant, as for
+   `satcheckN`;
+3. the next round solves the SAT problem with them.
+
+So the models that guide the instances also satisfy what resolution
+has derived, at that constant, and the SAT solver may refute the
+critical formulas of both searches together when those of neither are
+enough. If `eres` derives the empty clause, its critical formulas go to
+the SAT problem too, and the next round finds it unsatisfiable. If
+`eres` runs out of clauses, instance generation goes on alone; once it
+has nothing left to do, it makes a round again only when a turn of
+`eres` has added something. The search gives up when both have stopped.
+
+The `eres` of `resN` is the default one: no setting of `eres` applies to
+it (with `axioms`, both take equality by its axioms). A turn is counted
+in given clauses and not in time, so the search is the same on a fast
+and on a slow machine. Instance generation does not take the epsilon
+terms of the clauses of `eres` as terms to instantiate: the critical
+formulas of `eres` only constrain the models. `gt=` does not go with
+`resN`, since `eres` sets the variables to the first constant. A
+higher-order problem gets `fifo` or `cost` alone.
+
+The proof is the refutation of that one SAT problem, checked whole as
+any other; its critical formulas may come from both searches. Without a
+printed proof (`--no-proof`) no core is taken first, and the check
+covers every critical formula of both searches, those of all the given
+clauses of `eres` among them: it takes longer than for either search
+alone.
+
+In `examples/res.p`, four pigeons do not fit three holes, and the first
+pigeon needs a hole only if `a => a` is a theorem by condensed
+detachment. `eres` alone gives 158 clauses, `fifo` alone makes 3678
+instances in 10 rounds. With `fifo:res10` the SAT problem is
+unsatisfiable in round 4, after 31 instances and 30 given clauses: the
+theorem comes from the clauses of `eres`, the holes of the pigeons from
+the instances.
+
+What to expect: a problem that `eres` refutes is refuted, later than by
+`eres` alone, since the critical formulas of every given clause are in
+the SAT problem and in the check. Where instance generation closes the
+proof, the clauses of `eres` may save it rounds (TPTP's SYN440-1: 32
+rounds for 42, with `fifo:res100`), or only cost the time of `eres`.
+
 ## Examples
 
 ```
@@ -114,11 +169,14 @@ eres:avatar                  splitting
 eres:avatar:avsoft           splitting that keeps its choices
 eres:avatar:avsoft:q=1age/4core.w@neg/4core.w@-neg
                              the default queues, the class core first
+fifo:res100                  fifo, and eres for 100 given clauses
+                             between two of its rounds
 ```
 
 ```
 epic -v -s eres:avatar examples/avatar.p
 epic -v -s eres:gs examples/global.p
+epic -v -s fifo:res10 examples/res.p
 ```
 
 `-v` prints the counters of the search: `sat_checks` (`satcheck`);
@@ -129,4 +187,8 @@ parts), `models` (calls of the second solver), `retracted` (clauses
 deleted with their parts), `split_core` (clauses of the second solver
 that its refutation uses) (`avatar`); `soft` (calls under the parts
 chosen before), `soft_failed` (those that failed) and `core_kept`
-(clauses kept in the class `core`) (`avsoft`).
+(clauses kept in the class `core`) (`avsoft`). With `resN` the counters
+of `eres` follow those of the search, and then `turns` (turns of `eres`
+that ended), `adopted` (its critical formulas and equality lemmas new
+to the SAT problem), `taken` (those that instance generation then made
+itself) and `refuted` (its empty clauses).
