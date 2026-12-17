@@ -11,6 +11,8 @@
 //!   `t = t` is dropped.
 //! - With `irw`, an inequation `s != t` of a clause, `s > t`, rewrites `s`
 //!   to `t` in the other literals.
+//! - With `fsd`, an active clause `l = r | C` rewrites `l` to `r` in a
+//!   clause that contains `C`, at the values that put it there (`fsd`).
 //!
 //! A clause still records only its premises at the values of their
 //! variables: at its epsilon terms it follows from them in logic with

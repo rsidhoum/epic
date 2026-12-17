@@ -555,6 +555,7 @@ mod tests {
             "eres:ac",
             "eres:etr:ac",
             "eres:irw",
+            "eres:fsd:irw",
             "eres:lam:noext",
             "eres:sine",
             "eres:sine15",

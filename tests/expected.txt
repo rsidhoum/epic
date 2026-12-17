@@ -151,6 +151,11 @@ group.p                      Unsatisfiable        --strategies eres:etr
 # in its other literal (eres:irw on irw.p, -v: inner_rewritten 1)
 irw.p                        Unsatisfiable        --strategies eres:irw
 group.p                      Unsatisfiable        --strategies eres:irw
+# subsumption demodulation: c1 of fsd.p, ~q(X) | f(X) = g(X), rewrites
+# g to f in a resolvent and in a given clause that have ~q (eres:fsd, -v:
+# fsd 2)
+fsd.p                        Unsatisfiable        --strategies eres:fsd
+group.p                      Unsatisfiable        --strategies eres:fsd
 # Horn rules that must compose, and a definition rewritten away
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7
 principia.p                  Unsatisfiable

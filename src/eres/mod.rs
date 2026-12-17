@@ -108,6 +108,7 @@ mod beta;
 mod elim;
 mod equality;
 mod flr;
+mod fsd;
 mod given;
 mod global;
 mod hints;
@@ -383,6 +384,9 @@ struct Stats {
     pub deep_tautologies: usize,
     /// Literals rewritten by an inequation of their clause (`irw`).
     pub inner_rewritten: usize,
+    /// Subsumption demodulations (`fsd`): new or given clauses with a
+    /// literal rewritten by an active clause with an equation.
+    pub fsd: usize,
 }
 
 /// The settings of `eres`, for the usage text.
@@ -515,6 +519,14 @@ eres:irw    with native equality, inner rewriting:
             greater than t, rewrites s to t in the
             other literals, as Vampire's inner
             rewriting
+eres:fsd    with native equality, subsumption
+            demodulation: an active clause l = r | C
+            whose C lies in a new or given clause at
+            some values rewrites l to r, at those
+            values, in another literal of it, as
+            Vampire's forward subsumption
+            demodulation (not in higher-order
+            problems)
 eres:fsr    subsumption resolution: a literal of a
             new clause goes when an active clause
             resolves it away
@@ -645,6 +657,10 @@ pub struct Options {
     /// With native equality, an inequation `s != t` of a clause, `s > t`,
     /// rewrites `s` to `t` in its other literals (`irw`).
     pub irw: bool,
+    /// With native equality, an active clause `l = r | C` rewrites `l` to
+    /// `r` in a clause that contains `C`, at the values that put it
+    /// there: subsumption demodulation (`fsd`).
+    pub fsd: bool,
     /// Make lambda terms in the search (`abstraction`).
     pub pattern: bool,
     /// Of every nine clauses given, this many (1 if not set) are the
@@ -784,6 +800,7 @@ impl Default for Options {
             ac: false,
             etr: false,
             irw: false,
+            fsd: false,
             pattern: false,
             age: None,
             depth: false,
@@ -859,6 +876,7 @@ impl Options {
             ("ac", None) => self.ac = true,
             ("etr", None) => self.etr = true,
             ("irw", None) => self.irw = true,
+            ("fsd", None) => self.fsd = true,
             ("wait", None) => self.wait = true,
             ("lvage", None) => self.lvage = true,
             ("seed", Some(n)) => self.seed = n,
@@ -935,6 +953,7 @@ impl Options {
             (self.ac, "ac"),
             (self.etr, "etr"),
             (self.irw, "irw"),
+            (self.fsd, "fsd"),
             (self.pattern, "pattern"),
             (self.fsr, "fsr"),
             (self.cond, "cond"),
@@ -1106,6 +1125,13 @@ pub struct Eres {
     flr_ruled: FxHashSet<u32>,
     flr_rules: Vec<(u32, u8)>,
     flr_index: FxHashMap<(SymId, bool), DTree>,
+    /// With `fsd`, the active clauses of two literals or more with a
+    /// positive equation, once per such equation (slots into `fsd_slots`:
+    /// clause, literal), each under another of its literals; and how many
+    /// subsumption demodulations made the clause that `derive` has now.
+    fsd_by: FxHashMap<(SymId, bool), DTree>,
+    fsd_slots: Vec<(u32, u32)>,
+    fsd_chain: u32,
     /// With `satcheck`, the pairs of the clauses given since the last
     /// check, at `bot`.
     sat_pending: Vec<Pair>,
@@ -1470,6 +1496,9 @@ impl Eres {
             flr_ruled: FxHashSet::default(),
             flr_rules: Vec::new(),
             flr_index: FxHashMap::default(),
+            fsd_by: FxHashMap::default(),
+            fsd_slots: Vec::new(),
+            fsd_chain: 0,
             sat_pending: Vec::new(),
             ground: None,
             avatar: (opts.avatar && !using.native && using.higher.is_none())
@@ -1804,6 +1833,9 @@ impl Eres {
         if self.opts.flr && self.beta.is_none() && self.rewrite_given(st, g) {
             return;
         }
+        if self.opts.fsd && self.demodulate_given(st, g) {
+            return;
+        }
         // forward subsumption of the given clause by the active ones: new
         // clauses were only tested against those active at the time
         let c = &self.clauses[g as usize];
@@ -1823,6 +1855,9 @@ impl Eres {
             return;
         }
         self.index_subsumer(st, g);
+        if self.opts.fsd {
+            self.index_demodulator(st, g);
+        }
         let t0 = Instant::now();
         self.make(st, g);
         self.stats.us_make += t0.elapsed().as_micros() as u64;
@@ -2190,6 +2225,21 @@ impl Eres {
                 n = renumber(st, &mut lits, &mut pv);
             }
             self.stats.us_subsume += t0.elapsed().as_micros() as u64;
+        }
+        // subsumption demodulation: an active clause `l = r | C` whose `C`
+        // lies in the clause at some values rewrites `l` to `r` there in
+        // another literal, and is a premise; the rewritten clause is
+        // simplified in its turn
+        if self.opts.fsd
+            && self.fsd_chain < fsd::FSD_CHAIN
+            && let Some((new, m)) = self.subsumption_demodulated(st, &lits, under)
+        {
+            self.stats.fsd += 1;
+            pv.push(m);
+            self.fsd_chain += 1;
+            self.derive(st, new, pv, n);
+            self.fsd_chain -= 1;
+            return;
         }
         // global subsumption: the literals that the made clauses, variables
         // read as constants, show unnecessary go, and the clauses used are
