@@ -553,6 +553,14 @@ eres:orphans
             when bs, bsr or rewriting deletes an
             active clause, the waiting clauses
             inferred from it go too
+eres:idx=fv a new clause of more than six literals
+            looks for the active clauses that
+            subsume it in a trie of feature
+            vectors (literal counts by predicate
+            and sign, symbol counts), not in a
+            tree by one literal. The same search:
+            faster with many predicates, slower
+            with few (default idx=trees)
 eres:nmN    name the subformulas of more than N
             clauses in every input (else only in
             inputs of more than 256 clauses, N 16);
@@ -732,6 +740,10 @@ pub struct Options {
     /// Orphan deletion: when backward simplification deletes an active
     /// clause, the waiting clauses inferred from it go too.
     pub orphans: bool,
+    /// Forward subsumption of a new clause of more than six literals asks
+    /// a feature vector index (`idx=fv`), in place of the tree by one
+    /// literal: the same answers, other work.
+    pub fv: bool,
     /// Name the subformulas of more than this many clauses in every input
     /// (`nmN`), as Vampire's `naming`; without it, only the inputs of more
     /// than `MAX_CLAUSES` clauses are named, at `NAME_ABOVE`.
@@ -830,6 +842,7 @@ impl Default for Options {
             bs: false,
             bsr: false,
             orphans: false,
+            fv: false,
             naming: None,
             pure: false,
             bce: false,
@@ -864,6 +877,14 @@ impl Options {
         if let Some(mode) = s.strip_prefix("lcm=") {
             let Some(&(m, _)) = order::LITERALS.iter().find(|x| x.1 == mode) else { return false };
             self.literals = m;
+            return true;
+        }
+        if let Some(index) = s.strip_prefix("idx=") {
+            self.fv = match index {
+                "trees" => false,
+                "fv" => true,
+                _ => return false,
+            };
             return true;
         }
         let (name, n) = crate::strategy::setting(s);
@@ -986,6 +1007,7 @@ impl Options {
             (self.probe, "probe"),
             (self.avatar, "avatar"),
             (self.avsoft, "avsoft"),
+            (self.fv, "idx=fv"),
         ];
         out.extend(flags.iter().filter(|f| f.0).map(|f| f.1.to_string()));
         let numbers =
@@ -1059,6 +1081,9 @@ pub struct Eres {
     sub1: FxHashMap<(SymId, bool), PDTree>,
     sub2: FxHashMap<(SymId, bool, SymId, bool), PDTree>,
     subs: FxHashMap<(SymId, bool, SymId, bool), PDTree>,
+    /// With `idx=fv`, every active clause by its features, for long new
+    /// clauses, in place of `by_lit`.
+    fv_index: Option<subsume::FvIndex>,
     pbuf: Vec<TermId>,
     /// How many literals of each predicate and sign new clauses had.
     queries: FxHashMap<(SymId, bool), u64>,
@@ -1467,6 +1492,7 @@ impl Eres {
             subs: FxHashMap::default(),
             sub1: FxHashMap::default(),
             sub2: FxHashMap::default(),
+            fv_index: None,
             pbuf: Vec::new(),
             queries: FxHashMap::default(),
             units: FxHashMap::default(),
@@ -1541,6 +1567,11 @@ impl Eres {
         (me.stats.names, me.stats.shared_names) = (set.names, set.shared_names);
         if let (true, Some(eq)) = (opts.ac, me.eq_pred()) {
             me.ac = Ac::of_inputs(st, eq, me.clauses.iter().map(|c| &c.lits[..]));
+        }
+        // with `idx=fv`, its features, from the input clauses, before the
+        // preprocessing below indexes any clause
+        if opts.fv {
+            me.fv_index = Some(subsume::FvIndex::new(st, &me.clauses));
         }
         if opts.pure || opts.bce || opts.semf {
             me.prune(st, &fixed);

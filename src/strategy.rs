@@ -556,6 +556,7 @@ mod tests {
             "eres:etr:ac",
             "eres:irw",
             "eres:fsd:irw",
+            "eres:nosel:idx=fv",
             "eres:lam:noext",
             "eres:sine",
             "eres:sine15",
@@ -685,6 +686,7 @@ mod tests {
             "unit:ord=auto:prec=arity"
         );
         assert_eq!(Strategy::parse("eres:lcm=standard").unwrap().canonical(), "eres");
+        assert_eq!(Strategy::parse("eres:idx=trees").unwrap().canonical(), "eres");
         assert!(Strategy::parse("eres:kwc65536:kwe65536").is_some());
         for bad in [
             "eres:prec=",
@@ -695,6 +697,8 @@ mod tests {
             "eres:kwc65537",
             "eres:kwe65537",
             "eres:lcm=",
+            "eres:idx=",
+            "eres:idx=ct",
             "unit:lcm=predicate",
         ] {
             assert_eq!(Strategy::parse(bad), None, "{bad}");

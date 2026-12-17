@@ -15,6 +15,13 @@
 //! a unit or two-literal clause can subsume it, and the trees hold them
 //! all.
 //!
+//! With `idx=fv`, a new clause of more than `PAIR_MAX` literals asks a
+//! feature vector index instead of that tree by one literal (`FvIndex`):
+//! the active clauses whose literal counts by predicate and sign and
+//! symbol counts are at most its own, in one walk of a trie. Either way
+//! every active clause that subsumes the new clause is tested, so the
+//! answer, and the search, are the same.
+//!
 //! Also subsumption resolution (`fsr`), with the same matcher, and
 //! condensation (`cond`), a clause subsumed by an instance of itself.
 //! Backward subsumption (`bs`) deletes the active clauses that a clause
@@ -22,7 +29,9 @@
 //! (`bsr`) cuts a literal from them; the waiting ones stay, unindexed.
 
 use super::*;
+use crate::index::fvtree::FvTree;
 use crate::rewrite::{Premise, tidy};
+use crate::store::TermNode;
 use crate::subsume::undo;
 use std::cmp::Reverse;
 
@@ -42,11 +51,165 @@ const PAIR_MAX: usize = 6;
 /// literal has the literals it matches, takes more than this many matches.
 const HARD: usize = 1000;
 
+/// The most features of `idx=fv`. A constant of speed only: any set of
+/// features gives the same answers.
+const FV_MAX: usize = 1024;
+
+/// The full test never finds a clause of more literals subsumed
+/// (`literal_matches`), so the index of `idx=fv` leaves such clauses out.
+const FV_LITS: usize = 64;
+
+/// No feature (`FvIndex`).
+const NO: u16 = u16::MAX;
+
+/// The feature vector index of `idx=fv`: the active clauses by their
+/// features, and the buffers of a query. The features are chosen from the
+/// input clauses, before anything is indexed: one per predicate and sign,
+/// the literals of that predicate and sign, then one per symbol that heads
+/// a term (epsilon symbols too), its occurrences; each group rarest first
+/// (in the fewest input clauses), so that the trie branches on rare
+/// features near its root; at most `FV_MAX` in all. If `D` subsumes `C`,
+/// no feature of `D` is above that of `C`: the literals of `D` go to
+/// distinct literals of `C` of the same predicate and sign, and a
+/// substitution only adds symbols. A predicate or symbol made later (a
+/// name, `bot`) is no feature, which keeps that true. The number of
+/// literals is no feature: a walk would visit every length below the
+/// query's, and the prefilters see it (`may_subsume`).
+pub(super) struct FvIndex {
+    /// By predicate: the features of its negative and positive literals.
+    pred: Vec<[u16; 2]>,
+    /// By symbol: the feature of its occurrences.
+    sym: Vec<u16>,
+    tree: FvTree,
+    /// The features of one clause: dense (one per feature, all 0 between
+    /// clauses), those not 0 (increasing), and sparse, as the trie keeps
+    /// them.
+    q: Vec<u8>,
+    nz: Vec<u16>,
+    sparse: Vec<(u16, u8)>,
+}
+
+impl FvIndex {
+    /// The index, empty, with its features chosen from the clauses `input`.
+    pub(super) fn new(st: &Store, input: &[Clause]) -> Self {
+        fn heads(st: &Store, t: TermId, out: &mut Vec<(SymId, u8)>) {
+            if let TermNode::App(f, args) = &st.terms[t as usize].node {
+                out.push((*f, 2));
+                for &a in args.iter() {
+                    heads(st, a, out);
+                }
+            }
+        }
+        // per predicate and sign, and per symbol: in how many clauses
+        let n = st.syms.len();
+        let (mut preds, mut syms) = (vec![[0u32; 2]; n], vec![0u32; n]);
+        let mut keys = Vec::new();
+        for x in input {
+            keys.clear();
+            for &(a, s) in x.lits.iter() {
+                let info = &st.atoms[a as usize];
+                keys.push((info.pred, s as u8));
+                for &t in info.args.iter() {
+                    heads(st, t, &mut keys);
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            for &(f, k) in &keys {
+                match k {
+                    2 => syms[f as usize] += 1,
+                    s => preds[f as usize][s as usize] += 1,
+                }
+            }
+        }
+        let mut order: Vec<(u32, u32, usize)> = Vec::new();
+        for (p, c) in preds.iter().enumerate() {
+            order.extend((0..2).filter(|&s| c[s] > 0).map(|s| (c[s], p as u32, s)));
+        }
+        order.sort_unstable();
+        let start = order.len();
+        order.extend(syms.iter().enumerate().filter(|e| *e.1 > 0).map(|(f, &c)| (c, f as u32, 2)));
+        order[start..].sort_unstable();
+        let (mut pred, mut sym) = (vec![[NO; 2]; n], vec![NO; n]);
+        for (g, &(_, f, k)) in order.iter().take(FV_MAX).enumerate() {
+            match k {
+                2 => sym[f as usize] = g as u16,
+                s => pred[f as usize][s] = g as u16,
+            }
+        }
+        let features = order.len().min(FV_MAX);
+        FvIndex { pred, sym, tree: FvTree::new(), q: vec![0; features], nz: Vec::new(), sparse: Vec::new() }
+    }
+
+    /// Empties the trie (the features stay).
+    pub(super) fn clear(&mut self) {
+        self.tree.clear();
+    }
+
+    /// The features of the literals `lits` into `q` and `nz`.
+    fn fill(&mut self, st: &Store, lits: &[Lit]) {
+        fn bump(q: &mut [u8], nz: &mut Vec<u16>, g: u16) {
+            if q[g as usize] == 0 {
+                nz.push(g);
+            }
+            q[g as usize] = q[g as usize].saturating_add(1);
+        }
+        fn term(st: &Store, sym: &[u16], t: TermId, q: &mut [u8], nz: &mut Vec<u16>) {
+            if let TermNode::App(f, args) = &st.terms[t as usize].node {
+                if let Some(&g) = sym.get(*f as usize)
+                    && g != NO
+                {
+                    bump(q, nz, g);
+                }
+                for &a in args.iter() {
+                    term(st, sym, a, q, nz);
+                }
+            }
+        }
+        let (q, nz) = (&mut self.q, &mut self.nz);
+        for &(a, s) in lits {
+            let info = &st.atoms[a as usize];
+            if let Some(p) = self.pred.get(info.pred as usize)
+                && p[s as usize] != NO
+            {
+                bump(q, nz, p[s as usize]);
+            }
+            for &t in info.args.iter() {
+                term(st, &self.sym, t, q, nz);
+            }
+        }
+        nz.sort_unstable();
+    }
+
+    /// Sets `q` and `nz` back to 0 after a clause.
+    fn clean(&mut self) {
+        for &g in &self.nz {
+            self.q[g as usize] = 0;
+        }
+        self.nz.clear();
+    }
+
+    /// Indexes clause `c`, of literals `lits`.
+    fn insert(&mut self, st: &Store, lits: &[Lit], c: u32) {
+        self.fill(st, lits);
+        self.sparse.clear();
+        self.sparse.extend(self.nz.iter().map(|&g| (g, self.q[g as usize])));
+        self.clean();
+        self.tree.insert(&self.sparse, c);
+    }
+}
+
 impl Eres {
     /// Indexes clause `c` for forward subsumption of new clauses: in
-    /// `by_lit`, and in `sub1`, `sub2` or `subs`.
+    /// `by_lit`, and in `sub1`, `sub2` or `subs`; with `idx=fv`, also in
+    /// the feature vector index.
     pub(super) fn index_subsumer(&mut self, st: &Store, c: u32) {
         let (id, lits) = (c, self.clauses[c as usize].lits.clone());
+        if let Some(x) = &mut self.fv_index
+            && lits.len() <= FV_LITS
+        {
+            x.insert(st, &lits, id);
+        }
         let mut by: Vec<Lit> = lits.to_vec();
         by.sort_by_key(|&(a, s)| {
             let q = self.queries.get(&(st.atoms[a as usize].pred, s)).copied().unwrap_or(0);
@@ -109,6 +272,8 @@ impl Eres {
             || if lits.len() <= PAIR_MAX {
                 self.subsumed_short(st, lits, under)
                     || lits.len() >= 3 && self.subsumed_by_pairs(st, lits, weight, mask, fv, under)
+            } else if self.fv_index.is_some() {
+                self.subsumed_by_fv(st, lits, weight, mask, fv, under)
             } else {
                 self.subsumed_by_lit(st, lits, weight, mask, fv, under)
             }
@@ -204,6 +369,53 @@ impl Eres {
                     return true;
                 }
             }
+        }
+        false
+    }
+
+    /// Is `lits` (weight `weight`, mask `mask`, features `fv`) subsumed by an
+    /// active clause, one that the feature vector index (`idx=fv`) holds
+    /// with no feature above that of `lits`? Each is tested once (after
+    /// `subsumed_recent`). Like `subsumed_by_lit`, it sees the unit clauses
+    /// and two-literal clauses too, through the same full test.
+    fn subsumed_by_fv(
+        &mut self,
+        st: &Store,
+        lits: &[Lit],
+        weight: u32,
+        mask: u64,
+        fv: &[u8; 32],
+        under: Option<&[u32]>,
+    ) -> bool {
+        let Some(x) = &mut self.fv_index else { return false };
+        if lits.len() > FV_LITS {
+            return false;
+        }
+        x.fill(st, lits);
+        let (stamp, round, clauses) = (&mut self.stamp, self.round, &self.clauses);
+        let (mbind, mtrail, mcands, stats) =
+            (&mut self.mbind, &mut self.mtrail, &mut self.mcands, &mut self.stats);
+        let mut hit = NONE;
+        x.tree.any_leq(&x.q, &x.nz, &mut |d| {
+            stats.sub_cands += 1;
+            if stamp[d as usize] == round {
+                return false;
+            }
+            stamp[d as usize] = round;
+            let dc = &clauses[d as usize];
+            if !may_subsume(dc, lits.len(), weight, mask, fv) || !usable(dc, under) {
+                return false;
+            }
+            if subsumes_ordered(st, dc, lits, mbind, mtrail, mcands, stats) {
+                hit = d;
+                return true;
+            }
+            false
+        });
+        x.clean();
+        if hit != NONE {
+            self.note_subsumer(hit);
+            return true;
         }
         false
     }

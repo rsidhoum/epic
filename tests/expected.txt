@@ -80,6 +80,7 @@ condense.p                   Unsatisfiable        --strategies eres:cond
 backsub.p                    Unsatisfiable        --strategies eres:bs
 backcut.p                    Unsatisfiable        --strategies eres:bsr
 orphans.p                    Unsatisfiable        --strategies eres:bsr:orphans
+fv.p                         Unsatisfiable        --strategies eres:idx=fv
 satcheck.p                   Unsatisfiable        --strategies eres:satcheck1
 global.p                     Unsatisfiable        --strategies eres:gs
 global.p                     Unsatisfiable        --strategies eres:gsi

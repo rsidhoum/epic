@@ -106,6 +106,9 @@ impl Eres {
         self.sub1.clear();
         self.sub2.clear();
         self.subs.clear();
+        if let Some(x) = &mut self.fv_index {
+            x.clear();
+        }
         self.units.clear();
         self.back.clear();
         self.recent.clear();
