@@ -668,6 +668,8 @@ mod tests {
             "eres:split",
             "eres:nosel:split:nm4:prep",
             "eres:tgt",
+            "eres:ins10",
+            "eres:tgt:ins3",
             "herbrand",
             "herbrand:i50",
             "herbrand:nodw@2",

@@ -170,6 +170,16 @@ tgt.p                        Unsatisfiable        --strategies eres:tgt:lpo:prec
 tgt.p                        Unsatisfiable        --strategies eres:tgt:axioms
 tgt.p                        Unsatisfiable        --strategies eres:tgt:sos
 ho-leibniz.p                 Theorem              --strategies eres:tgt
+# the closed side of three symbols of an inequation of the input named
+# alike (tests/output.rs checks the name in the proof); no side has four
+# symbols; a side that tgt names too; a side with an epsilon term; no
+# name without native equality, nor in a higher-order problem
+ins.p                        Unsatisfiable        --strategies eres:ins3
+ins.p                        Unsatisfiable        --strategies eres:ins4
+tgt.p                        Unsatisfiable        --strategies eres:tgt:ins3
+tgt-eps.p                    Theorem              --strategies eres:ins3
+ins.p                        Unsatisfiable        --strategies eres:ins3:axioms
+ho-leibniz.p                 Theorem              --strategies eres:ins3
 # Horn rules that must compose, and a definition rewritten away
 principia.p                  Unsatisfiable        --strategies eres:head:depth:a7
 principia.p                  Unsatisfiable

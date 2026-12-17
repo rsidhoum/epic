@@ -107,7 +107,8 @@
 //! hold, and clauses carry the names they depend on (`avatar`). On
 //! problems with equality, superposition and rewriting (`equality`); with
 //! `tgt`, the closed terms of the goal clauses are first named by epsilon
-//! terms, constants that they rewrite to (`names`).
+//! terms, constants that they rewrite to, and with `insN` the heavy closed
+//! sides of the inequations of the input clauses (`names`).
 
 mod abstraction;
 mod ac;
@@ -423,9 +424,9 @@ struct Stats {
     /// Subsumption demodulations (`fsd`): new or given clauses with a
     /// literal rewritten by an active clause with an equation.
     pub fsd: usize,
-    /// Closed terms named by epsilon terms (`tgt`), and those left without
-    /// a name: the order does not put them above it, or their unit is not
-    /// kept.
+    /// Closed terms named by epsilon terms (`tgt`, `insN`), and those left
+    /// without a name: the order does not put them above it, or their unit
+    /// is not kept.
     pub named: usize,
     pub unnamed: usize,
 }
@@ -575,6 +576,12 @@ eres:tgt    name the closed subterms of the goal
             gives t = e, which rewrites t to e, as
             Vampire's tgt=ground (with native
             equality, not in higher-order problems)
+eres:insN   name alike the closed sides of at least
+            N symbols (10 without N; not constants)
+            of the inequations of the input clauses:
+            s != t | C becomes s != e | C, and t is
+            rewritten apart, in t = e, as with
+            Vampire's inequality splitting
 eres:fsr    subsumption resolution: a literal of a
             new clause goes when an active clause
             resolves it away
@@ -732,6 +739,10 @@ pub struct Options {
     /// Name the closed subterms of the goal clauses by epsilon terms,
     /// which they rewrite to (`names`), as Twee's goal transformation.
     pub tgt: bool,
+    /// Name alike the closed sides of at least this many symbols of the
+    /// inequations of the input clauses (0: none), as Vampire's inequality
+    /// splitting does with new predicates.
+    pub ins: u32,
     /// Make lambda terms in the search (`abstraction`).
     pub pattern: bool,
     /// Of every nine clauses given, this many (1 if not set) are the
@@ -889,6 +900,7 @@ impl Default for Options {
             irw: false,
             fsd: false,
             tgt: false,
+            ins: 0,
             pattern: false,
             age: None,
             depth: false,
@@ -978,6 +990,8 @@ impl Options {
             ("irw", None) => self.irw = true,
             ("fsd", None) => self.fsd = true,
             ("tgt", None) => self.tgt = true,
+            ("ins", None) => self.ins = 10,
+            ("ins", Some(n)) if n > 0 => self.ins = n,
             ("wait", None) => self.wait = true,
             ("lvage", None) => self.lvage = true,
             ("seed", Some(n)) => self.seed = n,
@@ -1092,6 +1106,7 @@ impl Options {
             (self.keep, "keep"),
             (self.satcheck, "satcheck"),
             (self.contract, "contract"),
+            (self.ins, "ins"),
         ];
         out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
         out.extend(lrs_setting(self.lrs));
@@ -1693,10 +1708,10 @@ impl Eres {
                 me.ground = None;
             }
         }
-        // before the symbols of the goal clauses are read: the names are
-        // among them, as the terms they name
-        if opts.tgt && me.eq.is_some() && me.beta.is_none() && me.refuted.is_none() {
-            me.name_goal_terms(st);
+        // before the symbols of the goal clauses are read: the names of
+        // their terms are among them, as the terms they name
+        if (opts.tgt || opts.ins > 0) && me.eq.is_some() && me.beta.is_none() && me.refuted.is_none() {
+            me.name_closed_terms(st);
         }
         let goal = me.clauses.iter().filter(|c| c.goal && !c.dead).map(|c| &c.lits[..]);
         me.weigher = Weigher::new(opts.weights, goal_symbols(st, goal));

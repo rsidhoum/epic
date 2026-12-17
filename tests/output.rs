@@ -70,14 +70,15 @@ fn answers() {
 }
 
 /// With eres:tgt, the closed terms of the goal get names, epsilon terms
-/// `eps x. x = t` that are constants. A proof that uses a name has its
-/// choice axiom, `(? [X0] : X0 = t) => name = t` with `t` whole, which
+/// `eps x. x = t` that are constants; with eres:insN, the heavy closed
+/// sides of the inequations of the input. A proof that uses a name has
+/// its choice axiom, `(? [X0] : X0 = t) => name = t` with `t` whole, which
 /// introduces the name without arguments, and its critical formula at
 /// `t`. In tgt-eps.p a named term holds an epsilon term.
 #[test]
 fn names() {
-    let proof = |file: &str, named: usize| {
-        let out = run(&["-v", "-s", "eres:tgt"], file);
+    let proof = |file: &str, strategy: &str, named: usize| {
+        let out = run(&["-v", "-s", strategy], file);
         assert!(out.contains(&format!(" named: {named}, unnamed: 0 ")), "{out}");
         let mut found = 0;
         for line in out.lines() {
@@ -93,9 +94,15 @@ fn names() {
         assert!(found > 0, "{out}");
         out
     };
-    proof("tgt.p", 4);
-    let out = proof("tgt-eps.p", 3);
+    proof("tgt.p", "eres:tgt", 4);
+    let out = proof("tgt-eps.p", "eres:tgt", 3);
     assert!(out.lines().any(|l| l.contains(",definition,t0 = f(eps") && l.contains("(g(c)))")), "{out}");
+    // the side f(f(a)) of ins.p; in tgt.p the left side of the goal, once
+    // with tgt; in tgt-eps.p the left side, whole, with its epsilon term
+    proof("ins.p", "eres:ins3", 1);
+    proof("tgt.p", "eres:tgt:ins3", 4);
+    let out = proof("tgt-eps.p", "eres:ins3", 1);
+    assert!(out.lines().any(|l| l.contains(",definition,t0 = g(f(eps") && l.contains("(g(c))))")), "{out}");
 }
 
 /// With --proof-graph, the proof is also printed as a DOT graph, after
