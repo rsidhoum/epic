@@ -649,6 +649,7 @@ question-pair.p              Theorem              --strategies eres --answers
 question-shared.p            Theorem              --strategies eres --answers
 question-any.p               Theorem              --strategies eres --answers
 tgt-question.p               Theorem              --strategies eres:tgt --answers
+ins-question.p               Theorem              --strategies eres:ins3 --answers
 # --answers also answers an existential conjecture
 drinker.p                    Theorem              --answers
 # --answers: no answer when the axioms alone are contradictory, since they
@@ -663,6 +664,7 @@ cax-core.p                   ContradictoryAxioms  --strategies fifo --cax
 cax-core.p                   Theorem              --strategies fifo
 tgt-cax.p                    ContradictoryAxioms  --strategies eres:tgt --cax
 tgt-cax.p                    Theorem              --strategies eres:tgt
+tgt-cax.p                    ContradictoryAxioms  --strategies eres:ins2 --cax
 # --proof-graph: the proof, then the same as a DOT graph (tests/output.rs)
 drinker.p                    Theorem              --proof-graph
 # -v: the figures of the proof after the statistics (tests/output.rs)

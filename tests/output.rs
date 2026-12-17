@@ -36,6 +36,7 @@ fn answers() {
         ("question-shared.p", "eres", "[[eps1,eps0(eps1)]|_] for question-shared"),
         ("question-any.p", "eres", "[[X1]|_] for question-any"),
         ("tgt-question.p", "eres:tgt", "[[g(f(a))]|_] for tgt-question"),
+        ("ins-question.p", "eres:ins3", "[[h(f(f(a)))]|_] for ins-question"),
     ];
     for (file, strategy, want) in cases {
         let out = run(&["--answers", "-s", strategy], file);
@@ -45,10 +46,17 @@ fn answers() {
     // what the epsilon symbols of an answer stand for
     let out = run(&["--answers", "-s", "unit:neg", "--no-proof"], "question.p");
     assert!(out.contains("\n% eps2 = @+[X0] : ~ ~ p(X0)\n"), "{out}");
-    // a term that eres:tgt named is in the answer, not its name: no
-    // epsilon symbol to explain
-    let out = run(&["--answers", "-s", "eres:tgt", "--no-proof"], "tgt-question.p");
-    assert!(!out.contains("eps"), "{out}");
+    // a term that eres:tgt or eres:insN named is in the answer, not its
+    // name, which is in the witness of the proof: no epsilon symbol to
+    // explain
+    for (file, strategy, witness) in
+        [("tgt-question.p", "eres:tgt", "((p(g(eps"), ("ins-question.p", "eres:ins3", "(p(h(eps")]
+    {
+        let out = run(&["--answers", "-s", strategy], file);
+        assert!(out.contains(witness), "{file}:\n{out}");
+        let out = run(&["--answers", "-s", strategy, "--no-proof"], file);
+        assert!(!out.contains("eps"), "{file}:\n{out}");
+    }
     // the answer to the drinker's conjecture is anyone who does not drink,
     // whichever strategy proves it
     let out = run(&["--answers", "--no-proof"], "drinker.p");
