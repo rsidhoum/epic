@@ -23,6 +23,11 @@ pub struct Input {
     /// those of quantifiers of existential force (or of both forces, under
     /// an equivalence). A quantifier of universal force only instantiates.
     pub choice: Vec<u32>,
+    /// If the formula is the schema of an epsilon type of the input
+    /// (`crate::raw`): the (epsilon term, witness) whose critical formula
+    /// it is. It is then no assumption: a refutation has it as a critical
+    /// formula.
+    pub critical: Option<(TermId, TermId)>,
 }
 
 /// An input formula as clauses see it.
@@ -100,7 +105,9 @@ impl<'a> Translator<'a> {
                 // a raw epsilon term may need instances, and it stands for
                 // its type by the choice axiom
                 let e = self.st.epsilon(v, b?, true);
-                self.choice.extend(self.st.eps_type(e));
+                let k = self.st.eps_type(e).expect("an epsilon term");
+                self.st.types[k as usize].raw = true;
+                self.choice.push(k);
                 Ok(e)
             }
         }
@@ -416,7 +423,7 @@ fn translate_with(
             let form = tr.form(&closed, 1).map_err(|e| format!("{}: {}", s.name, e))?;
             debug_assert!(tr.st.form_is_ground(form));
             let choice = sorted(std::mem::take(&mut tr.choice));
-            inputs.push(Input { role: s.role, form, sources: vec![i], choice });
+            inputs.push(Input { role: s.role, form, sources: vec![i], choice, critical: None });
         }
     }
     // several conjectures are proved together: refute the negation of their conjunction
@@ -424,7 +431,8 @@ fn translate_with(
         let all = tr.st.f_and(conjectures.iter().map(|c| c.1).collect());
         let form = tr.st.f_not(all);
         let sources = conjectures.iter().map(|c| c.0).collect();
-        inputs.push(Input { role: Role::Conjecture, form, sources, choice: sorted(conj_choice) });
+        let choice = sorted(conj_choice);
+        inputs.push(Input { role: Role::Conjecture, form, sources, choice, critical: None });
     }
     Ok((inputs, tr.record.unwrap_or_default()))
 }

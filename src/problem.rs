@@ -1,6 +1,7 @@
 //! A problem, loaded and translated.
 
 use crate::hol::{self, DEFINITIONS, EXTENSIONALITY, Head, Sorts, TEMPLATES};
+use crate::raw;
 use crate::sine::{Guess, Selection, Symbols, UNREACHED};
 use crate::store::Store;
 use crate::tptp::{self, Loader, Role, Statement};
@@ -127,10 +128,29 @@ impl Problem {
         if tptp::uses_equality(&statements) {
             statements.extend(tptp::equality_axioms(&statements));
         }
-        let inputs = translate::translate(st, &statements, sorts.as_ref())
-            .map_err(|message| Rejected { status: "Inappropriate", message })?;
+        let inappropriate = |message| Rejected { status: "Inappropriate", message };
+        let mut inputs = translate::translate(st, &statements, sorts.as_ref()).map_err(inappropriate)?;
+        if sorts.is_none() && st.per_occurrence {
+            // the schemas of the types of its epsilon terms, each one the
+            // critical formula of its pair
+            let schemas = raw::schemas(st, &mut statements).map_err(inappropriate)?;
+            inputs = translate::translate(st, &statements, None).map_err(inappropriate)?;
+            for (place, (e, t)) in schemas {
+                let input = inputs.iter_mut().find(|i| i.sources == [place]).expect("an input per axiom");
+                // nothing new is trusted: the searches get the very
+                // formula that the constructor of critical formulas makes
+                assert_eq!(st.critical(e, t), input.form, "the schema of an epsilon type is not critical");
+                input.critical = Some((e, t));
+            }
+        }
         let symbols = Symbols::new(&statements);
         Ok(Problem { name, statements, inputs, sorts, symbols, hints: Vec::new() })
+    }
+
+    /// The number of input formulas that are assumptions: all of them, but
+    /// the schemas of the epsilon types of the input (`crate::raw`).
+    pub fn assumptions(&self) -> usize {
+        self.inputs.iter().filter(|i| i.critical.is_none()).count()
     }
 
     pub fn has_conjecture(&self) -> bool {

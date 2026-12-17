@@ -328,7 +328,7 @@ impl<'r> Run<'r> {
             "% search: {search}\n\
              % stats: rounds {} instances {} core {} types {} atoms {} clauses {} terms {} checked {}\n\
              % time(ms): total {} sat {} certify {}\n\
-             % inputs: kept {} of {}, levels {}, goals {}{}{}{}",
+             % inputs: kept {} of {}, levels {}, goals {}{}{}{}{}",
             r.stats.rounds,
             r.instances(),
             proof.map_or(0, |p| p.core.len()),
@@ -344,6 +344,10 @@ impl<'r> Run<'r> {
             self.problem.inputs.len(),
             r.stats.levels,
             r.stats.goals,
+            match self.problem.inputs.len() - self.problem.assumptions() {
+                0 => String::new(),
+                n => format!(", schemas of epsilon types {n}"),
+            },
             match self.problem.hints.len() {
                 0 => String::new(),
                 n => format!(", hints {n}"),
@@ -355,7 +359,8 @@ impl<'r> Run<'r> {
             r.stats.order.as_ref().map_or(String::new(), |o| format!("\n% order: {o}")),
         );
         if let Some(proof) = proof {
-            statistics += &format!("\n{}", figures(r.st, r.inputs.len(), proof));
+            let assumed = r.inputs.iter().filter(|i| i.critical.is_none()).count();
+            statistics += &format!("\n{}", figures(r.st, assumed, proof));
         }
         statistics
     }

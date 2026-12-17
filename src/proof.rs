@@ -546,7 +546,7 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof, graph: bool) {
     println!(
         "% The refutation uses {} of the {} input formulas and {} of the {} critical instances generated.",
         proof.inputs.len(),
-        problem.inputs.len(),
+        problem.assumptions(),
         proof.core.len(),
         proof.generated
     );
@@ -573,12 +573,17 @@ pub fn print(st: &Store, problem: &Problem, proof: &Proof, graph: bool) {
 /// critical formulas. They are the formulas of the problem, the choice
 /// axioms of the epsilon symbols that the translation relies on, and the
 /// translation of each input formula (a ground formula without
-/// quantifiers is its own translation).
-pub fn print_translation(st: &Store, problem: &Problem) {
+/// quantifiers is its own translation). A problem with epsilon terms of
+/// its own also has the schemas of their types, which the searches read
+/// with its formulas: they are printed as the critical formulas they are.
+pub fn print_translation(st: &mut Store, problem: &Problem) {
+    let schemas = problem.inputs.iter().filter_map(|i| i.critical);
+    let core = schemas.map(|(e, t)| (e, t, st.critical(e, t))).collect();
+    let st = &*st;
     let all = Proof {
-        inputs: (0..problem.inputs.len()).collect(),
+        inputs: (0..problem.inputs.len()).filter(|&i| problem.inputs[i].critical.is_none()).collect(),
         defined: Vec::new(),
-        core: Vec::new(),
+        core,
         lemmas: Vec::new(),
         generated: 0,
         clauses: 0,

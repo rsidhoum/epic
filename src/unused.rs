@@ -12,6 +12,7 @@
 //! F (or as false for `=>`), as nothing else says anything of `p`.
 
 use crate::hol::{DEFINITIONS, EXTENSIONALITY, TEMPLATES};
+use crate::raw::EPSILON_TYPES;
 use crate::tptp::{EQUALITY_AXIOMS, PForm, PTerm, Role, Statement, free_vars};
 use rustc_hash::FxHashMap;
 
@@ -67,7 +68,7 @@ pub fn definitions(statements: &[Statement]) -> Vec<bool> {
 /// The predicate that a statement defines, if it has the shape of a
 /// definition (see above); whether it is used elsewhere is not checked.
 fn definition(s: &Statement) -> Option<Key<'_>> {
-    let own = [EQUALITY_AXIOMS, DEFINITIONS, EXTENSIONALITY, TEMPLATES].contains(&&*s.file);
+    let own = [EQUALITY_AXIOMS, DEFINITIONS, EXTENSIONALITY, TEMPLATES, EPSILON_TYPES].contains(&&*s.file);
     if own || s.role != Role::Axiom {
         return None;
     }

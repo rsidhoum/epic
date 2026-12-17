@@ -29,6 +29,7 @@ mod processes;
 mod proof;
 mod prune;
 mod queues;
+mod raw;
 mod refutation;
 mod rewrite;
 mod run;
@@ -107,7 +108,7 @@ fn prove(mut args: Args) -> ExitCode {
             Err(e) => return reject(&name, e),
         };
         if args.print_translation {
-            proof::print_translation(&st, &problem);
+            proof::print_translation(&mut st, &problem);
         }
         if args.print_clauses {
             return print_clauses(&mut st, &problem);

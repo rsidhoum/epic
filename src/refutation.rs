@@ -201,13 +201,22 @@ impl<'a> Refutation<'a> {
         self.add_inputs_except(&[])
     }
 
-    /// The same, without those that `left_out` marks.
+    /// The same, without those that `left_out` marks. The schema of an
+    /// epsilon type (`crate::raw`) is no assumption: it is added as the
+    /// critical formula of its pair, which the search must read.
     pub fn add_inputs_except(&mut self, left_out: &[bool]) -> Vec<AtomId> {
-        for (i, &form) in self.search.iter().enumerate() {
+        for i in 0..self.search.len() {
             if left_out.get(i) == Some(&true) {
                 continue;
             }
-            self.enc.assert(self.st, form, true, None);
+            let form = self.search[i];
+            match self.inputs[i].critical {
+                Some(pair) => {
+                    let critical = self.assert_critical(pair);
+                    assert_eq!(critical, form, "the schema of an epsilon type is not critical");
+                }
+                None => self.enc.assert(self.st, form, true, None),
+            }
         }
         self.flush()
     }
@@ -234,11 +243,21 @@ impl<'a> Refutation<'a> {
     }
 
     /// Add a critical formula; the atoms new to the SAT problem.
-    pub fn add(&mut self, (e, t): Pair) -> Vec<AtomId> {
-        if !self.added.insert((e, t)) {
+    pub fn add(&mut self, pair: Pair) -> Vec<AtomId> {
+        if self.added.contains(&pair) {
             return Vec::new();
         }
+        self.assert_critical(pair);
+        self.flush()
+    }
+
+    /// The critical formula of the pair, which is in the SAT problem from
+    /// now on.
+    fn assert_critical(&mut self, (e, t): Pair) -> FId {
         let f = self.st.critical(e, t);
+        if !self.added.insert((e, t)) {
+            return f;
+        }
         if self.config.trace {
             let st = &self.st;
             eprintln!(
@@ -251,7 +270,7 @@ impl<'a> Refutation<'a> {
         }
         self.instances.push((e, t, f));
         self.enc.assert(self.st, f, true, None);
-        self.flush()
+        f
     }
 
     /// Add a ground clause valid in logic with equality.
@@ -366,7 +385,7 @@ impl<'a> Refutation<'a> {
     pub fn proof(&mut self) -> Proof {
         let t0 = Instant::now();
         let mut proof = if self.config.minimize { self.core() } else { None }.unwrap_or_else(|| Proof {
-            inputs: (0..self.inputs.len()).collect(),
+            inputs: (0..self.inputs.len()).filter(|&i| self.inputs[i].critical.is_none()).collect(),
             defined: self.defined.clone(),
             core: self.instances.iter().chain(self.own_links()).copied().collect(),
             lemmas: self.lemmas.clone(),
@@ -425,15 +444,20 @@ impl<'a> Refutation<'a> {
     /// The inputs and instances that a refutation uses, found by a fresh
     /// solver under assumptions, then reduced while time allows. The links
     /// count as instances: the inputs give the search's formulas through
-    /// them.
+    /// them. The schema of an epsilon type is no input here: it is among
+    /// the instances, and its guard guards nothing.
     fn core(&self) -> Option<Proof> {
         let mut enc = Encoder::new();
-        let mut guarded = |f: FId| {
+        let mut guarded = |f: Option<FId>| {
             let g = enc.new_var();
-            enc.assert(self.st, f, true, Some(g));
+            if let Some(f) = f {
+                enc.assert(self.st, f, true, Some(g));
+            }
             g
         };
-        let input_guards: Vec<i32> = self.inputs.iter().map(|i| guarded(i.form)).collect();
+        let assumed = |i: &Input| i.critical.is_none().then_some(i.form);
+        let input_guards: Vec<i32> = self.inputs.iter().map(|i| guarded(assumed(i))).collect();
+        let mut guarded = |f: FId| guarded(Some(f));
         let instance_guards: Vec<i32> = self.instances.iter().map(|i| guarded(i.2)).collect();
         let links: Vec<_> = self.own_links().copied().collect();
         let link_guards: Vec<i32> = links.iter().map(|l| guarded(l.2)).collect();
