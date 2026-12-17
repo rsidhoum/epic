@@ -206,6 +206,55 @@ epic --save-hints lemmas.p -s eres examples/lrs.p
 epic --hints lemmas.p -s eres:act14:q=1age/4hint.w examples/lrs.p
 ```
 
+## Subsumption
+
+`eres` drops a new clause that an active clause subsumes (forward
+subsumption), and tests the given clause again before it becomes
+active. This is always on, and takes a large part of a long search: from
+a third to four fifths of the time on the problems measured. Only the
+active clauses are indexed. How a new clause looks for its subsumers
+depends on its length:
+
+| New clause | |
+|---|---|
+| one or two literals | exact trees of the active unit clauses and two-literal clauses: a clause found there subsumes it, with nothing left to test |
+| three to six | the last eight subsumers; the same exact trees; then a tree of the longer active clauses by their two heaviest literals: a clause found there has two literals that match two of the new clause's at once, and is then matched whole |
+| more than six | the last eight subsumers; then a tree of all active clauses by one literal, the heaviest, asked once for each literal of the new clause |
+
+Before a clause is matched whole (a *full test*), cheap filters compare
+weights, lengths, a mask of the predicates and symbols, and counts of
+literals and symbols in 32 buckets. The full test first gives each
+literal of the subsumer the literals it matches alone, then searches,
+the literal with the fewest first. It never finds a clause of more than
+64 literals subsumed.
+
+With `eres:idx=fv`, a new clause of more than six literals asks a
+*feature vector index* instead of the tree by one literal, as E and
+iProver do. The features of a clause are its literals of each predicate
+and sign and the occurrences of each symbol, epsilon symbols included
+(the predicates and symbols are those of the input clauses). No feature
+of a clause is above that of a clause it subsumes, so one walk of a trie
+of the active clauses' features gives every clause that may subsume the
+new one. The search is the same with either index: both return every
+subsumer, and the same full test decides. Only the time differs:
+
+- with many predicates and flat literals (the EPR problems SYN440-1 and
+  SYN457-1, 72 and 81 predicates), the tree returns about a hundred
+  candidates per new clause, the trie about one, and `eres` gives about
+  a tenth more clauses in five seconds;
+- with few predicates and deep terms (LCL640+1.005, two predicates), a
+  matched literal filters far better than the features, and `idx=fv` is
+  about three times slower.
+
+The simplifications `fsr`, `cond`, `bs`, `bsr` and `orphans` (see
+`--help`) are settings; they keep their own indexes with `idx=fv`.
+
+`-v` counts the work: `sub_tests` (full tests; `sub_recent` those of the
+last subsumers), `sub_short` (subsumers found by the exact trees),
+`sub_cands` (clauses that the indexes returned), `sub_steps` (literal
+matches), `sub_hard` (full tests whose search took more than 1000
+matches) and `us_subsume` (microseconds in all of it).
+
 ## Examples
 
 ```
@@ -221,6 +270,8 @@ eres:act2000:lrs                 at most 2000 given clauses; what they cannot
 eres:keep200000                  at most 200 000 waiting clauses
 unit:w32:deepen                  facts of at most 32 symbols, then 64, ...
 eres:seed7:q=1age/4rnd           a random order, the same for seed 7
+eres:idx=fv                      long clauses find their subsumers by
+                                 feature vectors
 ```
 
 `-v` prints the counters of the search: `given`, `kept`, and those of
