@@ -132,7 +132,11 @@ fn schemas_of_epsilon_terms() {
     let out = run(&["--print-translation"], "eps-schema.p");
     assert_eq!(out.lines().filter(|l| l.contains(",file(")).count(), 2, "{out}");
     assert_eq!(out.lines().filter(|l| l.contains("inference(critical_instance,")).count(), 2, "{out}");
-    // a schema that is too large to translate: none at all
+    // the terms of a block of quantifiers in a body: too long to write
+    let out = run(&["-s", "eres", "-v"], "eps-quantifier-body-block.p");
+    assert!(out.contains("\n% SZS status Theorem for eps-quantifier-body-block\n"), "{out}");
+    assert!(out.contains("goals 1, schemas of epsilon terms 5\n"), "{out}");
+    // a schema that is too large to make: none at all
     let out = run(&["-s", "eres", "-v"], "eps-variables.p");
     assert!(out.contains("\n% SZS status Theorem for eps-variables\n"), "{out}");
     assert!(out.contains("goals 1, schemas of epsilon terms too large\n"), "{out}");

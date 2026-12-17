@@ -17,7 +17,8 @@ use crate::tptp::{PForm, PTerm, Role, Statement, free_vars, has_eps};
 pub struct Input {
     pub role: Role,
     pub form: FId,
-    /// The statements it translates: one, or every conjecture.
+    /// The statements it translates: one, or every conjecture; none for
+    /// the schema of an epsilon term (see `critical`).
     pub sources: Vec<usize>,
     /// The epsilon types whose choice axioms the translation relies on:
     /// those of quantifiers of existential force (or of both forces, under
@@ -31,6 +32,7 @@ pub struct Input {
 }
 
 /// An input formula as clauses see it.
+#[derive(Clone)]
 pub struct Lifted {
     /// The formula of the refutation set, as `translate` makes it.
     pub orig: FId,
@@ -395,13 +397,6 @@ pub fn translate_recorded(
 ) -> Result<(Vec<Input>, Vec<Record>), String> {
     st.per_occurrence = statements.iter().any(|s| has_eps(&s.form));
     translate_with(st, statements, None, true)
-}
-
-/// Translate statements added to a problem that `translate` has
-/// translated: epsilon terms keep the parameters that the problem gives
-/// them, also when no added statement has an epsilon term.
-pub fn translate_added(st: &mut Store, statements: &[Statement]) -> Result<Vec<Input>, String> {
-    Ok(translate_with(st, statements, None, false)?.0)
 }
 
 /// `translate` once the store knows how parameters are counted, and with

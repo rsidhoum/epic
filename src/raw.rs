@@ -43,129 +43,174 @@
 //! quantifier is one of those or a witness. This uses that the calculus
 //! is intensional and has no equality.
 //!
-//! The problem therefore gets each schema as a formula of its own,
-//! translated as an axiom is: its quantifiers become the epsilon terms
-//! `tz`, `ty`. The closed formula obtained, `A_k(ty,s') => A_k(eps_k(s'),s')`
-//! with `s'` the parameters at `tz`, is itself the critical formula of the
-//! closed term `eps_k(s')` at the witness `ty`. It is therefore no
-//! assumption: `Input::critical` holds that pair, the refutation adds the
-//! formula as a critical formula, made by `Store::critical`, and a proof
-//! prints it as one. The searches then need to know nothing of raw terms:
-//! with the schemas, they read them as plain function terms, and a search
-//! that is complete on first-order problems is complete on these.
+//! The problem therefore gets each schema as a formula that every search
+//! reads, made here as the translation of the axiom `! [Z,Y] : ..` would
+//! be: its quantifiers become the epsilon terms `tz`, `ty`. The closed
+//! formula obtained, `A_k(ty,s') => A_k(eps_k(s'),s')` with `s'` the
+//! parameters at `tz`, is itself the critical formula of the closed term
+//! `eps_k(s')` at the witness `ty`. It is therefore no assumption:
+//! `Input::critical` holds that pair, the refutation adds the formula as a
+//! critical formula, made by `Store::critical`, and a proof prints it as
+//! one. The searches then need to know nothing of raw terms: with the
+//! schemas, they read them as plain function terms, and a search that is
+//! complete on first-order problems is complete on these.
+//!
+//! A schema is made in the store, from the terms as the store has them,
+//! and is no statement of the problem: written as text, the epsilon term
+//! of a quantifier has its body once per occurrence of its variable, and
+//! the terms of nested quantifiers are far too large to write.
 //!
 //! Why not one schema per type, with a variable for each parameter: a
 //! closed subterm of a body is a parameter, and with parameters one per
-//! occurrence the translation of a formula grows doubly exponentially
-//! with the number of its nested quantifiers (see `parameters`). A type
-//! with five parameters is common, and its schema with six quantifiers
-//! cannot be translated. The schema of a term has one quantifier per
+//! occurrence the epsilon terms of nested quantifiers grow doubly
+//! exponentially with their number (for variables that occur twice each,
+//! the term of the second one has 2, 6, 42, 1806, 3263442 parameters). A
+//! type with five parameters is common, and its schema with six
+//! quantifiers cannot be made. The schema of a term has one quantifier per
 //! variable of the term, and one more. That can still be too many, for a
-//! term with five variables: then the problem gets no schema at all and
-//! no type is marked as raw (`EpsType::raw`), so that the searches read it
-//! as they read a problem before there were schemas, and are not complete
-//! on it.
+//! term with five variables (see `size`): then the problem gets no schema
+//! at all and no type is marked as raw (`EpsType::raw`), so that the
+//! searches read it as they read a problem before there were schemas, and
+//! are not complete on it.
 
-use crate::store::{FId, FNode, Store, SymKind, TermId, TermNode};
-use crate::tptp::{PForm, PTerm, Role, Statement};
+use crate::store::{FId, FNode, Store, TermId, TermNode};
+use crate::tptp::Statement;
 use crate::translate::{self, Lifted};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::sync::Arc;
 
-/// The `file` of the schemas that εpic adds: they are no formulas of the
-/// problem, and no proof cites them.
-pub const EPSILON_TERMS: &str = "epsilon terms";
-
-/// Writes store terms and formulas back as parsed ones, where an epsilon
-/// term is written with its body. Each binder gets a name of its own (a
-/// term written once may stand in several places).
-struct Writer<'a> {
-    st: &'a Store,
-    binders: usize,
+/// The schema of an epsilon term (see the head of the module).
+pub struct Schema {
+    /// The schema as clauses read it: `orig` is the closed formula, the
+    /// critical formula of `pair`.
+    pub lifted: Lifted,
+    /// The closed epsilon term and the witness whose critical formula the
+    /// closed schema is: the term at the epsilon terms of its variables,
+    /// and the epsilon term of `Y`.
+    pub pair: (TermId, TermId),
 }
 
-impl Writer<'_> {
-    /// The term `t`, where `env[i]` stands for the variable `i`.
-    fn term(&mut self, t: TermId, env: &[PTerm]) -> PTerm {
-        let st = self.st;
-        match &st.terms[t as usize].node {
-            TermNode::Var(v) => env[*v as usize].clone(),
-            TermNode::App(f, args) => {
-                let args: Vec<PTerm> = args.iter().map(|&a| self.term(a, env)).collect();
-                match st.syms[*f as usize].kind {
-                    SymKind::Eps(k) => self.epsilon(k, args),
-                    _ => PTerm::App(st.syms[*f as usize].name.clone(), args),
-                }
-            }
+/// The variables of the schemas are numbered from here: away from the
+/// canonical variables of the types, and from the variables of the
+/// quantifiers of the statements (`crate::translate`).
+const FIRST_VARIABLE: u32 = 1 << 28;
+
+/// No schema is made of a term larger than this, as a tree: the problem
+/// then has no schema at all.
+const MAX_TERM: u32 = 20_000;
+
+/// Nor schemas whose quantifiers would have epsilon terms with more
+/// parameters than this, all those of a problem together (see `size`):
+/// a parameter costs the store about a hundred bytes.
+const MAX_PARAMETERS: f64 = 1e6;
+
+/// Nor with more nodes than this in the bodies of these terms, all
+/// together: some tenths of a second.
+const MAX_NODES: f64 = 2e7;
+
+/// What making the epsilon term `eps x. f` costs the store when parameters
+/// are one per occurrence: the number of its parameters, each a term of
+/// its own in the canonical body, and the number of nodes of `f` with `x`,
+/// read as a tree, which are visited one by one. Both grow fast: see the
+/// head of the module.
+fn size(st: &Store, f: FId, x: u32) -> (f64, f64) {
+    type Size = (f64, f64);
+    /// The size of a term with `x`; none for a term without, a parameter.
+    fn term(st: &Store, t: TermId, x: u32, memo: &mut FxHashMap<TermId, Option<Size>>) -> Option<Size> {
+        if st.is_ground(t) {
+            return None;
         }
+        if let Some(&n) = memo.get(&t) {
+            return n;
+        }
+        let n = match &st.terms[t as usize].node {
+            TermNode::Var(v) => (*v == x).then_some((0.0, 1.0)),
+            TermNode::App(_, args) => {
+                let args: Vec<Option<Size>> = args.iter().map(|&a| term(st, a, x, memo)).collect();
+                let with = args.iter().any(|a| a.is_some());
+                with.then(|| args.iter().fold((0.0, 1.0), |n, a| add(n, a.unwrap_or((1.0, 0.0)))))
+            }
+        };
+        memo.insert(t, n);
+        n
     }
-
-    /// The epsilon term of type `k` with the parameters `params`.
-    fn epsilon(&mut self, k: u32, params: Vec<PTerm>) -> PTerm {
-        self.binders += 1;
-        let x = format!("V{}", self.binders);
-        let mut env = vec![PTerm::Var(x.clone())];
-        env.extend(params);
-        let body = self.form(self.st.types[k as usize].body, &env);
-        PTerm::Eps(x, Box::new(body))
+    fn add(a: Size, b: Size) -> Size {
+        (a.0 + b.0, a.1 + b.1)
     }
-
-    fn form(&mut self, f: FId, env: &[PTerm]) -> PForm {
-        let st = self.st;
-        match &st.forms[f as usize] {
-            FNode::True => PForm::True,
-            FNode::False => PForm::False,
+    fn form(
+        st: &Store,
+        f: FId,
+        x: u32,
+        terms: &mut FxHashMap<TermId, Option<Size>>,
+        forms: &mut FxHashMap<FId, Size>,
+    ) -> Size {
+        if let Some(&n) = forms.get(&f) {
+            return n;
+        }
+        let n = match &st.forms[f as usize] {
+            FNode::True | FNode::False => (0.0, 1.0),
             FNode::Atom(a) => {
-                let atom = &st.atoms[*a as usize];
-                let mut args: Vec<PTerm> = atom.args.iter().map(|&t| self.term(t, env)).collect();
-                let name = &st.syms[atom.pred as usize].name;
-                if name == "=" && args.len() == 2 {
-                    let b = args.pop().unwrap();
-                    PForm::Eq(args.pop().unwrap(), b)
-                } else {
-                    PForm::Atom(name.clone(), args)
-                }
+                let args = st.atoms[*a as usize].args.iter();
+                args.fold((0.0, 1.0), |n, &t| add(n, term(st, t, x, terms).unwrap_or((1.0, 0.0))))
             }
-            FNode::Not(a) => PForm::Not(Box::new(self.form(*a, env))),
-            FNode::And(xs) => PForm::And(xs.iter().map(|&x| self.form(x, env)).collect()),
-            FNode::Or(xs) => PForm::Or(xs.iter().map(|&x| self.form(x, env)).collect()),
-            FNode::Imp(a, b) => PForm::Imp(Box::new(self.form(*a, env)), Box::new(self.form(*b, env))),
-            FNode::Iff(a, b) => PForm::Iff(Box::new(self.form(*a, env)), Box::new(self.form(*b, env))),
-        }
+            FNode::Not(a) => add((0.0, 1.0), form(st, *a, x, terms, forms)),
+            FNode::And(xs) | FNode::Or(xs) => {
+                xs.iter().fold((0.0, 1.0), |n, &y| add(n, form(st, y, x, terms, forms)))
+            }
+            FNode::Imp(a, b) | FNode::Iff(a, b) => {
+                add((0.0, 1.0), add(form(st, *a, x, terms, forms), form(st, *b, x, terms, forms)))
+            }
+        };
+        forms.insert(f, n);
+        n
     }
+    form(st, f, x, &mut FxHashMap::default(), &mut FxHashMap::default())
 }
 
-/// The schema of the term `p` (see the head of the module) as a
-/// statement, the `n`-th one. The variables of `p` are `1..=m`.
-fn schema(st: &Store, p: TermId, n: usize) -> Statement {
-    let k = st.eps_type(p).expect("an epsilon term");
-    let names: Vec<String> = (1..=variables(st, p)).map(|i| format!("X{i}")).collect();
-    // (a term with a schema has no variable 0)
-    let mut env = vec![PTerm::Var("Y".into())];
-    env.extend(names.iter().map(|x| PTerm::Var(x.clone())));
-    let mut w = Writer { st, binders: 0 };
-    let params: Vec<PTerm> = st.args(p).iter().map(|&a| w.term(a, &env)).collect();
-    let body = st.types[k as usize].body;
-    let at = |w: &mut Writer, x0: PTerm| {
-        let mut env = vec![x0];
-        env.extend(params.iter().cloned());
-        w.form(body, &env)
-    };
-    let witness = at(&mut w, PTerm::Var("Y".into()));
-    let e = w.epsilon(k, params.clone());
-    let chosen = at(&mut w, e);
-    let mut all = names;
-    all.push("Y".into());
-    Statement {
-        name: format!("epic_epsilon_schema_{n}"),
-        role: Role::Axiom,
-        form: PForm::Forall(all, Box::new(PForm::Imp(Box::new(witness), Box::new(chosen)))),
-        role_name: "axiom".into(),
-        cnf: false,
-        file: Arc::from(EPSILON_TERMS),
-        thf: None,
-        written: None,
+/// The schema of the term `p` (see the head of the module), whose
+/// variables are `1..=m`; those of the schema are numbered from `first`.
+/// None if it is too large: the epsilon terms of its quantifiers have
+/// more parameters and nodes than `left`, which then holds what the
+/// schema did not use.
+fn schema(st: &mut Store, p: TermId, first: u32, left: &mut (f64, f64)) -> Option<Schema> {
+    let m = variables(st, p);
+    // the variables of the term, then `Y`
+    let vars: Vec<TermId> = (0..=m).map(|i| st.var(first + i)).collect();
+    let term = at(st, p, &vars);
+    let witness = st.instantiate_body(term, vars[m as usize]);
+    let chosen = st.instantiate_body(term, term);
+    let lifted = st.f_imp(witness, chosen);
+    // closed as the translation closes the axiom `! [X1..Xm,Y] : lifted`:
+    // each variable becomes its epsilon term, inner ones first
+    let mut orig = lifted;
+    let mut gvars = Vec::with_capacity(vars.len());
+    for v in (first..=first + m).rev() {
+        let neg = st.f_not(orig);
+        let (parameters, nodes) = size(st, neg, v);
+        *left = (left.0 - parameters, left.1 - nodes);
+        if left.0 < 0.0 || left.1 < 0.0 {
+            return None;
+        }
+        let e = st.epsilon(v, neg, true);
+        orig = st.subst1(orig, v, e);
+        gvars.push((v, e));
     }
+    gvars.reverse();
+    // the epsilon term of each variable, at those of the outer ones
+    let mut closed: Vec<TermId> = Vec::with_capacity(gvars.len());
+    for &(_, e) in &gvars {
+        let outer = |v: u32| v.checked_sub(first).and_then(|i| closed.get(i as usize).copied());
+        let e = st.subst_term(e, &outer, &mut FxHashMap::default());
+        closed.push(e);
+    }
+    let pair = (at(st, p, &closed), closed[m as usize]);
+    Some(Schema { lifted: Lifted { orig, lifted, gvars }, pair })
+}
+
+/// The term `p`, whose variables are `1..=m`, at the values `vals` of
+/// these variables, in their order.
+fn at(st: &mut Store, p: TermId, vals: &[TermId]) -> TermId {
+    let env = |v: u32| v.checked_sub(1).and_then(|i| vals.get(i as usize).copied());
+    st.subst_term(p, &env, &mut FxHashMap::default())
 }
 
 /// The number of variables of a term whose variables are `1..=m`.
@@ -237,8 +282,8 @@ fn instance(st: &Store, p: TermId, t: TermId, values: &mut FxHashMap<u32, TermId
 /// The terms among `all` that get a schema (see the head of the module),
 /// each with its variables renamed `1..=m`; `all` are the epsilon terms of
 /// the statements, `raw` the raw types, to which those of the terms found
-/// are added.
-fn terms_with_schema(st: &mut Store, all: &[TermId], raw: &mut FxHashSet<u32>) -> Vec<TermId> {
+/// are added. None if one of them is too large.
+fn terms_with_schema(st: &mut Store, all: &[TermId], raw: &mut FxHashSet<u32>) -> Option<Vec<TermId>> {
     let mut found: Vec<TermId> = Vec::new();
     let mut known = FxHashSet::default();
     loop {
@@ -256,6 +301,9 @@ fn terms_with_schema(st: &mut Store, all: &[TermId], raw: &mut FxHashSet<u32>) -
         while next < found.len() {
             let p = found[next];
             next += 1;
+            if st.terms[p as usize].size > MAX_TERM {
+                return None;
+            }
             let y = st.var(variables(st, p) + 1);
             let body = st.instantiate_body(p, y);
             let mut inside = Vec::new();
@@ -269,96 +317,45 @@ fn terms_with_schema(st: &mut Store, all: &[TermId], raw: &mut FxHashSet<u32>) -
             }
         }
         if found.len() == before {
-            return found;
+            return Some(found);
         }
     }
 }
 
-/// The schemas whose quantifiers would have epsilon terms with more
-/// parameters than this are not translated: see `parameters`.
-const MAX_PARAMETERS: f64 = 5000.0;
-
-/// An upper bound of the number of parameters of the epsilon term of a
-/// quantifier of `! [vars] : matrix`, the largest one. The parameters of
-/// the term of a variable are the occurrences of the outer variables in
-/// the matrix, where each inner variable is its own epsilon term, which
-/// has them as parameters again. So the number grows fast: for variables
-/// that occur twice each, 2, 6, 42, 1806, 3263442 per outer variable.
-fn parameters(vars: &[String], matrix: &PForm) -> f64 {
-    fn term(t: &PTerm, vars: &[String], count: &mut [f64]) {
-        match t {
-            PTerm::Var(x) => vars.iter().position(|v| v == x).into_iter().for_each(|i| count[i] += 1.0),
-            PTerm::App(_, args) => args.iter().for_each(|a| term(a, vars, count)),
-            PTerm::Eps(_, body) => form(body, vars, count),
-        }
+/// The schemas of the epsilon terms of `statements`, already translated
+/// (see the head of the module); the types of these terms are marked as
+/// raw. If a schema is too large, there are none, no type is raw and the
+/// store is left as it was: the searches then read the problem as they
+/// read one without schemas.
+pub fn schemas(st: &mut Store, statements: &[Statement]) -> Result<Vec<Schema>, String> {
+    // made in a copy of the store: a schema that is too large is found
+    // only once the terms of its inner quantifiers are made
+    let mut copy = st.clone();
+    let out = schemas_in(&mut copy, statements)?;
+    if out.is_some() {
+        *st = copy;
     }
-    fn form(f: &PForm, vars: &[String], count: &mut [f64]) {
-        match f {
-            PForm::True | PForm::False => {}
-            PForm::Atom(_, args) => args.iter().for_each(|a| term(a, vars, count)),
-            PForm::Eq(a, b) => {
-                term(a, vars, count);
-                term(b, vars, count);
-            }
-            PForm::Not(a) | PForm::Forall(_, a) | PForm::Exists(_, a) => form(a, vars, count),
-            PForm::And(xs) | PForm::Or(xs) => xs.iter().for_each(|x| form(x, vars, count)),
-            PForm::Imp(a, b) | PForm::Iff(a, b) => {
-                form(a, vars, count);
-                form(b, vars, count);
-            }
-        }
-    }
-    let n = vars.len();
-    let mut count = vec![0.0; n];
-    form(matrix, vars, &mut count);
-    // of[l][j]: the occurrences of the variable j in the term of l
-    let mut of = vec![vec![0.0; n]; n];
-    let mut largest: f64 = 0.0;
-    for l in (0..n).rev() {
-        // inner[m][j]: the same in the term of m, where the variables
-        // between l and m are their terms
-        let mut inner = vec![vec![0.0; n]; n];
-        for m in l + 1..n {
-            for j in 0..l {
-                let through: f64 = (l + 1..m).map(|q| of[m][q] * inner[q][j]).sum();
-                inner[m][j] = of[m][j] + through;
-            }
-        }
-        for j in 0..l {
-            let through: f64 = (l + 1..n).map(|m| count[m] * inner[m][j]).sum();
-            of[l][j] = count[j] + through;
-        }
-        largest = largest.max(of[l].iter().sum());
-    }
-    largest
+    Ok(out.unwrap_or_default())
 }
 
-/// Adds to `statements`, already translated, the schemas of their epsilon
-/// terms (see the head of the module), and marks the types of these terms
-/// as raw. Per schema, its place among the statements and the (epsilon
-/// term, witness) whose critical formula its translation is. If a schema
-/// is too large to be translated, there are none, and no type is raw: the
-/// searches then read the problem as they read one without schemas.
-pub fn schemas(
-    st: &mut Store,
-    statements: &mut Vec<Statement>,
-) -> Result<Vec<(usize, (TermId, TermId))>, String> {
-    let given = statements.len();
+/// `schemas`, or none if a schema is too large: the store then keeps
+/// what was made.
+fn schemas_in(st: &mut Store, statements: &[Statement]) -> Result<Option<Vec<Schema>>, String> {
     let written = |k: &u32| st.types[*k as usize].written;
     let mut raw: FxHashSet<u32> = (0..st.types.len() as u32).filter(written).collect();
-    let mut out = Vec::new();
+    let mut out: Vec<Schema> = Vec::new();
+    let (mut first, mut left) = (FIRST_VARIABLE, (MAX_PARAMETERS, MAX_NODES));
     let mut done: Vec<TermId> = Vec::new();
     let (mut all, mut seen) = (Vec::new(), FxHashSet::default());
-    let mut lifted = translate::lift(st, statements, None)?;
+    for l in &translate::lift(st, statements, None)? {
+        epsilon_terms_of(st, l.lifted, &mut seen, &mut all);
+        l.gvars.iter().for_each(|&(_, e)| epsilon_terms(st, e, &mut seen, &mut all));
+    }
     // The quantifiers of a schema are epsilon terms of new types, so the
     // second turn finds nothing, unless the input has a term of such a
     // type: that term and those quantifiers then get schemas in turn.
     loop {
-        for l in &lifted {
-            epsilon_terms_of(st, l.lifted, &mut seen, &mut all);
-            l.gvars.iter().for_each(|&(_, e)| epsilon_terms(st, e, &mut seen, &mut all));
-        }
-        let found = terms_with_schema(st, &all, &mut raw);
+        let Some(found) = terms_with_schema(st, &all, &mut raw) else { return Ok(None) };
         let instance_of = |st: &Store, t: TermId, terms: &[TermId]| {
             terms.iter().any(|&p| p != t && instance(st, p, t, &mut FxHashMap::default()))
         };
@@ -369,50 +366,25 @@ pub fn schemas(
             .collect();
         if new.is_empty() {
             raw.into_iter().for_each(|k| st.types[k as usize].raw = true);
-            return Ok(out);
+            return Ok(Some(out));
         }
-        let from = statements.len();
         for &p in &new {
-            let s = schema(st, p, statements.len() - given);
-            let PForm::Forall(vars, matrix) = &s.form else { unreachable!("a schema has variables") };
-            if parameters(vars, matrix) > MAX_PARAMETERS {
-                statements.truncate(given);
-                return Ok(Vec::new());
-            }
-            statements.push(s);
-        }
-        lifted = translate::lift(st, &statements[from..], None)?;
-        for (i, (l, &p)) in lifted.iter().zip(&new).enumerate() {
-            out.push((from + i, pair(st, l, p)?));
+            let Some(s) = schema(st, p, first, &mut left) else { return Ok(None) };
+            first += s.lifted.gvars.len() as u32;
+            epsilon_terms_of(st, s.lifted.lifted, &mut seen, &mut all);
+            s.lifted.gvars.iter().for_each(|&(_, e)| epsilon_terms(st, e, &mut seen, &mut all));
+            out.push(s);
         }
         done.extend(new);
     }
-}
-
-/// The closed epsilon term and the witness whose critical formula the
-/// schema `s` of the term `p` translates to: `p` at the epsilon terms of
-/// its variables, and the epsilon term of `Y`.
-fn pair(st: &mut Store, s: &Lifted, p: TermId) -> Result<(TermId, TermId), String> {
-    let mut closed: FxHashMap<u32, TermId> = FxHashMap::default();
-    let mut vals = Vec::with_capacity(s.gvars.len());
-    for &(v, e) in &s.gvars {
-        let e = st.subst_term(e, &|x| closed.get(&x).copied(), &mut FxHashMap::default());
-        closed.insert(v, e);
-        vals.push(e);
-    }
-    let witness = vals.pop().ok_or("a schema without variables")?;
-    if variables(st, p) as usize != vals.len() {
-        return Err("a schema has not the variables of its term".into());
-    }
-    let env = |v: u32| v.checked_sub(1).and_then(|i| vals.get(i as usize).copied());
-    Ok((st.subst_term(p, &env, &mut FxHashMap::default()), witness))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::problem::Problem;
-    use crate::tptp::{formula, show_formula};
+    use crate::tptp::{Role, formula};
+    use std::sync::Arc;
 
     /// The problem with these axioms.
     fn problem(axioms: &[&str]) -> (Store, Problem) {
@@ -432,21 +404,54 @@ mod tests {
         (st, problem)
     }
 
-    /// The schemas of a problem, as written.
-    fn written(problem: &Problem) -> Vec<String> {
-        let schemas = problem.statements.iter().filter(|s| &*s.file == EPSILON_TERMS);
-        schemas.map(|s| show_formula(&s.form)).collect()
+    /// The schemas of a problem as clauses read them, their variables
+    /// named `X1..`, the last one being `Y`; the epsilon symbols are those
+    /// of the store.
+    fn written(st: &mut Store, problem: &Problem) -> Vec<String> {
+        let lifted = problem.lift(st).expect("the lifted formulas");
+        let schemas = lifted.iter().zip(&problem.inputs).filter(|(_, i)| i.critical.is_some());
+        let mut out = Vec::new();
+        for (l, _) in schemas {
+            let vars: Vec<u32> = l.gvars.iter().map(|g| g.0).collect();
+            let names: Vec<TermId> = (1..=vars.len() as u32).map(|i| st.var(i)).collect();
+            let env = |v: u32| vars.iter().position(|&x| x == v).map(|i| names[i]);
+            let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
+            out.push(st.show_form(f));
+        }
+        out
+    }
+
+    /// The epsilon term of the store that the term `text` is; its
+    /// variables must be among `vars`, and are named `X1..` in that order.
+    fn term(st: &mut Store, vars: &[&str], text: &str) -> String {
+        let names: Vec<String> = vars.iter().map(|v| v.to_string()).collect();
+        let s = Statement {
+            name: "t".into(),
+            role: Role::Axiom,
+            form: crate::tptp::PForm::Forall(names, Box::new(formula(&format!("epic_test_term({text})")))),
+            role_name: "axiom".into(),
+            cnf: false,
+            file: Arc::from("test"),
+            thf: None,
+            written: None,
+        };
+        let l = translate::lift(st, &[s], None).expect("a formula").pop().unwrap();
+        let ids: Vec<u32> = l.gvars.iter().map(|g| g.0).collect();
+        let to: Vec<TermId> = (1..=ids.len() as u32).map(|i| st.var(i)).collect();
+        let env = |v: u32| ids.iter().position(|&x| x == v).map(|i| to[i]);
+        let f = st.subst_form(l.lifted, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
+        let shown = st.show_form(f);
+        shown.strip_prefix("epic_test_term(").and_then(|s| s.strip_suffix(')')).expect("an atom").to_string()
     }
 
     #[test]
     fn a_term_has_its_schema() {
         let (mut st, problem) = problem(&["p(@+[X] : ~ (p(X) | q(X)))", "~ p(@+[X] : p(X))"]);
+        let e = term(&mut st, &[], "@+[X] : ~ (p(X) | q(X))");
+        let d = term(&mut st, &[], "@+[X] : p(X)");
         assert_eq!(
-            written(&problem),
-            [
-                "(! [Y] : ((~ (p(Y) | q(Y))) => (~ (p((@+[V1] : (~ (p(V1) | q(V1))))) | q((@+[V1] : (~ (p(V1) | q(V1)))))))))",
-                "(! [Y] : (p(Y) => p((@+[V1] : p(V1)))))",
-            ]
+            written(&mut st, &problem),
+            [format!("(~(p(X1) | q(X1)) => ~(p({e}) | q({e})))"), format!("(p(X1) => p({d}))")]
         );
         // each schema is the critical formula of its pair, no assumption
         assert_eq!(problem.assumptions(), 2);
@@ -455,122 +460,154 @@ mod tests {
         for input in schemas {
             let (e, t) = input.critical.unwrap();
             assert_eq!(st.critical(e, t), input.form);
+            assert!(input.sources.is_empty());
             assert!(st.types[st.eps_type(e).unwrap() as usize].raw);
             // the witness is the epsilon term of a quantifier
             assert!(!st.types[st.eps_type(t).unwrap() as usize].raw);
         }
         // the clauses read the schemas as the other formulas
         assert_eq!(problem.lift(&mut st).map(|l| l.len()), Some(4));
+        // no statement is added, and no strategy leaves a schema out
+        assert_eq!(problem.statements.len(), 2);
+        let select = crate::sine::Selection { sine: Some(Default::default()), ..Default::default() };
+        let using = problem.using(&st, false, false, false, select);
+        assert_eq!(using.left_out, [false; 4]);
     }
 
     #[test]
     fn the_variables_of_a_schema_are_those_of_its_term() {
         // a closed term: its parameters stay as they are
-        let (_, closed) = problem(&["s(@+[Y] : r(Y, a, f(b)))"]);
-        assert_eq!(written(&closed), ["(! [Y] : (r(Y,a,f(b)) => r((@+[V1] : r(V1,a,f(b))),a,f(b))))"]);
+        let (mut st, closed) = problem(&["s(@+[Y] : r(Y, a, f(b)))"]);
+        let e = term(&mut st, &[], "@+[Y] : r(Y, a, f(b))");
+        assert_eq!(written(&mut st, &closed), [format!("(r(X1,a,f(b)) => r({e},a,f(b)))")]);
         // a term under a quantifier, and an instance of it, which needs
         // no schema of its own
-        let (_, open) = problem(&["! [Z] : ~ s(@+[Y] : r(Y, Z))", "s(@+[Y] : r(Y, a))"]);
-        assert_eq!(written(&open), ["(! [X1,Y] : (r(Y,X1) => r((@+[V1] : r(V1,X1)),X1)))"]);
+        let (mut st, open) = problem(&["! [Z] : ~ s(@+[Y] : r(Y, Z))", "s(@+[Y] : r(Y, a))"]);
+        let e = term(&mut st, &["Z"], "@+[Y] : r(Y, Z)");
+        assert_eq!(written(&mut st, &open), [format!("(r(X2,X1) => r({e},X1))")]);
         // One variable at two parameters, under a quantifier of existential
         // force. The epsilon term of that quantifier is a parameter, so it
         // gets a schema, and the term in its body is more general than the
         // one in the formula.
-        let (_, twice) = problem(&["! [Z] : ? [W] : s(@+[Y] : r(Y, Z, W, Z))"]);
-        assert_eq!(
-            written(&twice),
-            [
-                "(! [X1,Y] : (s((@+[V1] : r(V1,X1,Y,X1))) => \
-                 s((@+[V4] : r(V4,X1,(@+[V2] : s((@+[V3] : r(V3,X1,V2,X1)))),X1)))))",
-                "(! [X1,X2,Y] : (r(Y,X1,X2,X1) => r((@+[V1] : r(V1,X1,X2,X1)),X1,X2,X1)))",
-            ]
-        );
+        let (mut st, twice) = problem(&["! [Z] : ? [W] : s(@+[Y] : r(Y, Z, W, Z))"]);
+        let inner = term(&mut st, &["Z", "W"], "@+[Y] : r(Y, Z, W, Z)");
+        let all = written(&mut st, &twice);
+        assert_eq!(all.len(), 2);
+        assert!(all[0].starts_with("(s(") && all[0].contains(" => s("), "{}", all[0]);
+        assert_eq!(all[1], format!("(r(X3,X1,X2,X1) => r({inner},X1,X2,X1))"));
     }
 
     #[test]
     fn the_terms_in_a_body_have_schemas() {
         // a nested term with the variable of the outer one, which binds
         // the same name, and a closed one, a parameter: three types
-        let (st, problem) = problem(&["p(@+[X] : (q(X, @+[X] : r(X)) & s(@+[Y] : q(X, Y))))"]);
+        let (mut st, problem) = problem(&["p(@+[X] : (q(X, @+[X] : r(X)) & s(@+[Y] : q(X, Y))))"]);
         assert_eq!(st.types.iter().filter(|t| t.raw).count(), 3);
-        assert_eq!(written(&problem).len(), 3);
-        assert!(
-            written(&problem).contains(&"(! [X1,Y] : (q(X1,Y) => q(X1,(@+[V1] : q(X1,V1)))))".to_string())
-        );
-        assert!(written(&problem).contains(&"(! [Y] : (r(Y) => r((@+[V1] : r(V1)))))".to_string()));
+        let nested = term(&mut st, &["Z"], "@+[Y] : q(Z, Y)");
+        let closed = term(&mut st, &[], "@+[X] : r(X)");
+        let all = written(&mut st, &problem);
+        assert_eq!(all.len(), 3);
+        assert!(all.contains(&format!("(q(X1,X2) => q(X1,{nested}))")), "{all:?}");
+        assert!(all.contains(&format!("(r(X1) => r({closed}))")), "{all:?}");
         // a quantifier in a body is an epsilon term of the body
-        let (st, problem) = super::tests::problem(&["p(@+[X] : ! [Z] : r(X, Z))"]);
+        let (mut st, problem) = super::tests::problem(&["p(@+[X] : ! [Z] : r(X, Z))"]);
         assert_eq!(st.types.iter().filter(|t| t.raw).count(), 2);
-        assert_eq!(
-            written(&problem),
-            [
-                "(! [Y] : (r(Y,(@+[V1] : (~ r(Y,V1)))) => r((@+[V2] : r(V2,(@+[V3] : (~ r(V2,V3))))),\
-                 (@+[V4] : (~ r((@+[V2] : r(V2,(@+[V3] : (~ r(V2,V3))))),V4))))))",
-                "(! [X1,Y] : ((~ r(X1,Y)) => (~ r(X1,(@+[V1] : (~ r(X1,V1)))))))",
-            ]
-        );
+        let quantifier = term(&mut st, &["X"], "@+[Z] : ~ r(X, Z)");
+        let all = written(&mut st, &problem);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1], format!("(~r(X1,X2) => ~r(X1,{quantifier}))"));
     }
 
     #[test]
     fn a_quantifier_of_a_raw_type_has_a_schema() {
         // the epsilon term of the quantifier is the term written in the
         // conjecture: its type is raw, so the quantifier gets a schema
-        let (st, problem) = problem(&["! [X] : p(X)", "~ p(@+[X] : ~ p(X)) | ~ p(a)"]);
+        let (mut st, problem) = problem(&["! [X] : p(X)", "~ p(@+[X] : ~ p(X)) | ~ p(a)"]);
         assert_eq!(st.types.iter().filter(|t| t.raw).count(), 1);
-        assert_eq!(written(&problem), ["(! [Y] : ((~ p(Y)) => (~ p((@+[V1] : (~ p(V1)))))))"]);
+        let e = term(&mut st, &[], "@+[X] : ~ p(X)");
+        assert_eq!(written(&mut st, &problem), [format!("(~p(X1) => ~p({e}))")]);
     }
 
     #[test]
     fn many_parameters_cost_nothing() {
         // the schema of the type, with a variable per parameter, could
-        // not be translated
-        let (_, problem) = problem(&["p(@+[X] : q(X, a, b, c, d, e, f, g, h))"]);
-        assert_eq!(written(&problem).len(), 1);
+        // not be made
+        let (mut st, problem) = problem(&["p(@+[X] : q(X, a, b, c, d, e, f, g, h))"]);
+        assert_eq!(written(&mut st, &problem).len(), 1);
         assert_eq!(problem.inputs.iter().filter(|i| i.critical.is_some()).count(), 1);
     }
 
     #[test]
     fn a_schema_too_large_leaves_the_problem_as_it_is() {
-        let (st, problem) = problem(&["! [A,B,C,D,E] : p(@+[X] : q(X, A, B, C, D, E))", "~ p(c)"]);
-        assert!(written(&problem).is_empty() && problem.statements.len() == 2);
+        let (mut st, problem) = problem(&["! [A,B,C,D,E] : p(@+[X] : q(X, A, B, C, D, E))", "~ p(c)"]);
+        // the store has what the translation alone makes
+        let mut plain = Store::new();
+        translate::translate(&mut plain, &problem.statements, None).unwrap();
+        assert_eq!((st.terms.len(), st.types.len()), (plain.terms.len(), plain.types.len()));
+        assert!(written(&mut st, &problem).is_empty());
         assert_eq!(problem.assumptions(), problem.inputs.len());
         assert!(st.types.iter().any(|t| t.written) && st.types.iter().all(|t| !t.raw));
-        // with one variable less it is translated
-        let (st, problem) = super::tests::problem(&["! [A,B,C,D] : p(@+[X] : q(X, A, B, C, D))"]);
-        assert_eq!(written(&problem).len(), 1);
+        // with one variable less it is made
+        let (mut st, problem) = super::tests::problem(&["! [A,B,C,D] : p(@+[X] : q(X, A, B, C, D))"]);
+        assert_eq!(written(&mut st, &problem).len(), 1);
         assert!(st.types.iter().any(|t| t.raw));
     }
 
     #[test]
-    fn the_parameters_of_nested_quantifiers() {
-        let vars = |n: usize| -> Vec<String> { "ABCDEF"[..n].chars().map(String::from).collect() };
-        let twice = |n: usize| {
-            let args: Vec<String> = vars(n).iter().map(|x| format!("{x},{x}")).collect();
-            formula(&format!("p({})", args.join(",")))
+    fn the_size_of_the_terms_of_nested_quantifiers() {
+        // `! [A..] : p(A,A,..)`, each variable twice: the sizes of the
+        // epsilon terms of its variables, the last one first, up to the
+        // first one that is too large
+        let sizes = |n: usize| -> Vec<(f64, f64)> {
+            let mut st = Store::new();
+            st.per_occurrence = true;
+            let p = st.sym("p", 2 * n as u32, true);
+            let vars: Vec<TermId> = (0..n as u32).flat_map(|i| [st.var(i + 1), st.var(i + 1)]).collect();
+            let atom = st.atom(p, vars);
+            let mut f = st.f_atom(atom);
+            let mut out = Vec::new();
+            for v in (1..=n as u32).rev() {
+                let neg = st.f_not(f);
+                let (parameters, nodes) = size(&st, neg, v);
+                out.push((parameters, nodes));
+                if parameters > MAX_PARAMETERS || nodes > MAX_NODES {
+                    break;
+                }
+                let e = st.epsilon(v, neg, true);
+                // what the term has
+                assert_eq!(st.args(e).len() as f64, parameters);
+                f = st.subst1(f, v, e);
+            }
+            out
         };
-        // the term of the second variable has the most
-        assert_eq!(parameters(&vars(1), &twice(1)), 0.0);
-        assert_eq!(parameters(&vars(2), &twice(2)), 2.0);
-        assert_eq!(parameters(&vars(3), &twice(3)), 6.0);
-        assert_eq!(parameters(&vars(4), &twice(4)), 42.0);
-        assert_eq!(parameters(&vars(5), &twice(5)), 1806.0);
-        assert_eq!(parameters(&vars(6), &twice(6)), 3263442.0);
+        // the term of the second variable has the most parameters; the
+        // nodes are those above them, and they are all there are when
+        // the term is closed
+        assert_eq!(sizes(1), [(0.0, 4.0)]);
+        assert_eq!(sizes(2), [(2.0, 4.0), (0.0, 10.0)]);
+        assert_eq!(sizes(3).iter().map(|s| s.0).collect::<Vec<_>>(), [4.0, 6.0, 0.0]);
+        assert_eq!(sizes(4).iter().map(|s| s.0).collect::<Vec<_>>(), [6.0, 12.0, 42.0, 0.0]);
+        assert_eq!(sizes(5).iter().map(|s| s.0).collect::<Vec<_>>(), [8.0, 18.0, 84.0, 1806.0, 0.0]);
+        assert!(sizes(5).iter().all(|s| s.1 <= MAX_NODES));
+        // with six variables the term of the second one is too large
+        assert_eq!(sizes(6).len(), 5);
+        assert_eq!(sizes(6)[4].0, 3263442.0);
     }
 
     #[test]
     fn a_term_without_its_variable_has_a_schema() {
-        // the schema has no epsilon term: its translation must still count
+        // the schema has no epsilon term: its quantifiers must still count
         // parameters as the problem does, one per occurrence
         let (mut st, problem) = problem(&["! [Q] : p(@+[E] : (q(b) | q(Q)))"]);
-        assert_eq!(written(&problem), ["(! [X1,Y] : ((q(b) | q(X1)) => (q(b) | q(X1))))"]);
+        assert_eq!(written(&mut st, &problem), ["((q(b) | q(X1)) => (q(b) | q(X1)))"]);
         assert!(st.per_occurrence);
         assert_eq!(problem.lift(&mut st).map(|l| l.len()), Some(2));
     }
 
     #[test]
     fn no_schema_without_epsilon_terms() {
-        let (st, problem) = problem(&["! [X] : ? [Y] : r(X, Y)", "~ r(a, b)"]);
-        assert!(written(&problem).is_empty() && st.types.iter().all(|t| !t.raw));
+        let (mut st, problem) = problem(&["! [X] : ? [Y] : r(X, Y)", "~ r(a, b)"]);
+        assert!(written(&mut st, &problem).is_empty() && st.types.iter().all(|t| !t.raw));
         assert_eq!(problem.assumptions(), problem.inputs.len());
     }
 }

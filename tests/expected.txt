@@ -659,6 +659,14 @@ eps-quantifier-body-nested.p Theorem              --strategies eres
 eps-quantifier-body-nested.p Theorem              --strategies unit
 eps-quantifier-body-other.p  GaveUp
 eps-quantifier-body-other.p  GaveUp               --strategies eres
+# a block of four quantifiers in the body of a term: the terms of their
+# schemas are too long to write, and are made in the store
+# (tests/output.rs)
+eps-quantifier-body-block.p  Theorem
+eps-quantifier-body-block.p  Theorem              --strategies fifo
+eps-quantifier-body-block.p  Theorem              --strategies cost
+eps-quantifier-body-block.p  Theorem              --strategies eres
+eps-quantifier-body-block.p  Theorem              --strategies unit
 # the type of a quantifier of the input is the type of a written term
 eps-quantifier-type.p        Theorem
 eps-quantifier-type.p        Theorem              --strategies fifo

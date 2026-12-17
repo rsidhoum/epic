@@ -14,8 +14,11 @@ pub struct Problem {
     /// The formulas of the problem, then the equality axioms if it uses
     /// equality.
     pub statements: Vec<Statement>,
-    /// Their translation.
+    /// Their translation; with epsilon terms in the statements, also the
+    /// schemas of these terms (`crate::raw`), before the conjecture.
     pub inputs: Vec<Input>,
+    /// Those schemas, as clauses read them.
+    schemas: Vec<Lifted>,
     /// The types of the symbols of a higher-order problem.
     pub sorts: Option<Sorts>,
     /// The symbols of the statements, for the axiom selection.
@@ -130,33 +133,32 @@ impl Problem {
         }
         let inappropriate = |message| Rejected { status: "Inappropriate", message };
         let mut inputs = translate::translate(st, &statements, sorts.as_ref()).map_err(inappropriate)?;
+        let mut schemas = Vec::new();
         if sorts.is_none() && st.per_occurrence {
-            // the schemas of its epsilon terms, each one the critical
-            // formula of its pair
-            let given = statements.len();
-            let schemas = raw::schemas(st, &mut statements).map_err(inappropriate)?;
-            if !schemas.is_empty() {
-                let added = &statements[given..];
-                let mut more = translate::translate_added(st, added).map_err(inappropriate)?;
-                assert_eq!(more.len(), schemas.len(), "an input per schema");
-                for (input, (place, (e, t))) in more.iter_mut().zip(schemas) {
-                    // nothing new is trusted: the searches get the very
-                    // formula that the constructor of critical formulas
-                    // makes
-                    let critical = st.critical(e, t);
-                    assert_eq!(critical, input.form, "the schema of an epsilon term is not critical");
-                    input.sources = vec![place];
-                    input.critical = Some((e, t));
-                }
-                // the conjecture stays the last input, as `translate::lift`
-                // has it
-                let conjecture = inputs.last().is_some_and(|i| i.role == Role::Conjecture);
-                let at = inputs.len() - conjecture as usize;
-                inputs.splice(at..at, more);
+            let mut more = Vec::new();
+            for schema in raw::schemas(st, &statements).map_err(inappropriate)? {
+                // nothing new is trusted: the searches get the very
+                // formula that the constructor of critical formulas makes
+                let form = st.critical(schema.pair.0, schema.pair.1);
+                assert_eq!(form, schema.lifted.orig, "the schema of an epsilon term is not critical");
+                let critical = Some(schema.pair);
+                more.push(Input {
+                    role: Role::Axiom,
+                    form,
+                    sources: Vec::new(),
+                    choice: Vec::new(),
+                    critical,
+                });
+                schemas.push(schema.lifted);
             }
+            // the conjecture stays the last input, as `translate::lift`
+            // has it
+            let conjecture = inputs.last().is_some_and(|i| i.role == Role::Conjecture);
+            let at = inputs.len() - conjecture as usize;
+            inputs.splice(at..at, more);
         }
         let symbols = Symbols::new(&statements);
-        Ok(Problem { name, statements, inputs, sorts, symbols, hints: Vec::new() })
+        Ok(Problem { name, statements, inputs, schemas, sorts, symbols, hints: Vec::new() })
     }
 
     /// The number of input formulas that are assumptions: all of them, but
@@ -206,7 +208,8 @@ impl Problem {
                 || sine.is_some() && levels.get(k) == Some(&UNREACHED)
                 || unused.get(k) == Some(&true)
         };
-        let all = |i: &Input| i.sources.iter().all(|&k| left_out(k));
+        // (the schema of an epsilon term comes from no statement, and stays)
+        let all = |i: &Input| i.critical.is_none() && i.sources.iter().all(|&k| left_out(k));
         let reached =
             |i: &Input| i.sources.iter().map(|&k| levels.get(k).copied().unwrap_or(0)).min().unwrap_or(0);
         let higher = self.sorts.as_ref().map(|sorts| {
@@ -236,14 +239,17 @@ impl Problem {
         statements.extend(defined.iter().map(|d| d.0.clone()));
         inputs.extend(defined.iter().map(|d| d.1.clone()));
         let symbols = self.symbols.clone();
-        let hints = self.hints.clone();
-        Some(Problem { name: self.name.clone(), statements, inputs, sorts: None, symbols, hints })
+        let (schemas, hints) = (self.schemas.clone(), self.hints.clone());
+        Some(Problem { name: self.name.clone(), statements, inputs, schemas, sorts: None, symbols, hints })
     }
 
     /// The formulas with their epsilon terms of universal force read as
     /// variables; `None` if they do not match the input formulas.
     pub fn lift(&self, st: &mut Store) -> Option<Vec<Lifted>> {
-        let lifted = translate::lift(st, &self.statements, self.sorts.as_ref()).ok()?;
+        let mut lifted = translate::lift(st, &self.statements, self.sorts.as_ref()).ok()?;
+        // the schemas come before the conjecture, as among the inputs
+        let at = lifted.len() - self.has_conjecture() as usize;
+        lifted.splice(at..at, self.schemas.iter().cloned());
         let matches = lifted.len() == self.inputs.len()
             && lifted.iter().zip(&self.inputs).all(|(l, i)| l.orig == i.form);
         matches.then_some(lifted)

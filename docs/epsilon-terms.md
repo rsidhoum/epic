@@ -58,7 +58,11 @@ over the variables of the term (a closed term has the schema
 in the problem and the epsilon terms in their bodies: nested terms, and
 the terms of the quantifiers of a body (`examples/eps-nested-schema.p`,
 `examples/eps-quantifier-body.p`). A term that is an instance of
-another one needs no schema of its own.
+another one needs no schema of its own. The schemas are built as terms
+and never written: the epsilon term of a quantifier has its body once
+per occurrence of its variable, and those of a block of four
+quantifiers are far too long to write
+(`examples/eps-quantifier-body-block.p`).
 
 The formulas of the problem are refuted by critical formulas exactly
 when, with these schemas, they are unsatisfiable in first-order logic,
@@ -89,8 +93,9 @@ among the critical formulas.
 - **Terms with many variables.** In such a problem the epsilon term of
   a quantifier has one parameter per occurrence of each outer variable,
   and their number grows very fast with the number of nested
-  quantifiers. The schema of a term with five variables has six, and
-  is too large to translate. The problem then gets no schema at all
+  quantifiers. The schema of a term with five variables has six: the
+  epsilon term of one of them would have millions of parameters, and
+  εpic does not build it. The problem then gets no schema at all
   (`-v`: `schemas of epsilon terms too large`), and the searches read
   it as they did before there were schemas: they may miss a refutation
   that needs a critical formula as the one of `E(a)` above
