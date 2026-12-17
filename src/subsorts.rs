@@ -116,6 +116,27 @@ impl Subsorts {
         self.vars.get(&(k, v)).copied()
     }
 
+    /// The sorts of the variables of `t`, a term that fills a place of
+    /// sort `sort`, added to `out` by variable: a variable has the sort of
+    /// the place where it stands. In a well-sorted term every place of a
+    /// variable has one sort; otherwise the first one met is kept.
+    pub fn vars_of(&self, st: &Store, t: TermId, sort: Option<u32>, out: &mut FxHashMap<u32, u32>) {
+        match &st.terms[t as usize].node {
+            TermNode::Var(v) => {
+                if let Some(s) = sort {
+                    out.entry(*v).or_insert(s);
+                }
+            }
+            TermNode::App(f, args) => {
+                for (j, &a) in args.iter().enumerate() {
+                    if !st.is_ground(a) {
+                        self.vars_of(st, a, self.place(*f, j as u32 + 1), out);
+                    }
+                }
+            }
+        }
+    }
+
     /// The most elements that a model needs in sort `s`, if it is bounded:
     /// the number of its constants, at least 1.
     pub fn bound(&self, s: u32) -> Option<u32> {
@@ -396,6 +417,24 @@ mod tests {
         }
         assert!(epsilon >= 3, "{epsilon}");
         well_sorted(&st, &s);
+    }
+
+    /// A variable of a term has the sort of the place where it stands: in
+    /// sorts-fmb.p, the argument of f is of the sort of d.
+    #[test]
+    fn a_variable_has_the_sort_of_its_place() {
+        let (mut st, problem) = example("sorts-fmb.p");
+        let s = of_inputs(&st, &problem);
+        let (f, d) = (st.sym("f", 1, false), st.sym("d", 0, false));
+        let x = st.var(0);
+        let t = st.app(f, vec![x]);
+        let mut out = FxHashMap::default();
+        s.vars_of(&st, t, s.of_term(&st, t), &mut out);
+        assert!(s.place(d, 0).is_some());
+        assert_eq!(out.get(&0).copied(), s.place(d, 0));
+        // the first sort met is kept
+        s.vars_of(&st, x, Some(u32::MAX), &mut out);
+        assert_eq!(out.get(&0).copied(), s.place(d, 0));
     }
 
     /// The sorts of the clauses of an example, as `fmb` reads them.

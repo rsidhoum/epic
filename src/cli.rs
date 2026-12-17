@@ -332,6 +332,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             learn: 0,
             learn_factor: 2,
             grounding: instgen::Grounding::First,
+            sorts: false,
             soft: false,
             subsumption: false,
             model: false,

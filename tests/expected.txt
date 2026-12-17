@@ -452,6 +452,13 @@ grounding.p                  Unsatisfiable        --strategies fifo:gt=cmax,cost
 grounding.p                  Unsatisfiable        --strategies fifo:gt=new,fifo:gt=max,cost:gt=min,cost:gt=first
 group.p                      Unsatisfiable        --strategies fifo:gt=cmax,fifo:gt=new
 ho-choice.p                  Theorem              --strategies fifo:lam:gt=new
+# fifo:gts, cost:gts: a grounding term per inferred sort (sorts-gts.p: 1
+# round, against 3 with one term); with model, an argument of another
+# sort than its place reads as the term of that sort (sorts-herbrand.p);
+# with equality, one term for all (group.p)
+sorts-gts.p                  Unsatisfiable        --strategies fifo:gts,cost:gts:gt=max
+sorts-herbrand.p             Satisfiable          --strategies fifo:gts:model,cost:gts:model
+group.p                      Unsatisfiable        --strategies fifo:gts
 soft.p                       Unsatisfiable        --strategies fifo:soft,cost:soft
 group.p                      Unsatisfiable        --strategies fifo:soft
 ho-induction.p               Theorem              --strategies fifo:lam:soft

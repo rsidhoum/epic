@@ -57,7 +57,8 @@ fn examples_have_the_expected_status() {
 /// The searches for models never find one for a theorem of
 /// `tests/expected.txt`, 1 s each (`cargo test --release -- --ignored`):
 /// fmb and herbrand, then with sorts, then instance generation with
-/// `model` (apart: it proves most of them at once).
+/// `model`, without and with sorts (apart: it proves most of them at
+/// once).
 #[test]
 #[ignore]
 fn no_model_for_theorems() {
@@ -76,7 +77,13 @@ fn no_model_for_theorems() {
     files.sort_unstable();
     files.dedup();
     let mut failures = Vec::new();
-    for strategies in ["fmb,herbrand", "fmb:sorts,herbrand:sorts", "fifo:model,cost:model"] {
+    let groups = [
+        "fmb,herbrand",
+        "fmb:sorts,herbrand:sorts",
+        "fifo:model,cost:model",
+        "fifo:gts:model,cost:gts:model",
+    ];
+    for strategies in groups {
         for file in &files {
             let out = Command::new(env!("CARGO_BIN_EXE_epic"))
                 .args(["-t", "1", "--no-proof", "--strategies", strategies])

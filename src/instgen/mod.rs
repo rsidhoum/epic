@@ -14,11 +14,12 @@
 //! An *instance* of a schema is a substitution of its variables by terms
 //! that may still contain variables. Every instance is represented in the
 //! SAT problem by its grounding with the designated closed term `bot` (the
-//! first constant, or another one with `gt=`, see `grounding`), as a
-//! chain of critical formulas. Whether a nested epsilon term currently acts
-//! as a universal quantifier (it is active, so its variable is kept) or as a
-//! witness (it is not, so the variable is put back to the nested term)
-//! depends on M: this gives the *variants* of an instance.
+//! first constant, or another one with `gt=`, or one per inferred sort
+//! with `gts`, see `grounding`), as a chain of critical formulas. Whether
+//! a nested epsilon term currently acts as a universal quantifier (it is
+//! active, so its variable is kept) or as a witness (it is not, so the
+//! variable is put back to the nested term) depends on M: this gives the
+//! *variants* of an instance.
 //!
 //! For the current variant of an instance of an active schema we *select*
 //! literals that justify its matrix in M; so we do for the input formulas
@@ -87,6 +88,8 @@ use crate::queues::{Class, Crit, Plan, Queues};
 use crate::refutation::{Pair, Refutation};
 use crate::store::{AtomId, FId, FNode, Store, SymId, TermId};
 use crate::strategy::{Outcome, Search, Step};
+use crate::subsorts::{self, Subsorts};
+use crate::tptp;
 use crate::unify::Unifier;
 pub use comb::Comb;
 use conflict::{Lit, Pending};
@@ -107,6 +110,9 @@ pub struct Options {
     pub batch: usize,
     /// The constant that grounds the instances (see `grounding`).
     pub grounding: Grounding,
+    /// A grounding term per inferred sort, taken by `grounding` among the
+    /// constants of the sort (see `grounding::by_sort`); not with equality.
+    pub sorts: bool,
     /// The heaviest witness of a critical formula (`--max-weight`, or `wN`
     /// of the strategy).
     pub max_weight: u32,
@@ -221,6 +227,13 @@ fifo:gt=G, cost:gt=G
             cmax, cmin (the constant most, or least,
             frequent in the conjecture), max, min
             (in the problem), as E's --satcheck
+fifo:gts, cost:gts
+            infer sorts, and ground the variables
+            of each sort with its own term, taken by
+            gt=G among the constants of the sort, as
+            iProver's --sub_typing; not with
+            equality; with model, a term of another
+            sort than its place reads as that term
 fifo:model, cost:model
             once no conflict is left, without
             function symbols: the last SAT model,
@@ -268,6 +281,8 @@ pub struct Settings {
     pub age_ratio: Option<u32>,
     /// See `Options::grounding`.
     pub grounding: Grounding,
+    /// See `Options::sorts`.
+    pub sorts: bool,
     /// See `Options::soft`.
     pub soft: bool,
     /// See `Options::subsumption`.
@@ -311,6 +326,7 @@ impl Settings {
             ("subs", None) => self.subsumption = true,
             ("model", None) => self.model = true,
             ("nofacts", None) => self.nofacts = true,
+            ("gts", None) => self.sorts = true,
             ("act", Some(n)) if n > 0 => self.activity = n,
             ("learn", Some(n)) if n > 0 => self.learn = n,
             ("lf", Some(n)) if n > 0 => self.learn_factor = n,
@@ -334,6 +350,7 @@ impl Settings {
             (self.subsumption, "subs"),
             (self.model, "model"),
             (self.nofacts, "nofacts"),
+            (self.sorts, "gts"),
         ];
         let mut out: Vec<String> = flags.iter().filter(|f| f.0).map(|f| f.1.to_string()).collect();
         let numbers = [
@@ -480,6 +497,9 @@ pub struct InstGen<'a> {
     /// The subformulas of the critical formula whose atoms are looked up
     /// in `foreign_atoms`.
     walked: FxHashSet<FId>,
+    /// With `gts`, on a problem without equality: the inferred sorts, and
+    /// the grounding term of each.
+    sorted: Option<(Subsorts, Vec<TermId>)>,
 }
 
 /// Are the closed terms `tuple` an instance of the arguments `pattern`?
@@ -563,6 +583,7 @@ impl<'a> Search<'a> for InstGen<'a> {
             .as_ref()
             .map_or_else(String::new, |l| format!(" guesses {} unfoldings {}", l.guesses, l.unfoldings))
             + &self.eq.as_ref().map_or_else(String::new, Equality::statistics)
+            + &self.sorts_statistics()
     }
 }
 
@@ -618,6 +639,7 @@ impl<'a> InstGen<'a> {
             foreign_atoms: FxHashSet::default(),
             taken: 0,
             walked: FxHashSet::default(),
+            sorted: None,
         };
         me.left_out = using.left_out;
         let forms: Vec<(FId, bool)> = (me.left_out.iter().zip(&using.goal).enumerate())
@@ -626,6 +648,13 @@ impl<'a> InstGen<'a> {
             .collect();
         if let Some(t) = grounding::term(me.r.st, opts.grounding, &forms) {
             me.r.bot = t;
+        }
+        // with equality the sorts may not be sound, and its code has one
+        // grounding term
+        if opts.sorts && problem.sorts.is_none() && !tptp::uses_equality(&problem.statements) {
+            let inferred = Subsorts::of_formulas(me.r.st, forms.iter().map(|f| f.0));
+            let bots = grounding::by_sort(me.r.st, opts.grounding, &forms, &inferred, me.r.bot);
+            me.sorted = Some((inferred, bots));
         }
         if opts.selection.uses_conjecture() || opts.plan.is_some_and(|p| p.uses(Crit::Far)) {
             for (i, goal) in problem.goals(None).into_iter().enumerate() {
@@ -845,11 +874,25 @@ impl<'a> InstGen<'a> {
         }
     }
 
+    /// With `gts`: the sorts, and the grounding terms (one per sort, or
+    /// one for all where the setting does not apply), for `-v`.
+    fn sorts_statistics(&self) -> String {
+        match &self.sorted {
+            Some((sorts, bots)) => {
+                let distinct: FxHashSet<TermId> = bots.iter().copied().collect();
+                format!(" sorts {} bots {}", sorts.count(), distinct.len())
+            }
+            None if self.opts.sorts => " bots 1".to_string(),
+            None => String::new(),
+        }
+    }
+
     /// Once saturated, with `model`: the answer satisfiable if a
     /// structure on the closed terms of the lifted inputs passes the
     /// check, else the search stops. Two are tried: the last model of the
     /// SAT solver, where an atom outside it is false, then the one of the
-    /// selected literals.
+    /// selected literals. With `gts`, both are mapped back (see
+    /// `map_back`).
     fn check_model(&mut self) -> Step {
         let Some(mut hu) = herbrand::universe(self.r.st, self.problem) else {
             return Step::Stopped("nothing new, and no model: the closed terms are too many");
@@ -863,12 +906,43 @@ impl<'a> InstGen<'a> {
         let selected = self.selected_structure(&hu, &m);
         for m in std::iter::once(m).chain(selected) {
             self.stats.structures += 1;
+            let m = self.map_back(m, &hu);
             if let Ok(checked) = model::check(self.r.st, self.problem, m) {
                 self.model = Some(checked);
                 return Step::Done(Outcome::Satisfiable);
             }
         }
         Step::Stopped("nothing new, and no structure passes the check of a model")
+    }
+
+    /// With `gts`: the structure `m` on the domain `hu`, where an argument
+    /// of another sort than its place reads as the grounding term of that
+    /// sort (or its first term in `hu`). The SAT problem has only atoms
+    /// whose arguments are of the sorts of their places, so an atom with
+    /// another one says nothing; the grounding term stands for the terms
+    /// that no instance tells apart. As for `herbrand:sorts`, every
+    /// clause true at the tuples of the sorts is then true at every tuple
+    /// (see `subsorts`). Without `gts`, `m` itself.
+    fn map_back(&self, mut m: Structure, hu: &[TermId]) -> Structure {
+        let Some((sorts, bots)) = &self.sorted else { return m };
+        let st = &*self.r.st;
+        let of: Vec<Option<u32>> = hu.iter().map(|&t| sorts.of_term(st, t)).collect();
+        let stands = |s: u32| {
+            let bot = hu.iter().position(|&t| t == bots[s as usize]).filter(|&i| of[i] == Some(s));
+            bot.or_else(|| of.iter().position(|&x| x == Some(s)))
+        };
+        // per element, the one it reads as in sort `s`
+        let map = |s: Option<u32>| -> Vec<u32> {
+            let to = s.and_then(stands);
+            (0..hu.len()).map(|i| to.filter(|_| of[i] != s).unwrap_or(i) as u32).collect()
+        };
+        let n = m.n;
+        for (&p, table) in m.preds.iter_mut() {
+            let arity = st.syms[p as usize].arity;
+            let maps: Vec<Vec<u32>> = (1..=arity).map(|j| map(sorts.place(p, j))).collect();
+            *table = subsorts::map_back(n, table, &maps);
+        }
+        m
     }
 
     /// The structure `m` where the predicates are those that the literals

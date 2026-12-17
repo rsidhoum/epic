@@ -253,6 +253,17 @@ impl InstGen<'_> {
         let mut nested: Vec<TermId> = Vec::with_capacity(n);
         let mut chain = Vec::new();
         let (mut tm, mut vm, mut bm) = (FxHashMap::default(), FxHashMap::default(), FxHashMap::default());
+        // with `gts`: the sort of each variable of the instance, from the
+        // place where it stands (`Vi` is a witness for `templates[i]`, so
+        // it has the sort of its value); each is grounded with the term of
+        // its sort
+        let mut zs: FxHashMap<u32, u32> = FxHashMap::default();
+        if let Some((sorts, _)) = &self.sorted {
+            for (&t, &template) in theta.iter().zip(&templates) {
+                sorts.vars_of(self.r.st, t, sorts.of_term(self.r.st, template), &mut zs);
+            }
+        }
+        let bots = self.sorted.as_ref().map(|s| &s.1);
         for v in 0..n {
             let nv = {
                 let venv = |x: u32| vals.get(x as usize).copied();
@@ -272,7 +283,7 @@ impl InstGen<'_> {
                 te.push(d);
                 vals.push(nv);
             } else {
-                let benv = |_: u32| Some(bot);
+                let benv = |z: u32| Some(bots.and_then(|b| Some(b[*zs.get(&z)? as usize])).unwrap_or(bot));
                 let val = self.r.st.subst_term(theta[v], &benv, &mut bm);
                 te.push(theta[v]);
                 vals.push(val);

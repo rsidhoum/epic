@@ -214,6 +214,7 @@ mod tests {
             subsumption: false,
             model: false,
             nofacts: false,
+            sorts: false,
         };
         let mut comb = Comb::new(InstGen::new(r, options, using, &problem, false), eres);
         comb.slice = slice;
