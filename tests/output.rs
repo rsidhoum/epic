@@ -1,8 +1,8 @@
 //! What εpic prints beside the status: the answers to questions and
 //! existential conjectures, the names of terms in a proof, the proof as a
 //! graph, the figures of the proof; and what it prints instead of
-//! searching: the translation, the clauses; and what it prints for several
-//! problems.
+//! searching: the translation, the clauses, the strategies with their
+//! times; and what it prints for several problems.
 
 use std::path::Path;
 use std::process::Command;
@@ -320,6 +320,23 @@ fn clauses() {
         epic(&["--print-clauses"]),
         "% --print-clauses: not for this problem (its epsilon terms have no schemas)\n"
     );
+}
+
+/// --time-scale multiplies the times of the strategies of the list, and
+/// changes nothing else: --print-strategies shows them. With 1 they are
+/// as written. A scale that is not positive, or that takes a time out of
+/// the range of a duration, is refused: nothing is printed.
+#[test]
+fn time_scale() {
+    let list = |scale: &str| {
+        run(&["--print-strategies", "-s", "eres@0.3,unit:neg,fifo@2", "--time-scale", scale], "epr.p")
+    };
+    assert_eq!(list("0.25"), "eres@0.075\nunit:neg\nfifo@0.5\n");
+    assert_eq!(list("4"), "eres@1.2\nunit:neg\nfifo@8\n");
+    assert_eq!(list("1"), "eres@0.3\nunit:neg\nfifo@2\n");
+    for bad in ["0", "-2", "inf", "nan", "1e30", "1e-12"] {
+        assert_eq!(list(bad), "", "{bad}");
+    }
 }
 
 /// With several problems, each runs in a process of its own, in order,

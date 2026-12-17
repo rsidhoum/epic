@@ -4,6 +4,7 @@ use crate::strategy::Strategy;
 use crate::{eres, fmb, herbrand, instgen, schedule, unit};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 const USAGE: &str = "\
 usage: epic [options] FILE...
@@ -192,6 +193,9 @@ Strategies:
       --repeat          once every strategy of a schedule has stopped,
                         run again those that used all their time, with
                         twice the time of the round before
+      --time-scale F    multiply the time of every NAME@SECONDS by F; a
+                        schedule made for N threads takes as long on C
+                        threads with F = C/N
       --processes       run each strategy in a child process of its own
                         (epic with -s and -t), at most --cores at a
                         time, in turn as a schedule: a child that runs
@@ -341,6 +345,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     };
     let mut strategies = "default".to_string();
     let mut table = None;
+    let mut scale: f64 = 1.0;
     let mut args = args;
     let mut kept = Vec::new();
     while let Some(arg) = args.next() {
@@ -380,6 +385,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--schedule" => table = Some(value()?),
             "--cores" => a.cores = parse_value(&arg, &value()?)?,
             "--repeat" => a.repeat = true,
+            "--time-scale" => scale = parse_value(&arg, &value()?)?,
             "--processes" => a.processes = true,
             "--memory-limit" => a.memory_limit = Some(parse_value(&arg, &value()?)?),
             "--shares" => {
@@ -405,13 +411,16 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
     if a.soft_time.is_some_and(|s| !(s >= 0.0 && s.is_finite())) {
         return Err("the soft time limit must not be negative".into());
     }
+    if !(scale > 0.0 && scale.is_finite()) {
+        return Err("the time scale must be positive".into());
+    }
     let mut rules = match table {
         Some(file) => schedule::read(Path::new(&file))?,
         None => Vec::new(),
     };
     rules.extend(schedule::builtin());
     for (pattern, names) in rules {
-        let list = names.iter().map(|name| parse_strategy(name)).collect::<Result<_, _>>()?;
+        let list = names.iter().map(|name| parse_strategy(name, scale)).collect::<Result<_, _>>()?;
         a.schedule.push((pattern, list));
     }
     a.list = strategies
@@ -419,7 +428,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Command, String> {
         .map(|name| match name {
             "default" => Ok(Entry::Default),
             "models" => Ok(Entry::Models),
-            _ => parse_strategy(name).map(|s| Entry::One(Box::new(s))),
+            _ => parse_strategy(name, scale).map(|s| Entry::One(Box::new(s))),
         })
         .collect::<Result<_, _>>()?;
     if a.cores == 0 {
@@ -465,6 +474,18 @@ fn parse_value<T: FromStr>(option: &str, value: &str) -> Result<T, String> {
     value.parse().map_err(|_| format!("{option}: bad value {value}"))
 }
 
-fn parse_strategy(name: &str) -> Result<Strategy, String> {
-    Strategy::parse(name).ok_or_else(|| format!("unknown strategy {name}"))
+/// The strategy `name`; its time, if it has one, is multiplied by `scale`
+/// (`--time-scale`). With 1 nothing is done, so that the strategy keeps
+/// its time and its name to the last digit. The search, `--repeat`,
+/// `--processes` and `--print-strategies` only see the scaled time: a
+/// child of `--processes` gets it as its time limit, not the scale.
+fn parse_strategy(name: &str, scale: f64) -> Result<Strategy, String> {
+    let s = Strategy::parse(name).ok_or_else(|| format!("unknown strategy {name}"))?;
+    match s.time() {
+        Some(t) if scale != 1.0 => match Duration::try_from_secs_f64(t.as_secs_f64() * scale) {
+            Ok(t) if !t.is_zero() => Ok(s.with_time(Some(t))),
+            _ => Err(format!("--time-scale {scale}: the time of {name} is out of range")),
+        },
+        _ => Ok(s),
+    }
 }
