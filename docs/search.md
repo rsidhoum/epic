@@ -291,6 +291,43 @@ last subsumers), `sub_short` (subsumers found by the exact trees),
 `sub_cands` (clauses that the indexes returned), `sub_steps` (literal
 matches), `sub_hard` (full tests whose search took more than 1000
 matches) and `us_subsume` (microseconds in all of it).
+## Names for closed terms
+
+Two settings of `eres` do not order the clauses: they shorten the terms
+of the problem before the search. They act on problems with equality,
+when it is native (not with `eres:axioms`), and not in higher-order
+problems.
+
+A closed term `t` gets a *name*, the epsilon term `e = eps x. x = t`,
+kept as a constant. Its critical formula at `t` is `(t = t) => (e = t)`,
+which gives the unit clause `t = e`; in the default order a constant is
+below every term that is not one, so the unit rewrites `t` to `e`
+everywhere. The units are given before the other input clauses, the
+smallest term first, each with the names of its parts in it: `g(f(a))`
+gives `f(a) = e1` and `g(e1) = e2`.
+
+| Setting | |
+|---|---|
+| `tgt` | name the closed subterms of the goal clauses, constants apart, as Twee's goal transformation (Vampire's `tgt=ground`): the search works on the terms of the goal from the inside |
+| `insN` | name the closed sides of at least N symbols of the inequations of the input clauses (`ins` is `ins10`), as Vampire's inequality splitting: `s != t \| C` becomes `s != e \| C`, and `t` is rewritten apart, in its unit `t = e` |
+
+Both may be set: a term is named once, and at most 64 terms are. A term
+that the order does not put above its name gets none (with `lpo` and a
+precedence that puts the epsilon symbols above the others,
+`prec=arity+eps`). `-v` counts the terms as `named` and `unnamed`.
+
+Other provers add a new constant or a new predicate here. A name is an
+epsilon term, so nothing is added to the calculus: what a proof says of
+a name is its critical formula, an instance of the critical axiom as any
+other, checked with the rest, and the proof introduces the name by its
+choice axiom `(? [X0] : X0 = t) => e = t`. One thing is particular to
+names. εpic keeps any other `eps x. x = t` as `eps_k(t)`, with `t` an
+argument of the symbol of `eps x. x = X1`, and that term is above `t`
+in every order; the name is the same epsilon term as a symbol without
+arguments. The two are different terms for the search. That is sound: a
+refutation that takes them for two terms is still a refutation when
+they are one. With `--answers`, a name in an answer is printed as the
+term it names.
 
 ## Examples
 
@@ -313,10 +350,14 @@ unit:w32:deepen                  facts of at most 32 symbols, then 64, ...
 eres:seed7:q=1age/4rnd           a random order, the same for seed 7
 eres:idx=fv                      long clauses find their subsumers by
                                  feature vectors
+eres:tgt                         the terms of the goal named, on a problem
+                                 with equality
+eres:ins10                       the sides of inequations of 10 symbols or
+                                 more named
 ```
 
 `-v` prints the counters of the search: `given`, `kept`, and those of
 the settings (`unqueued`, `unsupported`, `limited`, `pruned`, `hinted`,
-`hints_met`, `deepened`; `given_cut` for `udel`, `kept_deleted` and
-`kept_made` for `kdel`, `contract_passes`, `contract_subsumed` and
-`contract_cut` for `contractN`).
+`hints_met`, `deepened`, `named`, `unnamed`; `given_cut` for `udel`,
+`kept_deleted` and `kept_made` for `kdel`, `contract_passes`,
+`contract_subsumed` and `contract_cut` for `contractN`).
