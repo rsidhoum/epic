@@ -65,7 +65,11 @@
 //! the SAT solver (`herbrand::structure`), and the one that the selected
 //! literals give, as in Inst-Gen (`selected_structure`). The answer is
 //! satisfiable if `model::check` accepts one of them.
+//!
+//! With `resN`, `eres` runs in turn with the search, on its SAT problem
+//! (see `comb`).
 
+mod comb;
 mod conflict;
 mod equality;
 mod grounding;
@@ -84,6 +88,7 @@ use crate::refutation::{Pair, Refutation};
 use crate::store::{AtomId, FId, FNode, Store, SymId, TermId};
 use crate::strategy::{Outcome, Search, Step};
 use crate::unify::Unifier;
+pub use comb::Comb;
 use conflict::{Lit, Pending};
 use equality::Equality;
 pub use grounding::Grounding;
@@ -223,6 +228,17 @@ fifo:model, cost:model
             as a structure on the closed terms, is
             a model of the problem if it passes the
             check by evaluation
+fifo:resN, cost:resN
+            eres in turn with the search, on its SAT
+            problem, as iProver's --comb_mode with
+            --res_to_prop_solver active: a turn of
+            eres gives N clauses and adds them, with
+            their variables at one constant, to the
+            SAT problem; then the search makes a
+            round. The proofs certify the critical
+            formulas of both searches. Not with gt=;
+            a higher-order problem gets the search
+            alone
 ";
 
 /// What the strategy string sets: `fifo` or `cost`, and their settings.
@@ -260,6 +276,9 @@ pub struct Settings {
     pub model: bool,
     /// See `Options::nofacts`.
     pub nofacts: bool,
+    /// If not 0: `eres` runs in turn with the search, on its SAT problem,
+    /// this many given clauses a turn (see `comb`).
+    pub res: u32,
 }
 
 impl Settings {
@@ -274,6 +293,10 @@ impl Settings {
         }
         if let Some(g) = s.strip_prefix("gt=") {
             let Some(g) = Grounding::parse(g) else { return false };
+            // with `res`, both searches ground at the same constant
+            if self.res > 0 && g != Grounding::First {
+                return false;
+            }
             self.grounding = g;
             return true;
         }
@@ -294,6 +317,7 @@ impl Settings {
             ("batch", Some(n)) if n > 0 => self.batch = n,
             ("w", Some(n)) if n > 0 => self.max_weight = n,
             ("r", Some(n)) => self.age_ratio = Some(n),
+            ("res", Some(n)) if n > 0 && self.grounding == Grounding::First => self.res = n,
             _ => return false,
         }
         true
@@ -318,6 +342,7 @@ impl Settings {
             (self.learn, "learn"),
             (self.learn_factor, "lf"),
             (self.batch, "batch"),
+            (self.res, "res"),
         ];
         out.extend(numbers.iter().filter(|n| n.0 != 0).map(|n| format!("{}{}", n.1, n.0)));
         out.extend(self.age_ratio.map(|n| format!("r{n}")));
@@ -444,6 +469,17 @@ pub struct InstGen<'a> {
     subsumers: Option<Subsumers>,
     /// With `model`: the model, once checked.
     model: Option<Checked>,
+    /// With `resN`: the critical formulas that only `eres` has added to
+    /// the SAT problem, and the atoms that came with them. They are new
+    /// to this search: once it makes one of them itself, it registers the
+    /// terms as it does for any critical formula (see `comb`).
+    foreign: FxHashMap<Pair, FId>,
+    foreign_atoms: FxHashSet<AtomId>,
+    /// How many of those formulas it has made itself.
+    taken: usize,
+    /// The subformulas of the critical formula whose atoms are looked up
+    /// in `foreign_atoms`.
+    walked: FxHashSet<FId>,
 }
 
 /// Are the closed terms `tuple` an instance of the arguments `pattern`?
@@ -578,6 +614,10 @@ impl<'a> InstGen<'a> {
             hints: Vec::new(),
             subsumers: opts.subsumption.then(Subsumers::default),
             model: None,
+            foreign: FxHashMap::default(),
+            foreign_atoms: FxHashSet::default(),
+            taken: 0,
+            walked: FxHashSet::default(),
         };
         me.left_out = using.left_out;
         let forms: Vec<(FId, bool)> = (me.left_out.iter().zip(&using.goal).enumerate())
@@ -684,15 +724,30 @@ impl<'a> InstGen<'a> {
 
     /// Add a critical formula to the SAT problem.
     fn add_critical(&mut self, (e, t): Pair) {
+        let mut form = None;
         if self.r.contains((e, t)) {
-            return;
+            // one that only `eres` has added is new to this search
+            form = self.foreign.remove(&(e, t));
+            if form.is_none() {
+                return;
+            }
+            self.taken += 1;
         }
         // a term of a raw type is a function term: its activity says nothing
         let st = &*self.r.st;
         if !st.eps_type(e).is_some_and(|k| self.quiet(k) || st.types[k as usize].raw) {
             self.ensure_act(e);
         }
-        let atoms = self.r.add((e, t));
+        let mut atoms = self.r.add((e, t));
+        if !self.foreign_atoms.is_empty()
+            && let Some(f) = form.or_else(|| self.r.last_form())
+        {
+            // and so are its atoms that came with a formula of `eres`
+            let mut all = Vec::new();
+            self.walked.clear();
+            grounding::atoms_of(self.r.st, f, &mut self.walked, &mut all);
+            atoms.extend(all.into_iter().filter(|a| self.foreign_atoms.remove(a)));
+        }
         self.register(atoms);
     }
 

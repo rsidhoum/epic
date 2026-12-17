@@ -99,7 +99,7 @@ pub fn term(st: &mut Store, which: Grounding, forms: &[(FId, bool)]) -> Option<T
 }
 
 /// The atoms of a formula, each once.
-fn atoms_of(st: &Store, f: FId, seen: &mut FxHashSet<FId>, out: &mut Vec<AtomId>) {
+pub(super) fn atoms_of(st: &Store, f: FId, seen: &mut FxHashSet<FId>, out: &mut Vec<AtomId>) {
     if !seen.insert(f) {
         return;
     }

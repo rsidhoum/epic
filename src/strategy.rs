@@ -7,7 +7,7 @@ use crate::fmb::{self, Fmb};
 use crate::formulas::{self, Rewritten};
 use crate::herbrand::{self, Herbrand};
 use crate::hol::Lambda;
-use crate::instgen::{self, InstGen};
+use crate::instgen::{self, Comb, InstGen};
 use crate::model::Checked;
 use crate::order;
 use crate::problem::{Problem, Using};
@@ -289,6 +289,13 @@ impl Strategy {
         match self.kind {
             Kind::InstGen(s) => {
                 let mut r = Refutation::new(st, problem, config);
+                // with `res`, eres reads the formulas of the search too,
+                // lifted; a higher-order problem gets the search alone
+                let lifted = match &rewritten {
+                    _ if s.res == 0 || problem.sorts.is_some() => None,
+                    Some(p) => p.lift(r.st),
+                    None => problem.lift(r.st),
+                };
                 search(&mut r, rewritten);
                 let using = problem.using(r.st, s.axioms, self.lambdas, self.noext, self.selection);
                 r.stats.order = self.order.apply(r.st, problem, &using, !self.flat_weights);
@@ -310,6 +317,13 @@ impl Strategy {
                     model: s.model,
                     nofacts: s.nofacts,
                 };
+                if let Some(lifted) = lifted {
+                    // the default eres, a turn of `res` given clauses
+                    let o = eres::Options { satcheck: s.res, axioms: s.axioms, ..Default::default() };
+                    let eres = Eres::new(r.st, &lifted, r.bot, o, &using, config.deadline);
+                    let ig = InstGen::new(r, options, using, problem, self.lambdas);
+                    return Some(Box::new(Comb::new(ig, eres)));
+                }
                 Some(Box::new(InstGen::new(r, options, using, problem, self.lambdas)))
             }
             Kind::Unit(o) => {
@@ -588,6 +602,8 @@ mod tests {
             "cost:model:dism",
             "fifo:nofacts",
             "cost:dism:nofacts",
+            "fifo:res100",
+            "cost:axioms:res10",
             "unit:seed7:rq",
             "unit:act2000:lrs",
             "unit:lrs20:deepen",

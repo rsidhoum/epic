@@ -604,6 +604,21 @@ epr-sat.p                    Satisfiable          --strategies fifo:model
 epr-sat.p                    GaveUp               --strategies fifo
 herbrand-fof.p               CounterSatisfiable   --strategies cost:model
 epr-countersat.p             CounterSatisfiable   --strategies fifo:model
+# fifo:resN, cost:resN: eres in turn with the search, on its SAT problem.
+# On res.p the SAT solver refutes the critical formulas of both searches
+# after 30 given clauses and 31 instances; on cd.p eres has a refutation
+# in its first turn. On epr-sat.p both run out, and the search gives up,
+# or with model answers as without eres. With native equality, the
+# lemma of the refutation of eres goes to the SAT problem too
+# (kbo-weights.p). A higher-order problem gets the search alone
+res.p                        Unsatisfiable        --strategies fifo:res10
+res.p                        Unsatisfiable        --strategies cost:res10
+cd.p                         Unsatisfiable        --strategies fifo:res100
+epr-sat.p                    GaveUp               --strategies fifo:res5
+epr-sat.p                    Satisfiable          --strategies cost:model:res5
+kbo-weights.p                Unsatisfiable        --strategies fifo:res10
+prep-equality.p              Unsatisfiable        --strategies cost:axioms:res10
+ho-choice.p                  Theorem              --strategies fifo:lam:res10
 # --answers: a statement of role question is read as a conjecture;
 # without the option, the role is not supported, as before
 question.p                   Theorem              --strategies eres --answers

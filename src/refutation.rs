@@ -369,6 +369,11 @@ impl<'a> Refutation<'a> {
         self.instances.len()
     }
 
+    /// The critical formula added last.
+    pub fn last_form(&self) -> Option<FId> {
+        self.instances.last().map(|i| i.2)
+    }
+
     pub fn lemmas(&self) -> usize {
         self.lemmas.len()
     }
