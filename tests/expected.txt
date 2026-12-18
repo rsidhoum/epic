@@ -787,19 +787,18 @@ eps-equation.p               Theorem              --strategies eres
 eps-equation.p               Theorem              --strategies unit
 # a block of alternating quantifiers in the body of an epsilon term: with
 # one parameter per occurrence, the clauses of its schema have millions of
-# symbols as trees but a few dozen distinct subterms; eres keeps them, as
-# they are small as dags, and walks each shared subterm once
-# (docs/epsilon-terms.md)
+# symbols as trees but a few dozen distinct subterms; eres and unit keep
+# them, as they are small as dags, and walk each shared subterm once
+# (docs/epsilon-terms.md; the same block in a formula that the proof does
+# not need, eps-unrelated-block.p, is in tests/output.rs: its proof has
+# 37 MB)
 eps-quantifier-body-cycle.p  Unsatisfiable
 eps-quantifier-body-cycle.p  Unsatisfiable        --strategies fifo
 eps-quantifier-body-cycle.p  Unsatisfiable        --strategies cost
 eps-quantifier-body-cycle.p  Unsatisfiable        --strategies eres
+eps-quantifier-body-cycle.p  Unsatisfiable        --strategies unit
 eps-quantifier-body-alternation.p Unsatisfiable
 eps-quantifier-body-alternation.p Unsatisfiable   --strategies fifo
 eps-quantifier-body-alternation.p Unsatisfiable   --strategies cost
 eps-quantifier-body-alternation.p Unsatisfiable   --strategies eres
-# what unit does not prove: it leaves out clauses larger than 50000
-# symbols as trees, and those of alternating quantifiers are, in the body
-# of an epsilon term or in any formula of a problem with one (eres proves
-# this one, see tests/output.rs: its proof has 37 MB)
-eps-unrelated-block.p        GaveUp               --strategies unit
+eps-quantifier-body-alternation.p Unsatisfiable   --strategies unit

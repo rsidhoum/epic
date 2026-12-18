@@ -133,8 +133,8 @@ dropped some (`wN`, and `vN` in `unit`, included) does not give up: it
 starts again from the input, with every limit that dropped clauses
 doubled, as iProver's iterative deepening. It gives up when no limit it
 can raise dropped anything, or none of those can grow any more. The size
-bound (50000 symbols as a tree; in `eres`, in a first-order problem with
-epsilon terms of its own, a clause also has to be large as a dag, see
+bound (50000 symbols as a tree; in a first-order problem with epsilon
+terms of its own, a clause also has to be large as a dag, see
 epsilon-terms.md) is never raised: in `unit` its drops (`large`) start
 nothing again; in `eres` they count as `heavy`, so the weight bound
 doubles until it can grow no more. `-v` counts the starts

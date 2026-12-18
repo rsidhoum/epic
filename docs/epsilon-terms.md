@@ -70,8 +70,8 @@ each epsilon term read as a function term `eps_k(..)`. So every search
 reads the epsilon terms of the problem as plain function terms and the
 schemas as formulas: it needs no rule of its own for them, and it finds
 a refutation when it finds one of that first-order problem. (Its terms,
-written out, can be very large: eres keeps them while they are small as
-dags, unit leaves out the largest clauses, see below.)
+written out, can be very large: eres and unit keep them while they are
+small as dags, see below.)
 
 A schema is no assumption. Translated as a formula is,
 `! [Z,Y] : (A(Y,Z) => A(E(Z),Z))` becomes `A(ty,tz) => A(E(tz),tz)`,
@@ -122,24 +122,23 @@ cnf(c4,plain,(~ r(X0,X1) | r(eps0(X1),X1)),introduced(axiom_of_choice,[],[])).
   ones as parameters, at each occurrence: with four alternating
   quantifiers, written out, a clause can have hundreds of thousands of
   symbols or more, though it has only a few dozen distinct subterms,
-  which εpic shares. eres keeps such a clause: in a first-order problem
-  with epsilon terms of its own, it leaves out only the clauses that are
-  also large as dags, with more than 50000 distinct subterms, or more
-  than 2^20 (1048576) distinct subterms and argument places together,
-  and its walks visit each shared subterm of a large clause once. So
-  eres proves the problems where the block is in the body of an epsilon
-  term (`examples/eps-quantifier-body-alternation.p` and
+  which εpic shares. eres and unit keep such a clause (a fact or rule,
+  in unit): in a first-order problem with epsilon terms of its own, they
+  leave out only the clauses that are also large as dags, with more than
+  50000 distinct subterms, or more than 2^20 (1048576) distinct subterms
+  and argument places together, and their walks visit each shared
+  subterm of a large clause once. So both prove the problems where the
+  block is in the body of an epsilon term
+  (`examples/eps-quantifier-body-alternation.p` and
   `examples/eps-quantifier-body-cycle.p`: the clauses of its schema) or
   in any formula of the problem (`examples/eps-unrelated-block.p`, where
   the epsilon term is not even used). `-v` counts the clauses larger
-  than 50000 symbols as trees that eres kept (`kept_large`). Still left
-  out: in eres, the clauses too large as dags, and in higher-order
-  problems and problems without epsilon terms of their own every clause
-  over 50000 symbols as a tree; in unit, every clause that has more than
-  50000 symbols written out as a tree, so unit misses these refutations.
-  fifo and cost prove all three at once, and so does the default
-  portfolio, which runs them. `--print-clauses`, which writes the
-  clauses out, refuses such a problem (`a clause is too large`).
+  than 50000 symbols as trees that they kept (`kept_large`). Still left
+  out: the clauses too large as dags, and in higher-order problems and
+  problems without epsilon terms of their own, every clause over 50000
+  symbols as a tree. fifo and cost prove all three as well, and so does
+  the default portfolio. `--print-clauses`, which writes the clauses
+  out, refuses such a problem (`a clause is too large`).
 - **Long proofs.** A printed proof writes the epsilon terms out: the
   proof of `examples/eps-unrelated-block.p` has 37 MB, and with five
   nested quantifiers it does not fit in 2 GB. `--no-proof` prints the

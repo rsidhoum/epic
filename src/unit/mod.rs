@@ -34,7 +34,12 @@
 //! give before the end of the search. With `deepen`, a search that runs out
 //! of facts after its limits dropped some starts again from the input with
 //! those limits doubled. On problems with equality, superposition from the
-//! equations among the facts, and rewriting (`equality`).
+//! equations among the facts, and rewriting (`equality`). Input clauses
+//! and facts larger than `MAX_SIZE` as trees are left out; in a
+//! first-order problem with epsilon terms of its own, whose clauses can be
+//! huge trees of a few dozen distinct subterms, only those that are also
+//! large as dags (`under::too_large`), and the walks of the search visit
+//! each shared subterm of a large fact once.
 
 mod equality;
 mod given;
@@ -51,7 +56,9 @@ use crate::rewrite::{Premise, closed_values};
 use crate::store::{AtomId, Store, SymId, TermId};
 use crate::strategy::{Saturate, Status};
 use crate::translate::Lifted;
-use crate::under::{MAX_SIZE, canon_under, resolve_atom, tree_size, unify_atoms, vars_of};
+use crate::under::{
+    MAX_SIZE, canon_under, dag_bound, resolve_atom, too_large, tree_size, unify_atoms, vars_of,
+};
 use crate::unify::Unifier;
 use crate::weights::{Weigher, Weights, goal_symbols};
 use equality::Equality;
@@ -148,20 +155,24 @@ enum Recipe {
 struct Stats {
     pub rules: usize,
     pub input_facts: usize,
-    /// Input clauses left out before the search: their tree is larger than
-    /// `MAX_SIZE`, or their input has more than `MAX_CLAUSES` (counted
-    /// once).
+    /// Input clauses left out before the search: they are too large
+    /// (`under::too_large`), or their input has more than `MAX_CLAUSES`
+    /// (counted once).
     pub large_inputs: usize,
     pub given: usize,
     pub leaves: usize,
     pub generated: usize,
     pub heavy: usize,
     pub kept: usize,
+    /// Facts and rules stored (input or derived) that are larger than
+    /// `MAX_SIZE` as trees: small dags, which the bound on the dag keeps
+    /// (`under::too_large`).
+    pub kept_large: usize,
     /// Recipes kept that no queue takes: never given.
     pub unqueued: usize,
     /// Steps dropped by the set of support; without a goal, every input.
     pub unsupported: usize,
-    /// Facts and rules left out: their tree is larger than `MAX_SIZE`.
+    /// Facts and rules left out: they are too large (`under::too_large`).
     pub large: usize,
     /// Steps dropped by `lrs`: beyond the limits of the queues.
     pub limited: usize,
@@ -400,6 +411,9 @@ pub struct Units {
     hvars: Vec<(u32, u8)>,
     opts: Options,
     bot: TermId,
+    /// Is the size bound on the dag (`under::too_large`)? In a first-order
+    /// problem with epsilon terms of its own.
+    dag: bool,
     u: Unifier,
     /// Input facts, taken first.
     inputs_left: VecDeque<u32>,
@@ -516,6 +530,7 @@ impl Units {
             hvars: Vec::new(),
             opts,
             bot,
+            dag: dag_bound(st, using.higher.is_none()),
             u: Unifier::default(),
             inputs_left: VecDeque::new(),
             rules_left: VecDeque::new(),
@@ -537,7 +552,7 @@ impl Units {
                 continue;
             };
             for (k, c) in clauses.into_iter().enumerate() {
-                if tree_size(st, &c) > MAX_SIZE {
+                if too_large(st, &c, me.dag) {
                     me.stats.large_inputs += 1;
                     continue;
                 }
@@ -576,7 +591,7 @@ impl Units {
         let mut all = Vec::new();
         for (i, l) in lifted.iter().enumerate().filter(|&(i, _)| !using.left_out[i]) {
             let clauses = input_clauses(st, l).unwrap_or_default();
-            let kept = clauses.into_iter().enumerate().filter(|(_, c)| tree_size(st, c) <= MAX_SIZE);
+            let kept = clauses.into_iter().enumerate().filter(|(_, c)| !too_large(st, c, self.dag));
             all.extend(kept.map(|(k, c)| ((i, k), c)));
         }
         let clauses: Vec<&[Lit]> = all.iter().map(|x| &x.1[..]).collect();
@@ -590,6 +605,7 @@ impl Units {
         let r = self.rules.len() as u32;
         let nvars = self.gvars[input as usize].len() as u32;
         let base = (r, (0..nvars).map(|i| st.var(i)).collect());
+        self.count_large(st, &lits);
         let lits = lits.into_boxed_slice();
         let (goal, level) = (self.goals[input as usize], self.levels[input as usize]);
         let eqs = Box::new([]);
@@ -599,6 +615,14 @@ impl Units {
             self.rules_left.push_back(r);
         } else {
             self.index_rule(st, r);
+        }
+    }
+
+    /// Count a fact or rule stored that is larger than `MAX_SIZE` as a
+    /// tree: a small dag that the bound on the dag keeps.
+    fn count_large(&mut self, st: &Store, lits: &[Lit]) {
+        if self.dag && tree_size(st, lits) > MAX_SIZE {
+            self.stats.kept_large += 1;
         }
     }
 
@@ -626,6 +650,7 @@ impl Units {
         if self.fact_of.contains_key(&(atom, s)) {
             return;
         }
+        self.count_large(st, &[(atom, s)]);
         let gv = &self.gvars[input as usize];
         let ids: Box<[u32]> = order.iter().map(|&v| gv[v as usize].0).collect();
         let id = self.facts.len() as u32;
@@ -718,7 +743,7 @@ impl Units {
         let mut memo = FxHashMap::default();
         let atom = resolve_atom(st, &self.u, a, 0, &mut names, &mut memo);
         let n = names.len() as u32;
-        if tree_size(st, &[(atom, s)]) > MAX_SIZE {
+        if too_large(st, &[(atom, s)], self.dag) {
             self.stats.large += 1;
             return None;
         }
@@ -783,7 +808,7 @@ impl Units {
                 return None;
             };
             lit = self.renumber(st, l, &mut n, &mut rule, &mut prem);
-            if tree_size(st, &[lit]) > MAX_SIZE {
+            if too_large(st, &[lit], self.dag) {
                 self.stats.large += 1;
                 return None;
             }
@@ -799,6 +824,7 @@ impl Units {
             || prem.iter().any(|p| self.facts[p.0 as usize].goal);
         let rule_level = rule.as_ref().map(|r| self.rules[r.0 as usize].level);
         let level = prem.iter().map(|p| self.facts[p.0 as usize].level).chain(rule_level).min().unwrap_or(0);
+        self.count_large(st, &[lit]);
         self.facts.push(Fact {
             atom: lit.0,
             val: lit.1,

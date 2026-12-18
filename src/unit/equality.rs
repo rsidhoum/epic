@@ -463,7 +463,7 @@ impl Units {
         if self.simplify(st, &mut lits, &mut eqs) {
             return None;
         }
-        if tree_size(st, &lits) > MAX_SIZE {
+        if too_large(st, &lits, self.dag) {
             self.stats.large += 1;
             return None;
         }
@@ -491,6 +491,7 @@ impl Units {
         let goal = self.rules[base.0 as usize].goal || eqs.iter().any(|e| self.facts[e.0 as usize].goal);
         let levels = eqs.iter().map(|e| self.facts[e.0 as usize].level);
         let level = levels.fold(self.rules[base.0 as usize].level, u32::min);
+        self.count_large(st, &lits);
         self.rules.push(Rule {
             input,
             lits,
