@@ -12,8 +12,15 @@
 //! child each. A position in the tree is a node and an offset into its
 //! tail; the stored lists of one tree have the same number of terms, so
 //! none is a prefix of another, and items sit at branching points.
+//!
+//! A query of generalizations larger than `LARGE` as a tree may be a small
+//! dag whose subterms repeat each other, as the parameters of nested
+//! epsilon terms do, with a flattening far too long to write: it is read
+//! as the retrieval goes (`PDTree::read`), with the same result.
 
 use crate::store::{Store, TermId, TermNode};
+use crate::under::LARGE;
+use rustc_hash::FxHashSet;
 
 const STAR: u32 = u32::MAX;
 const NONE: u32 = u32::MAX;
@@ -71,7 +78,9 @@ fn pattern(st: &Store, t: TermId, out: &mut Vec<u32>, vmap: &mut Vec<u32>) {
     }
 }
 
-/// Flatten the query term `t` of bank `b` under `deref`.
+/// Flatten the query term `t` of bank `b` under `deref`. Past `LARGE`
+/// positions the walk stops soon after, and leaves the flattening
+/// unfinished: the query is then read instead.
 fn walk_by(
     st: &Store,
     t: TermId,
@@ -93,11 +102,155 @@ fn walk_by(
             flat.push(*f);
             vid.push(0);
             for &x in xs.iter() {
+                if flat.len() > LARGE as usize {
+                    break;
+                }
                 walk_by(st, x, b, deref, flat, vid, skip);
             }
         }
     }
     skip[i] = flat.len() as u32;
+}
+
+/// The substitution that changes nothing.
+fn as_is(t: TermId, b: u8) -> (TermId, u8) {
+    (t, b)
+}
+
+/// Are the query subterms `x` and `y` equal under `deref`, as their
+/// flattenings would be? A variable stands for itself in its bank. The
+/// pairs of applications found equal are kept in `equal`, so that two
+/// small dags that are huge trees are compared once per pair of shared
+/// subterms.
+fn equal_under(
+    st: &Store,
+    deref: &dyn Fn(TermId, u8) -> (TermId, u8),
+    x: (TermId, u8),
+    y: (TermId, u8),
+    equal: &mut FxHashSet<((TermId, u8), (TermId, u8))>,
+) -> bool {
+    let (x, y) = (deref(x.0, x.1), deref(y.0, y.1));
+    let (ix, iy) = (&st.terms[x.0 as usize], &st.terms[y.0 as usize]);
+    if x.0 == y.0 && (x.1 == y.1 || ix.ground) {
+        return true;
+    }
+    let (TermNode::App(f, xs), TermNode::App(g, ys)) = (&ix.node, &iy.node) else {
+        return false;
+    };
+    if f != g || ix.ground && iy.ground {
+        return false; // distinct ground terms, or symbol clash
+    }
+    if equal.contains(&(x, y)) {
+        return true;
+    }
+    let same = xs.iter().zip(ys.iter()).all(|(&s, &t)| equal_under(st, deref, (s, x.1), (t, y.1), equal));
+    if same {
+        equal.insert((x, y));
+    }
+    same
+}
+
+/// The argument list of the query itself in a position of `Reading`.
+const ROOT: TermId = u32::MAX;
+
+/// A position in a query that is read: the argument lists being read, each
+/// as the term whose arguments they are (`ROOT` for the query), its bank,
+/// and its next argument. A list read to its end is dropped at once, so the
+/// next subterm is the one of the last list, and the query is read to its
+/// end when no list is left.
+type Frames = Vec<(TermId, u8, u32)>;
+
+/// A query read as the retrieval goes (`PDTree::read`), and the variables
+/// of the stored list being followed.
+struct Reading<'a> {
+    st: &'a Store,
+    args: &'a [TermId],
+    /// The substitution, if any: without one, the query subterms that a
+    /// repeated variable meets are equal if and only if they are the same
+    /// term (they are hash-consed, and all of the query's bank).
+    deref: Option<&'a dyn Fn(TermId, u8) -> (TermId, u8)>,
+    /// Per variable of the stored list: the query subterm it stands for;
+    /// and the variables bound, in order.
+    bound: Vec<Option<(TermId, u8)>>,
+    trail: Vec<u32>,
+    equal: FxHashSet<((TermId, u8), (TermId, u8))>,
+}
+
+impl Reading<'_> {
+    fn list(&self, t: TermId) -> &[TermId] {
+        if t == ROOT { self.args } else { self.st.args(t) }
+    }
+
+    /// The next subterm at `pos` (not at the end), under the substitution.
+    fn next(&self, pos: &Frames) -> (TermId, u8) {
+        let &(t, b, i) = pos.last().unwrap();
+        let x = self.list(t)[i as usize];
+        match self.deref {
+            Some(deref) => deref(x, b),
+            None => (x, b),
+        }
+    }
+
+    /// Past the next subterm.
+    fn pass(&self, pos: &mut Frames) {
+        let (t, _, i) = pos.last_mut().unwrap();
+        *i += 1;
+        if *i as usize == self.list(*t).len() {
+            pos.pop();
+        }
+    }
+
+    /// Into the next subterm `t` of bank `b`, an application: its arguments
+    /// come next.
+    fn enter(&self, pos: &mut Frames, (t, b): (TermId, u8)) {
+        self.pass(pos);
+        if !self.st.args(t).is_empty() {
+            pos.push((t, b, 0));
+        }
+    }
+
+    /// The stored key `key` against the next subterm at `pos` (not at the
+    /// end), as `go_key`; on success, `pos` moves past what the key stands
+    /// for.
+    fn key(&mut self, key: u32, pos: &mut Frames) -> bool {
+        let (t, b) = self.next(pos);
+        if key & VAR == 0 {
+            if !matches!(&self.st.terms[t as usize].node, TermNode::App(f, _) if *f == key) {
+                return false;
+            }
+            self.enter(pos, (t, b));
+            return true;
+        }
+        let k = (key & !VAR) as usize;
+        if self.bound.len() <= k {
+            self.bound.resize(k + 1, None);
+        }
+        match self.bound[k] {
+            None => {
+                self.bound[k] = Some((t, b));
+                self.trail.push(k as u32);
+            }
+            Some(s) => {
+                let same = match self.deref {
+                    Some(deref) => equal_under(self.st, deref, s, (t, b), &mut self.equal),
+                    None => s.0 == t,
+                };
+                if !same {
+                    return false;
+                }
+            }
+        }
+        self.pass(pos);
+        true
+    }
+
+    /// Unbind the variables bound since the trail had length `mark`.
+    fn undo(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            let k = self.trail.pop().unwrap();
+            self.bound[k as usize] = None;
+        }
+    }
 }
 
 impl Node {
@@ -205,13 +358,7 @@ impl PDTree {
         deref: &dyn Fn(TermId, u8) -> (TermId, u8),
         found: &mut dyn FnMut(u32) -> bool,
     ) -> bool {
-        self.flat.clear();
-        self.vid.clear();
-        self.skip.clear();
-        for &a in args {
-            walk_by(st, a, bank, deref, &mut self.flat, &mut self.vid, &mut self.skip);
-        }
-        self.go((0, 0), 0, found)
+        self.generalization(st, args, bank, Some(deref), found)
     }
 
     /// `any_generalization_by` of `args` as they are.
@@ -221,7 +368,39 @@ impl PDTree {
         args: &[TermId],
         found: &mut dyn FnMut(u32) -> bool,
     ) -> bool {
-        self.any_generalization_by(st, args, 0, &|t, b| (t, b), found)
+        self.generalization(st, args, 0, None, found)
+    }
+
+    /// `any_generalization_by`, with no substitution for `None`. The query
+    /// is flattened if it has at most `LARGE` positions: as it is, its size
+    /// says so; under a substitution, the flattening stops past them.
+    /// Otherwise it is read.
+    fn generalization(
+        &mut self,
+        st: &Store,
+        args: &[TermId],
+        bank: u8,
+        deref: Option<&dyn Fn(TermId, u8) -> (TermId, u8)>,
+        found: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
+        if deref.is_none()
+            && args.iter().fold(0u32, |n, &t| n.saturating_add(st.terms[t as usize].size)) > LARGE
+        {
+            return self.read(st, args, bank, None, found);
+        }
+        self.flat.clear();
+        self.vid.clear();
+        self.skip.clear();
+        for &a in args {
+            if self.flat.len() > LARGE as usize {
+                break;
+            }
+            walk_by(st, a, bank, deref.unwrap_or(&as_is), &mut self.flat, &mut self.vid, &mut self.skip);
+        }
+        if self.flat.len() > LARGE as usize {
+            return self.read(st, args, bank, deref, found);
+        }
+        self.go((0, 0), 0, found)
     }
 
     /// Every item stored under an instance of `args` (whose variables are
@@ -337,6 +516,65 @@ impl PDTree {
         ei - i == ej - j && self.flat[i..ei] == self.flat[j..ej] && self.vid[i..ei] == self.vid[j..ej]
     }
 
+    /// `go` from the root for the query `args`, read instead of flattened:
+    /// a position in the query is a `Frames`, and a stored variable stands
+    /// for a query subterm, not a position. The search is the same depth
+    /// first search, kept on a stack of the branches still to try, so
+    /// `found` gets the same items in the same order, and the search stops
+    /// at the same item.
+    #[cold]
+    #[inline(never)]
+    fn read(
+        &self,
+        st: &Store,
+        args: &[TermId],
+        bank: u8,
+        deref: Option<&dyn Fn(TermId, u8) -> (TermId, u8)>,
+        found: &mut dyn FnMut(u32) -> bool,
+    ) -> bool {
+        let mut r =
+            Reading { st, args, deref, bound: Vec::new(), trail: Vec::new(), equal: FxHashSet::default() };
+        let start: Frames = if args.is_empty() { Vec::new() } else { vec![(ROOT, bank, 0)] };
+        // node, offset, position, length of the trail, and the stored
+        // variable to read first there (or `NONE`)
+        let mut todo: Vec<(u32, u32, Frames, usize, u32)> = vec![(0, 0, start, 0, NONE)];
+        while let Some((n, mut o, mut pos, mark, var)) = todo.pop() {
+            r.undo(mark);
+            if var != NONE && !r.key(VAR | var, &mut pos) {
+                continue;
+            }
+            let node = &self.nodes[n as usize];
+            // the tail
+            while (o as usize) < node.tail.len() && !pos.is_empty() && r.key(node.tail[o as usize], &mut pos)
+            {
+                o += 1;
+            }
+            if (o as usize) < node.tail.len() {
+                continue;
+            }
+            // the branching point
+            if pos.is_empty() {
+                if node.items.iter().any(|&it| found(it)) {
+                    return true;
+                }
+                continue;
+            }
+            // `go` tries the variables in order, then the symbol
+            let (t, b) = r.next(&pos);
+            if let TermNode::App(f, _) = &st.terms[t as usize].node
+                && let Some(c) = node.child(*f)
+            {
+                let mut into = pos.clone();
+                r.enter(&mut into, (t, b));
+                todo.push((c, 0, into, r.trail.len(), NONE));
+            }
+            for &(k, c) in node.vars.iter().rev() {
+                todo.push((c, 0, pos.clone(), r.trail.len(), k));
+            }
+        }
+        false
+    }
+
     fn go(&mut self, (n, o): Pos, i: u32, found: &mut dyn FnMut(u32) -> bool) -> bool {
         let node = &self.nodes[n as usize];
         if (o as usize) < node.tail.len() {
@@ -385,6 +623,9 @@ impl PDTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::under::tests::shared_terms;
+    use crate::unify::Unifier;
+    use std::collections::HashMap;
 
     #[test]
     fn retrieves_exactly_the_generalizations() {
@@ -452,65 +693,74 @@ mod tests {
         assert_eq!(inst(&w, hxxx), vec![2]);
     }
 
+    /// A random term over f/2, g/1, a, b and three variables, of depth at
+    /// most `d`.
+    fn random_term(
+        st: &mut Store,
+        next: &mut dyn FnMut(u64) -> u64,
+        syms: (u32, u32, u32, u32),
+        d: u32,
+    ) -> TermId {
+        let (f, g, a0, b0) = syms;
+        match if d == 0 { 3 + next(3) } else { next(6) } {
+            0 | 1 => {
+                let (x, y) = (random_term(st, next, syms, d - 1), random_term(st, next, syms, d - 1));
+                st.app(f, vec![x, y])
+            }
+            2 => {
+                let x = random_term(st, next, syms, d - 1);
+                st.app(g, vec![x])
+            }
+            3 => st.app(a0, vec![]),
+            4 => st.app(b0, vec![]),
+            _ => {
+                let v = next(3) as u32;
+                st.var(v)
+            }
+        }
+    }
+
+    /// Does `p` (its variables bound in `b`) match onto `t` (whose variables
+    /// are constants)?
+    fn mat(st: &Store, p: TermId, t: TermId, b: &mut HashMap<u32, TermId>) -> bool {
+        match &st.terms[p as usize].node {
+            TermNode::Var(v) => *b.entry(*v).or_insert(t) == t,
+            TermNode::App(pf, ps) => match &st.terms[t as usize].node {
+                TermNode::App(tf, ts) if tf == pf => {
+                    ps.iter().zip(ts.iter()).all(|(&x, &y)| mat(st, x, y, b))
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Does the list `p` match onto the list `t`?
+    fn lists(st: &Store, p: &[TermId], t: &[TermId]) -> bool {
+        let mut b = HashMap::new();
+        p.iter().zip(t.iter()).all(|(&x, &y)| mat(st, x, y, &mut b))
+    }
+
+    /// A random number below its argument, from `seed` on.
+    fn numbers(mut seed: u64) -> impl FnMut(u64) -> u64 {
+        move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        }
+    }
+
     /// Random terms over f/2, g/1, a, b and three variables: both
     /// retrievals agree with matching term by term, while inserts split
     /// the compressed tails.
     #[test]
     fn agrees_with_matching() {
-        use std::collections::HashMap;
         let mut st = Store::new();
         let f = st.sym("f", 2, false);
         let g = st.sym("g", 1, false);
         let a0 = st.sym("a", 0, false);
         let b0 = st.sym("b", 0, false);
-        let mut seed = 0x9e3779b97f4a7c15u64;
-        let mut next = move |m: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % m
-        };
-        fn random_term(
-            st: &mut Store,
-            next: &mut dyn FnMut(u64) -> u64,
-            syms: (u32, u32, u32, u32),
-            d: u32,
-        ) -> TermId {
-            let (f, g, a0, b0) = syms;
-            match if d == 0 { 3 + next(3) } else { next(6) } {
-                0 | 1 => {
-                    let (x, y) = (random_term(st, next, syms, d - 1), random_term(st, next, syms, d - 1));
-                    st.app(f, vec![x, y])
-                }
-                2 => {
-                    let x = random_term(st, next, syms, d - 1);
-                    st.app(g, vec![x])
-                }
-                3 => st.app(a0, vec![]),
-                4 => st.app(b0, vec![]),
-                _ => {
-                    let v = next(3) as u32;
-                    st.var(v)
-                }
-            }
-        }
-        // does `p` (its variables bound in `b`) match onto `t` (whose
-        // variables are constants)?
-        fn mat(st: &Store, p: TermId, t: TermId, b: &mut HashMap<u32, TermId>) -> bool {
-            match &st.terms[p as usize].node {
-                TermNode::Var(v) => *b.entry(*v).or_insert(t) == t,
-                TermNode::App(pf, ps) => match &st.terms[t as usize].node {
-                    TermNode::App(tf, ts) if tf == pf => {
-                        ps.iter().zip(ts.iter()).all(|(&x, &y)| mat(st, x, y, b))
-                    }
-                    _ => false,
-                },
-            }
-        }
-        let lists = |st: &Store, p: &[TermId], t: &[TermId]| {
-            let mut b = HashMap::new();
-            p.iter().zip(t.iter()).all(|(&x, &y)| mat(st, x, y, &mut b))
-        };
+        let mut next = numbers(0x9e3779b97f4a7c15);
         let syms = (f, g, a0, b0);
         let stored: Vec<Vec<TermId>> =
             (0..300).map(|_| (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect()).collect();
@@ -542,5 +792,223 @@ mod tests {
             insts += got.len();
         }
         assert!(gens >= 50 && insts >= 50, "too few matches to test: {gens}, {insts}");
+    }
+
+    /// The items that a search gives `found`, in order, when `found` holds
+    /// at the one of index `stop`, if any; and the answer of the search.
+    fn tried(
+        stop: Option<usize>,
+        search: impl FnOnce(&mut dyn FnMut(u32) -> bool) -> bool,
+    ) -> (Vec<u32>, bool) {
+        let mut seen = Vec::new();
+        let hit = search(&mut |it| {
+            seen.push(it);
+            Some(seen.len() - 1) == stop
+        });
+        (seen, hit)
+    }
+
+    /// `t` with each variable `v` replaced by `sigma[v]`.
+    fn subst(st: &mut Store, t: TermId, sigma: &[TermId], memo: &mut HashMap<TermId, TermId>) -> TermId {
+        if st.is_ground(t) {
+            return t;
+        }
+        if let Some(&r) = memo.get(&t) {
+            return r;
+        }
+        let r = match st.terms[t as usize].node.clone() {
+            TermNode::Var(v) => sigma[v as usize],
+            TermNode::App(f, args) => {
+                let args = args.iter().map(|&a| subst(st, a, sigma, memo)).collect();
+                st.app(f, args)
+            }
+        };
+        memo.insert(t, r);
+        r
+    }
+
+    /// `t` with each occurrence of a variable `v` replaced by `sigma[v].0`,
+    /// or, if there is one, by `sigma[v].1` at random.
+    fn mixed(
+        st: &mut Store,
+        t: TermId,
+        sigma: &[(TermId, Option<TermId>)],
+        next: &mut dyn FnMut(u64) -> u64,
+    ) -> TermId {
+        match st.terms[t as usize].node.clone() {
+            _ if st.is_ground(t) => t,
+            TermNode::Var(v) => match sigma[v as usize] {
+                (_, Some(y)) if next(2) == 0 => y,
+                (x, _) => x,
+            },
+            TermNode::App(f, args) => {
+                let args = args.iter().map(|&a| mixed(st, a, sigma, next)).collect();
+                st.app(f, args)
+            }
+        }
+    }
+
+    /// Stored lists of small patterns, whose variables repeat, and of
+    /// shared terms (`shared_terms`); queries of shared terms, half of them
+    /// instances of stored lists. Read instead of flattened, a query gives
+    /// `found` the same items in the same order, and the search stops at
+    /// the same item: as it is, and under a unifier, where two different
+    /// subterms of the query may be equal. The items are those of
+    /// matching onto the query, or onto its instance.
+    #[test]
+    fn reading_agrees_with_flattening() {
+        let mut st = Store::new();
+        let pool = shared_terms(&mut st, 0x6a09e667f3bcc908, 300, 1000);
+        let syms =
+            (st.sym("f", 2, false), st.sym("g", 1, false), st.sym("a", 0, false), st.sym("b", 0, false));
+        let mut next = numbers(0xbb67ae8584caa73b);
+        let mut stored: Vec<Vec<TermId>> = Vec::new();
+        for _ in 0..200 {
+            let mut s = Vec::new();
+            for _ in 0..2 {
+                s.push(match next(4) {
+                    0 => pool[next(pool.len() as u64) as usize],
+                    _ => random_term(&mut st, &mut next, syms, 2),
+                });
+            }
+            stored.push(s);
+        }
+        let mut t = PDTree::new();
+        for (i, s) in stored.iter().enumerate() {
+            t.insert(&st, s, i as u32);
+        }
+        // the unifier: variables 0 to 2 of the queries (bank 0) stand for
+        // small terms of bank 1, whose variables stand for ground terms;
+        // `inst` holds the ground instances of the three
+        let (a, b) = (st.app(syms.2, vec![]), st.app(syms.3, vec![]));
+        let (ga, fba) = (st.app(syms.1, vec![a]), st.app(syms.0, vec![b, a]));
+        let ground = [a, b, ga, fba];
+        let mut u = Unifier::new(4, 4);
+        for (w, &g) in ground.iter().enumerate() {
+            let v = st.var(w as u32);
+            assert!(u.unify(&st, v, 1, g, 0));
+        }
+        let mut inst = Vec::new();
+        for v in 0..3 {
+            let p = random_term(&mut st, &mut next, syms, 2);
+            let x = st.var(v);
+            assert!(u.unify(&st, x, 0, p, 1));
+            inst.push(subst(&mut st, p, &ground, &mut HashMap::new()));
+        }
+        let (mut flattened, mut items, mut stops, mut by_only) = (0, 0, 0, 0);
+        for _ in 0..300 {
+            let mut q = Vec::new();
+            if next(2) == 0 {
+                // an instance of a stored list, where a variable stands for
+                // a term of the pool, or at each occurrence for one of the
+                // variables 0 to 2 of the query or for its instance
+                let s = stored[next(stored.len() as u64) as usize].clone();
+                let mut sigma = Vec::new();
+                for _ in 0..4 {
+                    let i = next(3) as usize;
+                    sigma.push(match next(2) {
+                        0 => (pool[next(pool.len() as u64) as usize], None),
+                        _ => (st.var(i as u32), Some(inst[i])),
+                    });
+                }
+                q.extend(s.iter().map(|&x| mixed(&mut st, x, &sigma, &mut next)));
+            } else {
+                q.extend((0..2).map(|_| pool[next(pool.len() as u64) as usize]));
+            }
+            let (mut names, mut memo) = (Default::default(), Default::default());
+            let resolved: Vec<TermId> =
+                q.iter().map(|&x| u.resolve_memo(&mut st, x, 0, &mut names, &mut memo)).collect();
+            let d = |x: TermId, b: u8| u.deref(&st, x, b);
+            let mut wants = Vec::new();
+            for (by, inst) in [(false, &q), (true, &resolved)] {
+                let want: Vec<u32> =
+                    (0..stored.len() as u32).filter(|&i| lists(&st, &stored[i as usize], inst)).collect();
+                wants.push(want.clone());
+                let deref: Option<&dyn Fn(TermId, u8) -> (TermId, u8)> = if by { Some(&d) } else { None };
+                let public = |t: &mut PDTree, found: &mut dyn FnMut(u32) -> bool| match deref {
+                    Some(deref) => t.any_generalization_by(&st, &q, 0, deref, found),
+                    None => t.any_generalization(&st, &q, found),
+                };
+                let (all, _) = tried(None, |found| public(&mut t, found));
+                if t.flat.len() > LARGE as usize {
+                    continue; // read by both
+                }
+                flattened += 1;
+                let (read, _) = tried(None, |found| t.read(&st, &q, 0, deref, found));
+                assert_eq!(all, read);
+                let mut sorted = all.clone();
+                sorted.sort();
+                assert_eq!(sorted, want);
+                items += all.len();
+                if !all.is_empty() {
+                    let k = next(all.len() as u64) as usize;
+                    let (flat, hit) = tried(Some(k), |found| public(&mut t, found));
+                    assert!(hit && flat == all[..=k]);
+                    let (read, hit) = tried(Some(k), |found| t.read(&st, &q, 0, deref, found));
+                    assert!(hit && read == all[..=k]);
+                    stops += 1;
+                }
+            }
+            by_only += (wants.len() == 2 && wants[1].iter().any(|i| !wants[0].contains(i))) as usize;
+        }
+        assert!(
+            flattened >= 500 && items >= 1000 && stops >= 400 && by_only >= 50,
+            "too few cases: {flattened} {items} {stops} {by_only}"
+        );
+    }
+
+    /// A query of more than 2^40 symbols as a tree, 43 as a dag, is read:
+    /// its generalizations are found at once, as it is and under a unifier.
+    #[test]
+    fn huge_queries_are_read() {
+        let mut st = Store::new();
+        let (g, h) = (st.sym("g", 2, false), st.sym("h", 2, false));
+        let (a, b) = (st.sym("a", 0, false), st.sym("b", 0, false));
+        let (a, b) = (st.app(a, vec![]), st.app(b, vec![]));
+        let (x, y) = (st.var(0), st.var(1));
+        // g(d, d) n times from d
+        let nest = |st: &mut Store, d: TermId, n: u32| (0..n).fold(d, |d, _| st.app(g, vec![d, d]));
+        let (hab, hbb, hxy) = (st.app(h, vec![a, b]), st.app(h, vec![b, b]), st.app(h, vec![x, y]));
+        let d = nest(&mut st, hab, 40);
+        assert!(st.terms[d as usize].size > LARGE);
+        // as `d`, but h(b, b) instead of h(a, b) on one side, and over
+        // variables
+        let (i, j) = (nest(&mut st, hab, 39), nest(&mut st, hbb, 39));
+        let differs = st.app(g, vec![i, j]);
+        let e = nest(&mut st, hxy, 40);
+        // stored: [X, X], [X, Y], [g(X, X), Y], [g(X, Y), X], [a, X]
+        let (gxx, gxy) = (st.app(g, vec![x, x]), st.app(g, vec![x, y]));
+        let (z, w) = (st.var(2), st.var(3));
+        let ee = st.app(g, vec![z, w]);
+        let mut t = PDTree::new();
+        for (k, s) in [[x, x], [x, y], [gxx, y], [gxy, x], [a, x]].iter().enumerate() {
+            t.insert(&st, s, k as u32);
+        }
+        let all = |t: &mut PDTree, q: &[TermId], deref: Option<&dyn Fn(TermId, u8) -> (TermId, u8)>| {
+            let (mut out, _) = tried(None, |found| match deref {
+                Some(deref) => t.any_generalization_by(&st, q, 0, deref, found),
+                None => t.any_generalization(&st, q, found),
+            });
+            out.sort();
+            out
+        };
+        assert_eq!(all(&mut t, &[d, d], None), [0, 1, 2]);
+        assert_eq!(all(&mut t, &[d, differs], None), [1, 2]);
+        assert_eq!(all(&mut t, &[differs, d], None), [1]);
+        assert_eq!(all(&mut t, &[e, d], None), [1, 2]);
+        // Z and W of bank 0 stand for `e` of bank 1: under X := a and
+        // Y := b there, `e` is `d`; under Y := a, it is not
+        let mut u = Unifier::new(4, 4);
+        assert!(u.unify(&st, x, 1, a, 0) && u.unify(&st, y, 1, b, 0));
+        assert!(u.unify(&st, z, 0, e, 1) && u.unify(&st, w, 0, e, 1));
+        let d1 = |t: TermId, b: u8| u.deref(&st, t, b);
+        assert_eq!(all(&mut t, &[e, d], Some(&d1)), [1, 2]); // X and Y of bank 0 are unbound
+        assert_eq!(all(&mut t, &[z, d], Some(&d1)), [0, 1, 2]);
+        assert_eq!(all(&mut t, &[ee, z], Some(&d1)), [1, 2, 3]);
+        assert_eq!(all(&mut t, &[z, differs], Some(&d1)), [1, 2]);
+        let mut v = Unifier::new(4, 4);
+        assert!(v.unify(&st, x, 1, a, 0) && v.unify(&st, y, 1, a, 0) && v.unify(&st, z, 0, e, 1));
+        let d2 = |t: TermId, b: u8| v.deref(&st, t, b);
+        assert_eq!(all(&mut t, &[z, d], Some(&d2)), [1, 2]);
     }
 }
