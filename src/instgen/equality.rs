@@ -118,6 +118,12 @@ pub(super) struct Equality {
     /// Statistics.
     pub(super) nclashes: usize,
     pub(super) nlemmas: usize,
+    /// New facts left out: heavier than the weight bound or larger than
+    /// `MAX_SIZE`; needing more than `MAX_NEEDS` literals; made once the
+    /// facts were at their limit, `MAX_FACTS`.
+    heavy: usize,
+    needy: usize,
+    refused: usize,
 }
 
 /// The literals that `f` being `val` asserts.
@@ -184,16 +190,22 @@ impl Equality {
             work: 0,
             nclashes: 0,
             nlemmas: 0,
+            heavy: 0,
+            needy: 0,
+            refused: 0,
         }
     }
 
     pub(super) fn statistics(&self) -> String {
         format!(
-            " facts {} rewritten {} clashes {} model lemmas {}",
+            " facts {} rewritten {} clashes {} model lemmas {} heavy facts {} needy facts {} refused facts {}",
             self.facts.len(),
             self.rewriter.steps,
             self.nclashes,
-            self.nlemmas
+            self.nlemmas,
+            self.heavy,
+            self.needy,
+            self.refused
         )
     }
 
@@ -319,7 +331,12 @@ impl Equality {
 
     /// Add a fact, simplified, unless it is known.
     fn add(&mut self, st: &mut Store, bot: TermId, (a, s): Lit, mut prem: Vec<Premise>, needs: Vec<u32>) {
-        if needs.len() > MAX_NEEDS || self.facts.len() >= MAX_FACTS {
+        if needs.len() > MAX_NEEDS {
+            self.needy += 1;
+            return;
+        }
+        if self.facts.len() >= MAX_FACTS {
+            self.refused += 1;
             return;
         }
         let info = st.atoms[a as usize].clone();
@@ -350,6 +367,7 @@ impl Equality {
         }
         let lit = (st.atom(info.pred, args.clone()), s);
         if weight(st, lit.0) > self.max_weight || tree_size(st, &[lit]) > MAX_SIZE {
+            self.heavy += 1;
             return;
         }
         let included = |f: &u32| self.facts[*f as usize].needs.iter().all(|l| needs.contains(l));

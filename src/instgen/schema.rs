@@ -285,6 +285,7 @@ impl InstGen<'_> {
         let (si, theta) = key;
         let (variant, chain) = self.build_variant(si, &theta, 0, None);
         if chain.iter().any(|&(_, t)| self.r.st.terms[t as usize].weight > self.opts.max_weight) {
+            self.stats.heavy += 1;
             return;
         }
         if let Some(mut subs) = self.subsumers.take() {

@@ -217,6 +217,9 @@ struct Clause {
 #[derive(Default, Debug)]
 struct Stats {
     pub input_clauses: usize,
+    /// Input clauses left out before the search: their tree is larger than
+    /// `MAX_SIZE`.
+    pub large_inputs: usize,
     /// Atoms `$defN` that name subformulas of the input (`nmN`, or inputs
     /// of too many clauses), and with `nmN` the subformulas that got a name
     /// made before for the same clauses.
@@ -1375,6 +1378,7 @@ impl Eres {
         let set = input_clause_set(st, lifted, using, me.ndefs, opts.naming);
         me.gvars = lifted.iter().map(|l| l.gvars.clone()).collect();
         (me.defs, me.ndefs) = (set.defs, set.ndefs);
+        me.stats.large_inputs = set.dropped;
         if set.refuted {
             me.refuted = Some(Default::default()); // an input is false: the SAT solver sees it
         }

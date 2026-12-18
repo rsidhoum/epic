@@ -331,6 +331,8 @@ struct Stats {
     /// New instances left out as tautologies, or as subsumed.
     tautologies: usize,
     subsumed: usize,
+    /// New instances left out: a witness is heavier than the weight bound.
+    heavy: usize,
     /// With `model`: the structures checked.
     structures: usize,
 }
