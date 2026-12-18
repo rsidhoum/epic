@@ -37,7 +37,8 @@ problem), one after the other, and a last line counts their statuses.
                         axioms alone are contradictory (looked for first,
                         for at most a second)
   -v, --verbose         print statistics, and first the features of the
-                        problem and its class
+                        problem and its class; if every strategy stops
+                        without an answer, why each one stopped
       --trace           print every critical formula as it is added (stderr)
       --print-tptp      print the problem, includes expanded, and stop
       --print-translation

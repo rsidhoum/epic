@@ -52,8 +52,9 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
     let soft = args.soft_time.map(|s| start + Duration::from_secs_f64(s));
     let (tx, rx) = mpsc::channel::<(usize, Vec<u8>)>();
     let mut running: Vec<Running> = Vec::new();
-    // how each child ended, for -v
+    // how each child ended, and what it said of itself, for -v
     let mut ends: Vec<String> = Vec::new();
+    let mut stops: Vec<String> = Vec::new();
     let mut out_of_time = false;
     let mut ids = 0..;
     loop {
@@ -143,6 +144,9 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
             _ => turns.stopped(r.number, false),
         }
         let how = if r.over_memory { "memory".to_string() } else { how(status, exit) };
+        if args.verbose {
+            stops.push(stopped(args, &r, &text, &how));
+        }
         ends.push(format!("{} {how}", r.strategy));
     }
     if run::claim_report() {
@@ -154,6 +158,11 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
         }
         if args.verbose {
             let _ = writeln!(out, "% processes: {}", ends.join(", "));
+        }
+        if args.verbose && !out_of_time {
+            for text in &stops {
+                let _ = writeln!(out, "{text}");
+            }
         }
         let _ = out.flush();
     }
@@ -244,15 +253,31 @@ fn print_answer(args: &Args, r: &Running, text: &str) {
     let from = text.find("% SZS status").unwrap_or(0);
     for line in text[from..].lines() {
         if line.starts_with("% strategy: ") {
-            let (k, n, cores) = (r.number + 1, args.strategies.len(), args.cores);
-            let _ = writeln!(
-                out,
-                "% strategy: {}, {k} of {n} run in turn in processes, {cores} at a time",
-                r.strategy
-            );
+            let _ = writeln!(out, "{}", strategy_line(args, r));
         } else {
             let _ = writeln!(out, "{line}");
         }
     }
     let _ = out.flush();
+}
+
+/// What a child that ended without an answer says of itself, for -v: its
+/// strategy line, why it stopped (`how` it ended, if it does not say), and
+/// the statistics it printed, if any.
+fn stopped(args: &Args, r: &Running, text: &str, how: &str) -> String {
+    let mut lines = vec![strategy_line(args, r)];
+    let from = text.find("\n% strategy: ").map(|i| i + 1);
+    let own: Vec<&str> = from.map_or(Vec::new(), |i| text[i..].lines().skip(1).collect());
+    if !own.first().is_some_and(|l| l.starts_with("% stopped: ")) {
+        let why = if how == "Timeout" { "its time is over" } else { how };
+        lines.push(format!("% stopped: {why}"));
+    }
+    lines.extend(own.iter().map(|l| l.to_string()));
+    lines.join("\n")
+}
+
+/// The strategy line of a child: how it was run.
+fn strategy_line(args: &Args, r: &Running) -> String {
+    let (k, n, cores) = (r.number + 1, args.strategies.len(), args.cores);
+    format!("% strategy: {}, {k} of {n} run in turn in processes, {cores} at a time", r.strategy)
 }

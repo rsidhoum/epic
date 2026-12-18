@@ -6,7 +6,7 @@ use crate::cli::Args;
 use crate::model::Checked;
 use crate::problem::Problem;
 use crate::proof;
-use crate::refutation::{Config, Proof};
+use crate::refutation::{Config, Proof, Refutation};
 use crate::store::{Store, TermId};
 use crate::strategy::{Outcome, Search, Step, Strategy};
 use crate::tptp::Role;
@@ -26,6 +26,16 @@ static REPORTED: AtomicBool = AtomicBool::new(false);
 /// Set once some strategy has a refutation (it is being certified): the
 /// others then print no status of their own.
 static PROVED: AtomicBool = AtomicBool::new(false);
+
+/// With -v: what each strategy that stopped without an answer says of
+/// itself (how it was run, why it stopped, its statistics), in order.
+static STOPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Why a strategy that does not apply to the problem stops at once.
+const NOT_FOR: &str = "not for this problem";
+
+/// Why a strategy stops over the memory limit.
+const OVER: &str = "its store is over the memory limit";
 
 /// May the caller print the final status? Only the first one may.
 pub fn claim_report() -> bool {
@@ -120,7 +130,10 @@ impl<'r> Run<'r> {
             .into_iter()
             .filter_map(|(number, st)| {
                 let strategy = &self.args.strategies[number];
-                let search = strategy.start(st, self.problem, self.config, self.args.instgen)?;
+                let Some(search) = strategy.start(st, self.problem, self.config, self.args.instgen) else {
+                    self.stopped(number, strategy, None, NOT_FOR);
+                    return None;
+                };
                 Some(Member { number, search, used: 0.0 })
             })
             .collect();
@@ -132,7 +145,12 @@ impl<'r> Run<'r> {
             m.used += t0.elapsed().as_secs_f64() / share;
             match step {
                 Step::Continue if !self.over_memory(&self.args.strategies[m.number], &mut *m.search) => {}
-                Step::Continue | Step::Stopped(_) => {
+                Step::Continue => {
+                    self.stopped(m.number, &self.args.strategies[m.number], Some(&mut *m.search), OVER);
+                    members.remove(i);
+                }
+                Step::Stopped(why) => {
+                    self.stopped(m.number, &self.args.strategies[m.number], Some(&mut *m.search), why);
                     members.remove(i);
                 }
                 Step::Done(outcome) => {
@@ -142,6 +160,27 @@ impl<'r> Run<'r> {
                 }
             }
         }
+    }
+
+    /// With -v, keeps what a strategy that stopped without an answer says
+    /// of itself, to be printed if the run gives up: how it was run, why
+    /// it stopped, and the statistics of its search if it started.
+    fn stopped<'a>(
+        &self,
+        number: usize,
+        strategy: &Strategy,
+        search: Option<&mut (dyn Search<'a> + 'a)>,
+        why: &str,
+    ) {
+        if !self.args.verbose {
+            return;
+        }
+        let mut text = format!("{}\n% stopped: {why}", self.strategy_line(number, strategy));
+        if let Some(search) = search {
+            let statistics = search.statistics();
+            text += &format!("\n{}", self.statistics(statistics, search.refutation(), None));
+        }
+        STOPS.lock().unwrap_or_else(|e| e.into_inner()).push(text);
     }
 
     /// Is the store of the search over the memory limit? The search then
@@ -198,18 +237,26 @@ impl<'r> Run<'r> {
             let config = Config { deadline, ..self.config.clone() };
             let mut st = st.clone();
             let Some(mut search) = strategy.start(&mut st, self.problem, &config, self.args.instgen) else {
+                self.stopped(number, &strategy, None, NOT_FOR);
                 turns.stopped(number, false);
                 continue;
             };
             loop {
                 match search.step() {
                     Step::Continue if !self.over_memory(&strategy, &mut *search) => {}
-                    Step::Continue | Step::Stopped(_) => {
+                    Step::Continue => {
+                        self.stopped(number, &strategy, Some(&mut *search), OVER);
+                        turns.stopped(number, false);
+                        break;
+                    }
+                    Step::Stopped(why) => {
+                        self.stopped(number, &strategy, Some(&mut *search), why);
                         turns.stopped(number, false);
                         break;
                     }
                     // its time is over, not that of the run
                     Step::Done(Outcome::Timeout) if !self.config.expired() => {
+                        self.stopped(number, &strategy, Some(&mut *search), "its time is over");
                         turns.stopped(number, true);
                         break;
                     }
@@ -265,19 +312,26 @@ impl<'r> Run<'r> {
             Some(proof) if self.args.answers => Some(answers::find(r, self.problem, proof)),
             _ => None,
         };
+        let statistics = self.statistics(statistics, r, proof.as_ref());
+        Answer { outcome, proof, statistics, hints, model, answers }
+    }
+
+    /// The statistics of a search for -v: those of its procedure
+    /// (`search`), of its refutation, and of its proof if it has one.
+    fn statistics(&self, search: String, r: &Refutation, proof: Option<&Proof>) -> String {
         let mut statistics = format!(
-            "% search: {statistics}\n\
+            "% search: {search}\n\
              % stats: rounds {} instances {} core {} types {} atoms {} clauses {} terms {} checked {}\n\
              % time(ms): total {} sat {} certify {}\n\
              % inputs: kept {} of {}, levels {}, goals {}{}{}{}",
             r.stats.rounds,
             r.instances(),
-            proof.as_ref().map_or(0, |p| p.core.len()),
+            proof.map_or(0, |p| p.core.len()),
             r.st.types.len(),
             r.atoms(),
             r.clauses(),
             r.st.terms.len(),
-            proof.as_ref().map_or("-".into(), |p| p.checked.map_or("no".into(), |n| format!("yes({n})"))),
+            proof.map_or("-".into(), |p| p.checked.map_or("no".into(), |n| format!("yes({n})"))),
             self.start.elapsed().as_millis(),
             r.stats.sat_ms,
             r.stats.certify_ms,
@@ -295,10 +349,23 @@ impl<'r> Run<'r> {
             },
             r.stats.order.as_ref().map_or(String::new(), |o| format!("\n% order: {o}")),
         );
-        if let Some(proof) = &proof {
+        if let Some(proof) = proof {
             statistics += &format!("\n{}", figures(r.st, r.inputs.len(), proof));
         }
-        Answer { outcome, proof, statistics, hints, model, answers }
+        statistics
+    }
+
+    /// The line that says, for -v, which strategy this is of the list and
+    /// how the list was run.
+    fn strategy_line(&self, number: usize, strategy: &Strategy) -> String {
+        let Args { strategies, cores, .. } = self.args;
+        let s = if *cores > 1 { "s" } else { "" };
+        let how = if self.timed() { "in turn" } else { "side by side" };
+        format!(
+            "% strategy: {strategy}, {} of {} run {how} on {cores} thread{s}",
+            number + 1,
+            strategies.len()
+        )
     }
 
     /// Prints the answer (of a strategy, with its store) and returns the
@@ -330,6 +397,11 @@ impl<'r> Run<'r> {
         }
         if answer.outcome == Outcome::GaveUp {
             println!("% Every strategy stopped without an answer.");
+            if self.args.verbose {
+                for text in STOPS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    println!("{text}");
+                }
+            }
         }
         if let Some(model) = &answer.model {
             println!("{}", model.claim(self.problem.has_conjecture()));
@@ -351,14 +423,7 @@ impl<'r> Run<'r> {
             }
         }
         if let (Some((k, strategy, _)), true) = (winner, self.args.verbose) {
-            let Args { strategies, cores, .. } = self.args;
-            let s = if *cores > 1 { "s" } else { "" };
-            let how = if self.timed() { "in turn" } else { "side by side" };
-            println!(
-                "% strategy: {strategy}, {} of {} run {how} on {cores} thread{s}",
-                k + 1,
-                strategies.len()
-            );
+            println!("{}", self.strategy_line(k, strategy));
             println!("{}", answer.statistics);
         }
         let _ = out.flush();
