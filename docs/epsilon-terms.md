@@ -108,14 +108,19 @@ cnf(c4,plain,(~ r(X0,X1) | r(eps0(X1),X1)),introduced(axiom_of_choice,[],[])).
   was found, never that there is none.
 - **Formulas with many nested quantifiers.** In such a problem the
   epsilon term of a quantifier of the problem has one parameter per
-  occurrence of each outer variable, so that it is the term of the
-  calculus, and the number of parameters grows very fast with the
-  number of nested quantifiers. A formula with seven nested quantifiers,
-  or with six whose variables occur twice each, is not translated in
-  reasonable time or memory. The epsilon terms that εpic makes of its
-  own formulas (those of the quantifiers of a schema, those of the
-  variables of a derived clause) stand for arbitrary elements and do
-  not have this cost (`examples/eps-variables.p`,
+  occurrence of each outer variable and constant, so that it is the term
+  of the calculus, and the number of parameters grows very fast with the
+  number of nested quantifiers and with these occurrences. A formula
+  with seven nested quantifiers, or with six whose variables occur twice
+  each, is not translated in reasonable time or memory, and four can be
+  too many: an epsilon term whose body has four nested quantifiers, the
+  innermost variable occurring three times, once beside a constant,
+  takes more than 2 GB to translate (12 MB without the constant).
+  `--memory-limit` is not read during the translation (search.md): cap
+  the memory of the process from outside. The epsilon terms that εpic
+  makes of its own formulas (those of the quantifiers of a schema, those
+  of the variables of a derived clause) stand for arbitrary elements and
+  do not have this cost (`examples/eps-variables.p`,
   `examples/eps-clause-variables.p`).
 - **Large clauses in eres and unit.** In a problem with epsilon terms,
   the terms of the inner quantifiers of a block have those of the outer

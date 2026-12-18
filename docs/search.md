@@ -163,8 +163,11 @@ until the end. `--memory-limit MB` is on the whole process. Each thread
 reads its resident memory after a step of its search, every 10 ms at
 most; once it is over MB megabytes, the run ends with MemoryOut, and
 `-v` prints the statistics of the strategy that read it. It is not read
-while the problem is read and clausified, inside a step, nor while a
-proof is made and checked, so the process can go a little over it. With
+while the problem is read, translated and clausified, inside a step, nor
+while a proof is made and checked, so the process can go over it: a
+little in a step or a proof, but as far as the translation goes, which
+can take gigabytes for a problem with epsilon terms of its own
+(epsilon-terms.md, "Formulas with many nested quantifiers"). With
 `--processes`, each child has the limit and ends by itself; the parent
 kills a child still over it a second after it saw it so. The next
 strategies then run. If every strategy stops before the time limit and
