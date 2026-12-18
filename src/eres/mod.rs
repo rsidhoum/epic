@@ -36,7 +36,10 @@
 //! Horn rules whose head is the largest literal, that chains backward from
 //! the goal. Other selection functions (`sN`, numbered as Vampire's) are in
 //! `select`. All this is complete (ordered resolution with selection), up
-//! to the weight bound, except the selections that `select` says are not.
+//! to the weight bound and to the size bound (a clause larger than
+//! `MAX_SIZE` as a tree is left out, also an input clause: with one
+//! parameter per occurrence, those of a block of alternating quantifiers
+//! are), except the selections that `select` says are not.
 //! With `after`, a resolution or factoring on a maximal literal that is no
 //! longer maximal (strictly, if positive, for resolution) once the unifier
 //! is applied is skipped, as Vampire's maximality aftercheck: ordered

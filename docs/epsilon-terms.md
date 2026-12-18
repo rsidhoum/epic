@@ -69,7 +69,9 @@ when, with these schemas, they are unsatisfiable in first-order logic,
 each epsilon term read as a function term `eps_k(..)`. So every search
 reads the epsilon terms of the problem as plain function terms and the
 schemas as formulas: it needs no rule of its own for them, and it finds
-a refutation when it finds one of that first-order problem.
+a refutation when it finds one of that first-order problem. (Its terms,
+written out, can be very large: eres and unit leave out the largest
+clauses, see below.)
 
 A schema is no assumption. Translated as a formula is,
 `! [Z,Y] : (A(Y,Z) => A(E(Z),Z))` becomes `A(ty,tz) => A(E(tz),tz)`,
