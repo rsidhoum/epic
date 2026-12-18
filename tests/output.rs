@@ -140,6 +140,35 @@ fn schemas_of_epsilon_terms() {
     let out = run(&["-s", "eres", "-v"], "eps-variables.p");
     assert!(out.contains("\n% SZS status Unsatisfiable for eps-variables\n"), "{out}");
     assert!(out.contains("goals 0, schemas of epsilon terms 1\n"), "{out}");
+    // one term up to the names of its variables has one schema
+    let out = run(&["-s", "eres", "-v"], "eps-twice.p");
+    assert!(out.contains("\n% SZS status Unsatisfiable for eps-twice\n"), "{out}");
+    assert!(out.contains("goals 0, schemas of epsilon terms 1\n"), "{out}");
+    // a term as the parameter of another, and a quantifier in a body:
+    // two schemas each, critical formulas in the proof of every search
+    for (file, leaves) in [("eps-parameter-nested.p", 4), ("eps-quantifier-body-iff.p", 3)] {
+        for search in ["fifo", "cost", "eres"] {
+            let out = run(&["-s", search, "-v"], file);
+            assert!(out.contains("\n% SZS status Unsatisfiable for eps-"), "{file} {search}: {out}");
+            assert_eq!(
+                out.lines().filter(|l| l.contains(",file(")).count(),
+                leaves,
+                "{file} {search}: {out}"
+            );
+            assert!(
+                out.contains(&format!("% The refutation uses {leaves} of the {leaves} input formulas")),
+                "{out}"
+            );
+            assert!(out.contains("goals 0, schemas of epsilon terms 2\n"), "{file} {search}: {out}");
+            // no other axiom than the formulas of the file
+            assert_eq!(out.lines().filter(|l| l.contains(",axiom,")).count(), leaves, "{out}");
+        }
+        let out = run(&["--print-translation"], file);
+        assert_eq!(out.lines().filter(|l| l.contains(",file(")).count(), leaves, "{out}");
+        assert_eq!(out.lines().filter(|l| l.contains("inference(critical_instance,")).count(), 2, "{out}");
+        let out = run(&["--print-clauses"], file);
+        assert_eq!(out, "% --print-clauses: not for this problem (it has epsilon terms of its own)\n");
+    }
     // no schema without epsilon terms in the input
     assert!(!run(&["-s", "eres", "-v"], "drinker.p").contains("schemas of epsilon terms"));
 }
