@@ -106,6 +106,9 @@ pub fn goal_symbols<'a>(st: &Store, goal: impl IntoIterator<Item = &'a [Lit]>) -
     any.then_some(out)
 }
 
+/// In `Weigher::memo`, a weight kept in `Weigher::heavy`.
+const HEAVY: u32 = u32::MAX - 1;
+
 /// The weights of terms, and their symbols foreign to the goal,
 /// remembered: terms never change.
 pub struct Weigher {
@@ -115,8 +118,13 @@ pub struct Weigher {
     /// symbol made after the input has none.
     goal: Option<Vec<bool>>,
     /// The weight of each term without a unifier, in tenths, and its
-    /// occurrences of foreign symbols; `u32::MAX` if not known.
+    /// occurrences of foreign symbols; `u32::MAX` if not known, `HEAVY` if
+    /// the weight is in `heavy`.
     memo: Vec<(u32, u32)>,
+    /// The weights of `HEAVY` tenths or more, which `memo` cannot hold: a
+    /// weight met again is the one first computed, whatever its size, so
+    /// that a term weighs the same whatever was weighed before it.
+    heavy: FxHashMap<TermId, u64>,
     /// The steps of the walk of a literal under a unifier (`lit_walk`).
     steps: u32,
 }
@@ -127,7 +135,7 @@ impl Weigher {
         if goal.is_none() {
             (w.cm, w.nwc) = (10, 10);
         }
-        Weigher { w, neutral: w.neutral(), goal, memo: Vec::new(), steps: 0 }
+        Weigher { w, neutral: w.neutral(), goal, memo: Vec::new(), heavy: FxHashMap::default(), steps: 0 }
     }
 
     /// The weight of a clause, which descends from the goal or not; `sym`,
@@ -226,7 +234,7 @@ impl Weigher {
         };
         let known = under.is_none();
         if known && let Some(&(w, far)) = self.memo.get(t as usize).filter(|m| m.0 != u32::MAX) {
-            return (w as u64, far);
+            return (if w == HEAVY { self.heavy[&t] } else { w as u64 }, far);
         }
         let (w, far) = match &st.terms[t as usize].node {
             TermNode::Var(_) => (self.w.vw as u64 * 10, 0),
@@ -254,7 +262,10 @@ impl Weigher {
             if self.memo.len() <= t as usize {
                 self.memo.resize(st.terms.len().max(t as usize + 1), (u32::MAX, 0));
             }
-            self.memo[t as usize] = (w.min(u32::MAX as u64 - 1) as u32, far);
+            if w >= HEAVY as u64 {
+                self.heavy.insert(t, w);
+            }
+            self.memo[t as usize] = (w.min(HEAVY as u64) as u32, far);
         }
         (w, far)
     }
@@ -503,6 +514,50 @@ mod tests {
             foreign += (tree.1 >= 2) as u32;
         }
         assert!(foreign >= 200, "{foreign} with foreign symbols");
+    }
+
+    /// A ground term of 2^32 tenths or more weighs the same the first time
+    /// and once remembered. So a walk under a unifier given up after
+    /// `EPS_WALK` steps (with epsilon terms of the problem's own), whose
+    /// restart meets the ground terms its first part weighed, gives the
+    /// weight of the walk that is never given up.
+    #[test]
+    fn heavy_ground_terms_weigh_the_same_once_remembered() {
+        let mut st = Store::new();
+        let (p, g, h) = (st.sym("p", 2, true), st.sym("g", 2, false), st.sym("h", 2, false));
+        let a = st.sym("a", 0, false);
+        let a = st.app(a, vec![]);
+        // ground: g(d, d) 28 times from a, 2^29 - 1 symbols; and 33 times
+        let nest = |st: &mut Store, k: u32| (0..k).fold(a, |d, _| st.app(g, vec![d, d]));
+        let (big, huge) = (nest(&mut st, 28), nest(&mut st, 33));
+        // not ground: h(n, n) 9 times from Z, a walk of 1023 steps
+        let z = st.var(2);
+        let n = (0..9).fold(z, |d, _| st.app(h, vec![d, d]));
+        let (x, y) = (st.var(0), st.var(1));
+        let l = (st.atom(p, vec![x, y]), true);
+        let ws = Weights { fw: 2, ..Weights::default() };
+        // in tenths: p, g(..) and h(..) over Z; positive; in units, rounded
+        let gw = ((1u64 << 29) - 1) * 20;
+        let exact = ((20 + gw + 511 * 20 + 512 * 10) * 10 + 50) / 100;
+        assert!(gw > u32::MAX as u64 && exact < u32::MAX as u64);
+        let pba = st.atom(p, vec![big, a]);
+        let mut u = Unifier::new(3, 3);
+        for (t, weight) in [(big, exact as u32), (huge, u32::MAX)] {
+            u.reset(3, 3);
+            assert!(u.unify(&st, x, 0, t, 1) && u.unify(&st, y, 0, n, 1));
+            for per_occurrence in [false, true] {
+                st.per_occurrence = per_occurrence;
+                let mut w = Weigher::new(ws, None);
+                assert_eq!(w.lit_under(&st, &u, l, 0, true, 0), weight, "{per_occurrence}");
+                // again, every ground term remembered
+                assert_eq!(w.lit_under(&st, &u, l, 0, true, 0), weight, "{per_occurrence}");
+                // p(g(..), a) weighed without a unifier, after and before
+                let clause = ((20 + gw + 20) * 10 + 50) / 100;
+                assert_eq!(w.clause(&st, &[(pba, true)], true, 0) as u64, clause);
+                assert_eq!(Weigher::new(ws, None).clause(&st, &[(pba, true)], true, 0) as u64, clause);
+            }
+        }
+        st.per_occurrence = false;
     }
 
     #[test]
