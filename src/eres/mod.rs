@@ -4,8 +4,10 @@
 //! terms, as in `unit`, but now clauses rather than literals. A clause
 //! `C(y1..yn)` stands for the closed formula `C(e1..en)`, where
 //! `e1 = eps y1. ~(! [y2..yn] : C)`, ... are the epsilon terms of
-//! `! [y1..yn] : C` (outer variables first), as the translation makes them;
-//! `C(e)` gives any instance `C(t)` by one chain of critical formulas.
+//! `! [y1..yn] : C` (outer variables first), as the translation makes them
+//! (with shared parameters also in a problem with epsilon terms, see
+//! `refutation::own_terms`); `C(e)` gives any instance `C(t)` by one chain
+//! of critical formulas.
 //!
 //! The input clauses are the lifted input formulas in clausal form by
 //! distribution (no definitions, so every clause follows propositionally

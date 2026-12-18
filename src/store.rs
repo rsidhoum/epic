@@ -26,6 +26,13 @@
 //! written in the input, whose identity is that of the epsilon calculus.
 //! So `per_occurrence` is set, and parameters are one per occurrence, when
 //! the input has epsilon terms.
+//!
+//! Even then, a term that εpic makes of a formula of its own, to stand for
+//! an arbitrary element, is made with shared parameters
+//! (`epsilon_shared`): the variable of a derived clause is one. No formula
+//! has to find it again as the term of the calculus that it is, and the
+//! terms of nested quantifiers, which repeat each other at each occurrence
+//! of a variable, then cost what they cost in any other problem.
 
 use rustc_hash::FxHashMap;
 
@@ -586,6 +593,18 @@ impl Store {
         self.app(sym, params)
     }
 
+    /// `eps x. body` with one parameter per distinct subterm, also when
+    /// `per_occurrence` is set (see the head of the module). Its critical
+    /// formulas are those of `eps x. body` all the same: a type is its
+    /// canonical body, and a term of the type is that body at its
+    /// parameters, whether or not two of them are the same subterm.
+    pub fn epsilon_shared(&mut self, x: u32, body: FId, gamma: bool) -> TermId {
+        let per_occurrence = std::mem::replace(&mut self.per_occurrence, false);
+        let e = self.epsilon(x, body, gamma);
+        self.per_occurrence = per_occurrence;
+        e
+    }
+
     /// The type of the canonical body `canon`, made if it is new.
     fn intern_type(&mut self, canon: FId, nparams: u32, gamma: bool, sort: u32) -> u32 {
         match self.type_map.get(&(canon, sort)) {
@@ -862,6 +881,34 @@ mod tests {
         let ea = st.epsilon(100, body_a, true);
         let expected = p_of(&mut st, p, ea);
         assert_eq!(g, expected);
+    }
+
+    #[test]
+    fn shared_parameters_on_request() {
+        let (mut st, _, a) = setup();
+        st.per_occurrence = true;
+        let r = st.sym("r", 3, true);
+        let (x, y) = (st.var(100), st.var(200));
+        // eps x. r(x, a, a): one parameter per occurrence, or one
+        let raa = st.atom(r, vec![x, a, a]);
+        let body = st.f_atom(raa);
+        let each = st.epsilon(100, body, true);
+        let shared = st.epsilon_shared(100, body, true);
+        assert!(st.per_occurrence);
+        assert_eq!((st.args(each).to_vec(), st.args(shared).to_vec()), (vec![a, a], vec![a]));
+        assert_ne!(st.eps_type(each), st.eps_type(shared));
+        // both are eps x. r(x, a, a): the same critical formulas, but for
+        // the term itself
+        let (b0, b1) = (st.instantiate_body(each, y), st.instantiate_body(shared, y));
+        let rya = st.atom(r, vec![y, a, a]);
+        let rya = st.f_atom(rya);
+        assert_eq!((b0, b1), (rya, rya));
+        // a body whose parameters are all different has one type
+        let b = st.sym("b", 0, false);
+        let b = st.app(b, vec![]);
+        let rab = st.atom(r, vec![x, a, b]);
+        let body = st.f_atom(rab);
+        assert_eq!(st.epsilon(100, body, true), st.epsilon_shared(100, body, true));
     }
 
     #[test]

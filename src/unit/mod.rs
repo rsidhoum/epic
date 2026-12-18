@@ -4,8 +4,10 @@
 //! terms. A *fact* is a literal `L(y1..yn)`; its variables are shorthand for
 //! its own epsilon terms: the fact stands for the closed formula `L(e1..en)`
 //! where `e1 = eps y1. ~(! [y2..yn] : L)`, ... are the epsilon terms of
-//! `! [y1..yn] : L` (outer variables first), as the translation makes them.
-//! `L(e)` gives any instance `L(t)` by one chain of critical formulas.
+//! `! [y1..yn] : L` (outer variables first), as the translation makes them
+//! (with shared parameters also in a problem with epsilon terms, see
+//! `refutation::own_terms`). `L(e)` gives any instance `L(t)` by one chain
+//! of critical formulas.
 //!
 //! The rules are the input formulas, lifted (their epsilon terms of
 //! universal force read as variables, as for resolution), in clausal form by

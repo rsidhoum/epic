@@ -627,15 +627,95 @@ fn shrink(sat: &mut Solver, mut on: Vec<i32>, until: Instant) -> Vec<i32> {
 }
 
 /// The epsilon terms of `! [y0..y(n-1)] : form`, outer variables first, each
-/// with its variable.
+/// with its variable. They stand for arbitrary elements, of which `form`
+/// holds when a search has derived it, and their parameters are shared
+/// (`Store::epsilon_shared`): with one parameter per occurrence, in a
+/// problem with epsilon terms, those of a clause with six variables could
+/// not be made.
 pub fn own_terms(st: &mut Store, mut form: FId, n: u32) -> Vec<(u32, TermId)> {
     let mut gv = Vec::with_capacity(n as usize);
     for x in (0..n).rev() {
         let neg = st.f_not(form);
-        let e = st.epsilon(x, neg, true);
+        let e = st.epsilon_shared(x, neg, true);
         form = st.subst1(form, x, e);
         gv.push((x, e));
     }
     gv.reverse();
     gv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rewrite::closed_values;
+    use crate::store::FNode;
+
+    /// `p(y0,y0,..,y(n-1),y(n-1))`, and the constants `c0..c(n-1)`.
+    fn clause(st: &mut Store, n: u32) -> (FId, Vec<TermId>) {
+        let p = st.sym("p", 2 * n, true);
+        let vars: Vec<TermId> = (0..n).map(|i| st.var(i)).collect();
+        let atom = st.atom(p, vars.iter().flat_map(|&v| [v, v]).collect());
+        let mut constants = Vec::new();
+        for i in 0..n {
+            let c = st.sym(&format!("c{i}"), 0, false);
+            constants.push(st.app(c, Vec::new()));
+        }
+        (st.f_atom(atom), constants)
+    }
+
+    #[test]
+    fn the_terms_of_a_clause_are_small_in_a_problem_with_epsilon_terms() {
+        // six variables, twice each: with one parameter per occurrence the
+        // term of the second one would have 3263442 parameters
+        let n = 6;
+        let mut st = Store::new();
+        st.per_occurrence = true;
+        let (form, constants) = clause(&mut st, n);
+        let before = st.terms.len();
+        let own = own_terms(&mut st, form, n);
+        assert!(st.per_occurrence);
+        assert!(st.terms.len() - before < 100, "{} terms", st.terms.len() - before);
+        // each term has the outer variables as parameters
+        for (i, &(x, e)) in own.iter().enumerate() {
+            assert_eq!((x, st.args(e).len()), (i as u32, i));
+        }
+        // the chain of critical formulas takes the clause from its own
+        // terms to the constants, one variable at a time
+        let vals: FxHashMap<u32, TermId> = (0..n).zip(constants.iter().copied()).collect();
+        let pairs = chain(&mut st, &own, &vals);
+        assert_eq!(pairs.len(), n as usize);
+        let mut steps: Vec<(FId, FId)> = Vec::new();
+        for &(e, t) in &pairs {
+            let f = st.critical(e, t);
+            let FNode::Imp(a, b) = st.forms[f as usize] else { unreachable!() };
+            steps.push((a, b));
+        }
+        let closed = closed_values(&mut st, &own);
+        let at = |st: &mut Store, vals: &[TermId]| {
+            let env = |v: u32| vals.get(v as usize).copied();
+            let f = st.subst_form(form, &env, &mut FxHashMap::default(), &mut FxHashMap::default());
+            st.f_not(f)
+        };
+        assert_eq!(steps[0].1, at(&mut st, &closed));
+        for k in 1..steps.len() {
+            assert_eq!(steps[k].1, steps[k - 1].0);
+        }
+        assert_eq!(steps[n as usize - 1].0, at(&mut st, &constants));
+    }
+
+    #[test]
+    fn the_terms_of_a_clause_are_the_same_without_epsilon_terms() {
+        // without epsilon terms in the input, parameters are shared anyway
+        let (mut one, mut other) = (Store::new(), Store::new());
+        let (form, _) = clause(&mut one, 4);
+        let own = own_terms(&mut one, form, 4);
+        let (mut f, _) = clause(&mut other, 4);
+        for x in (0..4).rev() {
+            let neg = other.f_not(f);
+            let e = other.epsilon(x, neg, true);
+            f = other.subst1(f, x, e);
+            assert_eq!(e, own[x as usize].1);
+        }
+        assert_eq!((one.terms.len(), one.types.len()), (other.terms.len(), other.types.len()));
+    }
 }

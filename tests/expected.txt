@@ -694,3 +694,8 @@ eps-vacuous.p                Unsatisfiable        --strategies fifo
 eps-vacuous.p                Unsatisfiable        --strategies cost
 eps-vacuous.p                Unsatisfiable        --strategies eres
 eps-vacuous.p                Unsatisfiable        --strategies unit
+# a problem with an epsilon term where eres derives clauses with six
+# variables: their own epsilon terms have shared parameters (with one
+# per occurrence the search would not end, in gigabytes: hence the limits)
+eps-clause-variables.p       Theorem
+eps-clause-variables.p       Theorem              --strategies eres -t 2 --memory-limit 100
