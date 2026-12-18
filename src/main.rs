@@ -180,7 +180,8 @@ fn print_clauses(st: &mut Store, problem: &Problem) -> ExitCode {
     }
     let Some(lifted) = problem.lift(st) else { return refuse("its formulas have no clausal form") };
     let using = problem.using(st, false, false, false, sine::Selection::default());
-    let set = eres::input_clause_set(st, &lifted, &using, 0, None);
+    // the bound on the tree: the clauses are written out as trees
+    let set = eres::input_clause_set(st, &lifted, &using, 0, None, false);
     if set.dropped > 0 {
         return refuse("a clause is too large");
     }

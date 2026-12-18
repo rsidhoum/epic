@@ -36,10 +36,16 @@
 //! Horn rules whose head is the largest literal, that chains backward from
 //! the goal. Other selection functions (`sN`, numbered as Vampire's) are in
 //! `select`. All this is complete (ordered resolution with selection), up
-//! to the weight bound and to the size bound (a clause larger than
-//! `MAX_SIZE` as a tree is left out, also an input clause: with one
-//! parameter per occurrence, those of a block of alternating quantifiers
-//! are), except the selections that `select` says are not.
+//! to the weight bound and to the size bound, except the selections that
+//! `select` says are not. The size bound leaves out a clause larger than
+//! `MAX_SIZE` as a tree, also an input clause. In a first-order problem
+//! with epsilon terms of its own, the clauses of a block of alternating
+//! quantifiers are such trees (one parameter per occurrence) of a few
+//! dozen distinct subterms: there a clause is left out only if it is
+//! also large as a dag, with more than `MAX_SIZE` distinct subterms or
+//! more than `MAX_SHARED` subterms and argument places together
+//! (`under::too_large`), and the walks of the search visit each shared
+//! subterm of a large clause once.
 //! With `after`, a resolution or factoring on a maximal literal that is no
 //! longer maximal (strictly, if positive, for resolution) once the unifier
 //! is applied is skipped, as Vampire's maximality aftercheck: ordered
@@ -128,7 +134,7 @@ use crate::store::{AtomId, Store, SymId, TermId};
 use crate::strategy::{Saturate, Status};
 use crate::subsume::{clause_mask, features, match_atom, match_term};
 use crate::translate::Lifted;
-use crate::under::{MAX_SIZE, resolve_atom, tree_size, unify_atoms, vars_of};
+use crate::under::{MAX_SIZE, dag_bound, resolve_atom, too_large, tree_size, unify_atoms, vars_of};
 use crate::unify::Unifier;
 use crate::weights::{Weigher, Weights, goal_symbols};
 use abstraction::Abstraction;
@@ -222,7 +228,7 @@ struct Clause {
 #[derive(Default, Debug)]
 struct Stats {
     pub input_clauses: usize,
-    /// Input clauses left out: their tree is larger than `MAX_SIZE`, or
+    /// Input clauses left out: they are too large (`under::too_large`), or
     /// (the definition of a lambda) they are more than `MAX_CLAUSES`.
     pub large_inputs: usize,
     /// Atoms `$defN` that name subformulas of the input (`nmN`, or inputs
@@ -292,6 +298,10 @@ struct Stats {
     /// Literals rewritten by forward literal rewriting (`flr`).
     pub flr: usize,
     pub kept: usize,
+    /// Clauses stored (input or derived) that are larger than `MAX_SIZE`
+    /// as trees: small dags, which the bound on the dag keeps
+    /// (`under::too_large`).
+    pub kept_large: usize,
     pub res_tries: usize,
     pub res_unified: usize,
     pub factors: usize,
@@ -997,6 +1007,9 @@ pub struct Eres {
     weigher: Weigher,
     opts: Options,
     bot: TermId,
+    /// Is the size bound on the dag (`under::too_large`)? In a first-order
+    /// problem with epsilon terms of its own.
+    dag: bool,
     u: Unifier,
     tasks: VecDeque<Task>,
     /// Native equality, if the problem has equality.
@@ -1079,7 +1092,7 @@ pub struct InputClauseSet {
     pub ndefs: usize,
     /// Is an input clause empty? The input is then false.
     pub refuted: bool,
-    /// The number of clauses left out for their size.
+    /// The number of clauses left out for their size (`too_large`).
     pub dropped: usize,
     /// The definitions made, and the subformulas that got a name already
     /// made for an equal one (`naming`).
@@ -1090,7 +1103,10 @@ pub struct InputClauseSet {
 /// The clauses of the lifted input formulas that `using` keeps: by
 /// distribution, so that each clause follows propositionally from its
 /// formula, or with definitions numbered from `start` when that would make
-/// over `MAX_CLAUSES` clauses. Clauses over `MAX_SIZE` are left out. With
+/// over `MAX_CLAUSES` clauses. Clauses too large are left out: over
+/// `MAX_SIZE` as trees, and with `dag` (`under::dag_bound`) too large as
+/// dags as well (`under::too_large`); the searches that walk the clauses
+/// as trees (fmb, `--print-clauses`) ask for the bound on the tree. With
 /// `naming` (`nmN`), every input is clausified with definitions, which name
 /// its subformulas above that size and share the names of equal ones (but
 /// in higher-order problems).
@@ -1100,6 +1116,7 @@ pub fn input_clause_set(
     using: &Using,
     start: usize,
     naming: Option<u32>,
+    dag: bool,
 ) -> InputClauseSet {
     let mut set = InputClauseSet {
         clauses: Vec::new(),
@@ -1129,7 +1146,7 @@ pub fn input_clause_set(
                 let mut out = Vec::new();
                 // (a large clause is left out before it is renumbered)
                 for lits in clauses {
-                    if tree_size(st, &lits) > MAX_SIZE {
+                    if too_large(st, &lits, dag) {
                         set.dropped += 1;
                         continue;
                     }
@@ -1160,7 +1177,7 @@ pub fn input_clause_set(
         for c in clauses {
             if c.lits.is_empty() {
                 set.refuted = true;
-            } else if tree_size(st, &c.lits) <= MAX_SIZE {
+            } else if !too_large(st, &c.lits, dag) {
                 set.clauses.push((i as u32, c));
             } else {
                 set.dropped += 1;
@@ -1360,6 +1377,7 @@ impl Eres {
             weigher: Weigher::new(opts.weights, None),
             opts,
             bot,
+            dag: dag_bound(st, using.higher.is_none()),
             u: Unifier::default(),
             tasks: VecDeque::new(),
             eq: using.native.then(|| Equality::new(st.sym("=", 2, true))),
@@ -1394,7 +1412,7 @@ impl Eres {
         };
         me.deadline(end);
         let levels = using.input_levels();
-        let set = input_clause_set(st, lifted, using, me.ndefs, opts.naming);
+        let set = input_clause_set(st, lifted, using, me.ndefs, opts.naming, me.dag);
         me.gvars = lifted.iter().map(|l| l.gvars.clone()).collect();
         (me.defs, me.ndefs) = (set.defs, set.ndefs);
         me.stats.large_inputs = set.dropped;
@@ -1640,7 +1658,7 @@ impl Eres {
     /// A clause of input `input` (literals over its lifted variables
     /// `0..k`): it stands at the input's own terms.
     fn input_clause(&mut self, st: &mut Store, input: u32, lits: Vec<Lit>) -> Option<u32> {
-        if tree_size(st, &lits) > MAX_SIZE {
+        if too_large(st, &lits, self.dag) {
             self.stats.large_inputs += 1;
             return None;
         }
@@ -1676,6 +1694,9 @@ impl Eres {
         let id = self.clauses.len() as u32;
         let mask = clause_mask(st, &lits);
         let fv = features(st, &lits);
+        if self.dag && tree_size(st, &lits) > MAX_SIZE {
+            self.stats.kept_large += 1;
+        }
         self.clauses.push(Clause {
             lits: lits.into_boxed_slice(),
             nvars,
@@ -2049,7 +2070,7 @@ impl Eres {
             return;
         }
         let weight = clause_weight(st, &lits);
-        if weight > self.opts.max_weight || tree_size(st, &lits) > MAX_SIZE {
+        if weight > self.opts.max_weight || too_large(st, &lits, self.dag) {
             self.stats.heavy += 1;
             return;
         }

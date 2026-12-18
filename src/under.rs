@@ -7,7 +7,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Clauses larger than this as trees are dropped: the arguments of epsilon
 /// terms repeat each other, and a small term can be a huge tree, which the
-/// indexes walk.
+/// indexes walk. With the bound on the dag (`too_large`), only if they also
+/// have more distinct subterms than this, or too many argument places.
 pub const MAX_SIZE: u32 = 50_000;
 
 /// The size as a tree above which a walk visits each shared subterm of a
@@ -30,6 +31,75 @@ const _: () = assert!(LARGE > MAX_SIZE);
 /// with it.
 pub fn index_large(st: &Store) -> u32 {
     if st.per_occurrence { LARGE } else { u32::MAX }
+}
+
+/// The most distinct subterms and argument places together of a clause
+/// larger than `MAX_SIZE` as a tree that a search with the bound on the
+/// dag keeps (`too_large`). With its distinct subterms at most `MAX_SIZE`,
+/// this bounds what one clause adds to the store and what a walk of each
+/// shared subterm once costs on it.
+pub const MAX_SHARED: u32 = 1 << 20;
+
+/// Does a search on this store bound its clauses as dags (`too_large`)?
+/// Only in a first-order problem with epsilon terms of its own
+/// (`Store::per_occurrence`): there the parameters of the epsilon terms of
+/// a block of quantifiers repeat each other at each occurrence, and a
+/// clause of a few dozen distinct subterms can have millions of symbols
+/// as a tree. Elsewhere the bound is on the tree, as it always was;
+/// higher-order problems keep it too.
+pub fn dag_bound(st: &Store, first_order: bool) -> bool {
+    st.per_occurrence && first_order
+}
+
+/// Is the clause `lits` too large for a search? Larger than `MAX_SIZE` as
+/// a tree; with `dag` (`dag_bound`), also as a dag: more than `MAX_SIZE`
+/// distinct subterms, or more than `MAX_SHARED` distinct subterms and
+/// argument places together (`shared_size`). A clause within `MAX_SIZE`
+/// as a tree is never too large, whatever `dag` says.
+pub fn too_large(st: &Store, lits: &[Lit], dag: bool) -> bool {
+    tree_size(st, lits) > MAX_SIZE
+        && (!dag || {
+            let (nodes, places) = shared_size(st, lits, MAX_SIZE, MAX_SHARED);
+            nodes > MAX_SIZE || nodes.saturating_add(places) > MAX_SHARED
+        })
+}
+
+/// The size of the clause `lits` as a dag: its distinct subterms (ground
+/// ones and variables included), and the argument places of those
+/// subterms and of its literals. The count stops once the subterms are
+/// more than `max_nodes`, or both together more than `max_total`: it then
+/// gives what it counted so far, which is over the bound. Each subterm is
+/// visited once, without recursion, so the cost is at most `max_total`
+/// steps whatever the size of the tree.
+pub fn shared_size(st: &Store, lits: &[Lit], max_nodes: u32, max_total: u32) -> (u32, u32) {
+    let mut seen: FxHashSet<TermId> = FxHashSet::default();
+    let mut stack: Vec<TermId> = Vec::new();
+    let (mut nodes, mut places) = (0u32, 0u32);
+    let over = |nodes: u32, places: u32| nodes > max_nodes || nodes.saturating_add(places) > max_total;
+    for &(a, _) in lits {
+        let args = &st.atoms[a as usize].args;
+        places = places.saturating_add(args.len() as u32);
+        if over(nodes, places) {
+            return (nodes, places);
+        }
+        stack.extend(args.iter().copied());
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            nodes += 1;
+            if let TermNode::App(_, xs) = &st.terms[t as usize].node {
+                places = places.saturating_add(xs.len() as u32);
+                if !over(nodes, places) {
+                    stack.extend(xs.iter().copied());
+                }
+            }
+            if over(nodes, places) {
+                return (nodes, places);
+            }
+        }
+    }
+    (nodes, places)
 }
 
 /// The size of the literals as trees.
@@ -520,6 +590,84 @@ pub(crate) mod tests {
             // cut short: no walk of the tree either
             let (wt, _) = canon_under(&st, &u, px, true, 0, 64, &mut Vec::new(), &mut vars);
             assert!(if t == d { wt > 64 } else { wt == 12 });
+        }
+    }
+
+    /// The size of a clause as a dag: its distinct subterms, and the
+    /// argument places of those and of its literals; the count stops past
+    /// its bounds.
+    #[test]
+    fn shared_sizes_count_subterms_and_places() {
+        let mut st = Store::new();
+        let (p, q) = (st.sym("p", 1, true), st.sym("q", 2, true));
+        let (f, a) = (st.sym("f", 2, false), st.sym("a", 0, false));
+        let a = st.app(a, vec![]);
+        let faa = st.app(f, vec![a, a]);
+        // f(a, a) and a; one place in p, two in f
+        let pf = st.atom(p, vec![faa]);
+        assert_eq!(shared_size(&st, &[(pf, true)], MAX_SIZE, MAX_SHARED), (2, 3));
+        // q(X, f(a, a)) with p(f(a, a)): X is a subterm, f(a, a) counts once
+        let x = st.var(0);
+        let qx = st.atom(q, vec![x, faa]);
+        assert_eq!(shared_size(&st, &[(pf, true), (qx, false)], MAX_SIZE, MAX_SHARED), (3, 5));
+        // an epsilon term of c10a's arity, whose parameters are all a
+        let e = st.sym("e", 353_640, false);
+        let big = st.app(e, vec![a; 353_640]);
+        let pe = st.atom(p, vec![big]);
+        assert_eq!(tree_size(&st, &[(pe, true)]), 353_641);
+        assert_eq!(shared_size(&st, &[(pe, true)], MAX_SIZE, MAX_SHARED), (2, 353_641));
+        // stopped once past the bound, before the parameters are visited
+        assert_eq!(shared_size(&st, &[(pe, true)], MAX_SIZE, 1000), (1, 353_641));
+        assert_eq!(shared_size(&st, &[(pf, true), (qx, false)], 2, MAX_SHARED), (3, 5));
+    }
+
+    /// The size bound: on the tree, or with `dag` (a first-order problem
+    /// with epsilon terms of its own) on the tree and the dag; each of the
+    /// tree, the distinct subterms and the places over and under its bound.
+    #[test]
+    fn too_large_is_on_the_tree_or_on_the_dag() {
+        let mut st = Store::new();
+        let p = st.sym("p", 1, true);
+        let (g, s, a) = (st.sym("g", 2, false), st.sym("s", 1, false), st.sym("a", 0, false));
+        let a = st.app(a, vec![]);
+        let lit = |st: &mut Store, t: TermId| vec![(st.atom(p, vec![t]), true)];
+        // small: g(a, a)
+        let gaa = st.app(g, vec![a, a]);
+        let small = lit(&mut st, gaa);
+        // a large tree, a small dag: g(d, d) 40 times from a
+        let d = (0..40).fold(a, |d, _| st.app(g, vec![d, d]));
+        let shared = lit(&mut st, d);
+        // more than MAX_SIZE distinct subterms: s(..s(a)..) 60000 times
+        let chain = (0..60_000).fold(a, |t, _| st.app(s, vec![t]));
+        let deep = lit(&mut st, chain);
+        // two subterms, but MAX_SHARED places and subterms together, or one more
+        let wide = |st: &mut Store, n: u32| {
+            let k = st.sym(&format!("k{n}"), n, false);
+            let t = st.app(k, vec![a; n as usize]);
+            lit(st, t)
+        };
+        let (fits, over) = (wide(&mut st, MAX_SHARED - 3), wide(&mut st, MAX_SHARED - 2));
+        assert_eq!(shared_size(&st, &fits, MAX_SIZE, MAX_SHARED), (2, MAX_SHARED - 2));
+        assert_eq!(shared_size(&st, &deep, u32::MAX, u32::MAX), (60_001, 60_001));
+        // (clause, too large on the tree, too large on the dag)
+        let cases = [
+            (&small, false, false),
+            (&shared, true, false),
+            (&deep, true, true),
+            (&fits, true, false),
+            (&over, true, true),
+        ];
+        for (case, (lits, tree, dag)) in cases.into_iter().enumerate() {
+            assert_eq!(too_large(&st, lits, false), tree, "{case} on the tree");
+            assert_eq!(too_large(&st, lits, true), dag, "{case} on the dag");
+            // the bound of a search
+            for (per_occurrence, first_order) in [(false, true), (false, false), (true, false), (true, true)]
+            {
+                st.per_occurrence = per_occurrence;
+                let on_dag = dag_bound(&st, first_order);
+                assert_eq!(on_dag, per_occurrence && first_order);
+                assert_eq!(too_large(&st, lits, on_dag), if on_dag { dag } else { tree }, "{case}");
+            }
         }
     }
 

@@ -189,6 +189,23 @@ fn schemas_of_epsilon_terms() {
     }
 }
 
+/// In a problem with epsilon terms of its own, eres keeps the clauses
+/// that are huge as trees but small as dags: here those of a block of
+/// alternating quantifiers in a formula that the proof does not need. The
+/// proof is not printed: it writes the terms out, 37 MB. --print-clauses,
+/// which writes the clauses out too, still refuses such a problem.
+#[test]
+fn large_clauses_of_epsilon_terms() {
+    let out = run(&["-s", "eres", "-v", "--no-proof"], "eps-unrelated-block.p");
+    assert!(out.contains("\n% SZS status Theorem for eps-unrelated-block\n"), "{out}");
+    assert!(out.contains(" checked yes("), "{out}");
+    assert!(out.contains(" kept_large: ") && !out.contains(" kept_large: 0,"), "{out}");
+    for file in ["eps-unrelated-block.p", "eps-quantifier-body-cycle.p"] {
+        let out = run(&["--print-clauses"], file);
+        assert_eq!(out, "% --print-clauses: not for this problem (a clause is too large)\n", "{file}");
+    }
+}
+
 /// --print-clauses prints the clauses that eres starts from, and stops;
 /// read back, they are refuted. Predicates that name subformulas are
 /// renamed (TPTP reserves `$`). A problem with epsilon terms of its own has

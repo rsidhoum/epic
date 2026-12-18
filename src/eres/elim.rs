@@ -201,7 +201,7 @@ impl Eres {
         for (&a, &i) in pos.iter().zip(&is) {
             for (&b, &j) in neg.iter().zip(&js) {
                 let Some(r) = self.resolvent(st, a, i, b, j) else { continue };
-                let heavy = clause_weight(st, &r.0) > self.opts.max_weight || tree_size(st, &r.0) > MAX_SIZE;
+                let heavy = clause_weight(st, &r.0) > self.opts.max_weight || too_large(st, &r.0, self.dag);
                 if heavy || r.1.len() > PE_PREMISES {
                     return None;
                 }

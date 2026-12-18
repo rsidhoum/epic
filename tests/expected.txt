@@ -785,20 +785,21 @@ eps-equation.p               Theorem              --strategies fifo
 eps-equation.p               Theorem              --strategies cost
 eps-equation.p               Theorem              --strategies eres
 eps-equation.p               Theorem              --strategies unit
-# a block of alternating quantifiers in the body of an epsilon term: the
-# clauses of its schema are huge as trees; eres leaves them out (and no
-# longer writes out the literals of its resolvents to delete them)
+# a block of alternating quantifiers in the body of an epsilon term: with
+# one parameter per occurrence, the clauses of its schema have millions of
+# symbols as trees but a few dozen distinct subterms; eres keeps them, as
+# they are small as dags, and walks each shared subterm once
+# (docs/epsilon-terms.md)
 eps-quantifier-body-cycle.p  Unsatisfiable
 eps-quantifier-body-cycle.p  Unsatisfiable        --strategies fifo
 eps-quantifier-body-cycle.p  Unsatisfiable        --strategies cost
-eps-quantifier-body-cycle.p  Timeout              --strategies eres -t 1
-# what eres and unit do not prove: clauses larger than 50000 symbols as
-# trees are left out, and with one parameter per occurrence those of
-# alternating quantifiers are, in the body of an epsilon term or in any
-# formula of a problem with one (docs/epsilon-terms.md)
+eps-quantifier-body-cycle.p  Unsatisfiable        --strategies eres
 eps-quantifier-body-alternation.p Unsatisfiable
 eps-quantifier-body-alternation.p Unsatisfiable   --strategies fifo
 eps-quantifier-body-alternation.p Unsatisfiable   --strategies cost
-eps-quantifier-body-alternation.p GaveUp          --strategies eres
-eps-unrelated-block.p        GaveUp               --strategies eres
+eps-quantifier-body-alternation.p Unsatisfiable   --strategies eres
+# what unit does not prove: it leaves out clauses larger than 50000
+# symbols as trees, and those of alternating quantifiers are, in the body
+# of an epsilon term or in any formula of a problem with one (eres proves
+# this one, see tests/output.rs: its proof has 37 MB)
 eps-unrelated-block.p        GaveUp               --strategies unit

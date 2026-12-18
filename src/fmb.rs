@@ -154,7 +154,8 @@ impl<'a> Fmb<'a> {
         model::applies(problem, st).ok()?;
         let lifted = problem.lift(st)?;
         let using = problem.using(st, false, false, false, Selection::default());
-        let set = eres::input_clause_set(st, &lifted, &using, 0, None);
+        // the bound on the tree: the clauses are flattened as trees
+        let set = eres::input_clause_set(st, &lifted, &using, 0, None, false);
         if set.refuted || set.dropped > 0 {
             return None;
         }
