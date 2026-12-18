@@ -222,8 +222,8 @@ struct Clause {
 #[derive(Default, Debug)]
 struct Stats {
     pub input_clauses: usize,
-    /// Input clauses left out before the search: their tree is larger than
-    /// `MAX_SIZE`.
+    /// Input clauses left out: their tree is larger than `MAX_SIZE`, or
+    /// (the definition of a lambda) they are more than `MAX_CLAUSES`.
     pub large_inputs: usize,
     /// Atoms `$defN` that name subformulas of the input (`nmN`, or inputs
     /// of too many clauses), and with `nmN` the subformulas that got a name
@@ -1641,6 +1641,7 @@ impl Eres {
     /// `0..k`): it stands at the input's own terms.
     fn input_clause(&mut self, st: &mut Store, input: u32, lits: Vec<Lit>) -> Option<u32> {
         if tree_size(st, &lits) > MAX_SIZE {
+            self.stats.large_inputs += 1;
             return None;
         }
         let (lits, order) = numbered(st, &lits);

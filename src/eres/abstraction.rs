@@ -372,7 +372,11 @@ impl Eres {
         let input = self.gvars.len() as u32;
         self.gvars.push(own);
         let head = Head { symbol: name, arity: params.len(), applied: n as u32 };
-        for c in distribute(st, form, true, MAX_CLAUSES)? {
+        let Some(clauses) = distribute(st, form, true, MAX_CLAUSES) else {
+            self.stats.large_inputs += 1;
+            return None;
+        };
+        for c in clauses {
             let id = self.input_clause(st, input, c)?;
             self.define(st, id, &head);
             // it waits for its turn like a derived clause
