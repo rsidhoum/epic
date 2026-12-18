@@ -701,6 +701,77 @@ pub(crate) mod tests {
         }
     }
 
+    /// On random clauses of shared terms, `shared_size` gives the distinct
+    /// subterms and places of an independent count (a recursive walk of
+    /// the tree, or of the dag for terms too large to walk as trees); under
+    /// random caps it says over exactly when the count is, and is exact
+    /// otherwise; and `too_large` follows the count.
+    #[test]
+    fn shared_sizes_agree_with_counts_on_random_clauses() {
+        use crate::unify::tests::next;
+        fn count(st: &Store, t: TermId, as_tree: bool, seen: &mut FxHashSet<TermId>) {
+            if !seen.insert(t) && !as_tree {
+                return;
+            }
+            if let TermNode::App(_, xs) = &st.terms[t as usize].node {
+                xs.iter().for_each(|&x| count(st, x, as_tree, seen));
+            }
+        }
+        let mut st = Store::new();
+        let preds = [st.sym("p", 1, true), st.sym("q", 2, true), st.sym("r", 3, true)];
+        let mut seed = 0x9e3779b97f4a7c15;
+        let (mut over, mut exact, mut kept) = (0, 0, 0);
+        for (round, max) in [(0, 4000), (1, 1 << 30)] {
+            let pool = shared_terms(&mut st, 0x1234 + round, 300, max);
+            for case in 0..1000 {
+                let mut lits = Vec::new();
+                for _ in 0..1 + next(&mut seed, 3) {
+                    let k = next(&mut seed, 3);
+                    let args = (0..=k).map(|_| pool[next(&mut seed, pool.len())]).collect();
+                    lits.push((st.atom(preds[k], args), next(&mut seed, 2) == 0));
+                }
+                let mut seen = FxHashSet::default();
+                let mut places = 0u64;
+                for &(a, _) in &lits {
+                    let args = &st.atoms[a as usize].args;
+                    places += args.len() as u64;
+                    args.iter().for_each(|&t| count(&st, t, round == 0, &mut seen));
+                }
+                for &t in &seen {
+                    if let TermNode::App(_, xs) = &st.terms[t as usize].node {
+                        places += xs.len() as u64;
+                    }
+                }
+                let nodes = seen.len() as u64;
+                let all = shared_size(&st, &lits, u32::MAX, u32::MAX);
+                assert_eq!((all.0 as u64, all.1 as u64), (nodes, places), "{round} {case}");
+                // caps up to twice the counts: over or not, about half the time each
+                let (mn, mt) = (
+                    1 + next(&mut seed, 2 * nodes as usize),
+                    1 + next(&mut seed, 2 * (nodes + places) as usize),
+                );
+                let (n, p) = shared_size(&st, &lits, mn as u32, mt as u32);
+                if nodes > mn as u64 || nodes + places > mt as u64 {
+                    assert!(n as usize > mn || (n + p) as usize > mt, "{round} {case}: {n} {p}");
+                    assert!(n as u64 <= nodes && p as u64 <= places, "{round} {case}");
+                    over += 1;
+                } else {
+                    assert_eq!((n as u64, p as u64), (nodes, places), "{round} {case}");
+                    exact += 1;
+                }
+                let tree = tree_size(&st, &lits) > MAX_SIZE;
+                let dag = tree && (nodes > MAX_SIZE as u64 || nodes + places > MAX_SHARED as u64);
+                assert_eq!(
+                    (too_large(&st, &lits, false), too_large(&st, &lits, true)),
+                    (tree, dag),
+                    "{round} {case}"
+                );
+                kept += (tree && !dag) as u32;
+            }
+        }
+        assert!(over >= 100 && exact >= 100 && kept >= 100, "{over} over, {exact} exact, {kept} kept");
+    }
+
     #[test]
     fn epsilon_weights_saturate_under_a_unifier() {
         let mut st = Store::new();
