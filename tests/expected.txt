@@ -518,10 +518,11 @@ principia.p                  GaveUp               --strategies eres:sos,eres@0.2
 cd.p                         Unsatisfiable        --processes
 ho-choice.p                  Theorem              --processes --shuffle 5
 # --memory-limit MB: once the memory of the process is over it, the run
-# ends with MemoryOut; with --processes, a child over it ends and the next
-# one runs (eres ends, eres:head:depth:a7 proves it), and the run ends with
+# ends with MemoryOut (eres alone, which proves nothing first, whatever
+# the clock); with --processes, a child over it ends and the next one runs
+# (eres ends, eres:head:depth:a7 proves it), and the run ends with
 # MemoryOut if none answers
-principia.p                  MemoryOut            --strategies eres,eres:head:depth:a7 --memory-limit 1
+principia.p                  MemoryOut            --strategies eres --memory-limit 1
 principia.p                  Unsatisfiable        --strategies eres,eres:head:depth:a7 --memory-limit 30 --processes --cores 1
 principia.p                  MemoryOut            --strategies eres --memory-limit 30 --processes
 # --soft-time: the searches stop at 0.5 s (not at 95% of the 20 s), a
