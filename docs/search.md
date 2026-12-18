@@ -126,7 +126,7 @@ needs; the search then gives up.
 |---|---|
 | `actN` | stop after N given clauses: a bound that does not depend on the machine |
 | `lrs`, `lrsN` | limited resource strategy: a new clause that the queues cannot give before the time limit (or `actN`), as the rate of the picks so far says, is dropped; `lrsN` takes N/10 of that estimate |
-| `eres:keepN` | when more than N clauses wait, the derived ones that the next N/2 picks would not take are deleted: a bound on the memory |
+| `eres:keepN` | when more than N clauses wait, the derived ones that the next N/2 picks would not take are deleted: a bound on the clauses that wait, not on the memory, as the terms of a deleted clause stay in the store |
 
 With `deepen`, a search that runs out of clauses after one of its limits
 dropped some (`wN`, and `vN` in `unit`, included) does not give up: it
@@ -134,6 +134,19 @@ starts again from the input, with every limit that dropped clauses
 doubled, as iProver's iterative deepening. It gives up only when no
 limit dropped anything; `-v` counts the starts as `deepened`, and the
 other counters are those of the last start.
+
+With `-v`, a run in which every strategy stops without an answer says
+for each one why it stopped (`% stopped:`) and its statistics. In
+`eres`, `heavy`, `limited` and `pruned` count the clauses its limits
+dropped, and `large_inputs` the input clauses too large to start from.
+In instance generation, `heavy` counts the instances left out for a
+witness over the weight bound, and `heavy facts`, `needy facts` and
+`refused facts` the equality facts left out, the last once the facts
+are at their limit (300000).
+
+None of these limits bounds the memory: the terms of the store stay
+until the end. `--memory-limit MB` does, on the whole process: once its
+resident memory is over MB megabytes, the run ends with MemoryOut.
 
 ## Hints
 
