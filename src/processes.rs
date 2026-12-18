@@ -21,6 +21,10 @@ const POLL: Duration = Duration::from_millis(20);
 /// The shortest time worth starting a child for.
 const SHORTEST: Duration = Duration::from_millis(10);
 
+/// How long a child over the memory limit has to end by itself, with its
+/// statistics, before the parent kills it.
+const MEMORY_GRACE: Duration = Duration::from_secs(1);
+
 /// The children end this long before the time limit, so that none is left
 /// when the parent ends.
 const LAST: Duration = Duration::from_millis(100);
@@ -34,9 +38,9 @@ struct Running {
     child: Child,
     /// Its time is what is left of the run's, not a slice of its own.
     to_the_end: bool,
-    /// Over the memory limit when the parent last looked: it is killed if
-    /// it still is at the next look, unless it has ended by itself.
-    over: bool,
+    /// When the parent first saw it over the memory limit (it is killed if
+    /// it still is `MEMORY_GRACE` later), unless it has gone under since.
+    over_since: Option<Instant>,
     /// Killed for its memory.
     over_memory: bool,
 }
@@ -102,7 +106,7 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
                 strategy: *strategy,
                 child,
                 to_the_end,
-                over: false,
+                over_since: None,
                 over_memory: false,
             });
         }
@@ -112,11 +116,11 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
         if let Some(mb) = args.memory_limit {
             for r in running.iter_mut().filter(|r| !r.over_memory) {
                 let over = resident(r.child.id()).is_some_and(|kb| kb > mb.saturating_mul(1024));
-                if over && r.over {
+                r.over_since = if over { r.over_since.or(Some(Instant::now())) } else { None };
+                if r.over_since.is_some_and(|t| t.elapsed() >= MEMORY_GRACE) {
                     let _ = r.child.kill();
                     r.over_memory = true;
                 }
-                r.over = over;
             }
         }
         let (id, out) = match rx.recv_timeout(POLL) {
@@ -175,6 +179,9 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
         let _ = writeln!(out, "% SZS status {status} for {name}");
         if !out_of_time {
             let _ = writeln!(out, "% Every strategy stopped without an answer.");
+        }
+        if let (false, true, Some(mb)) = (out_of_time, memory, args.memory_limit) {
+            let _ = writeln!(out, "% The memory of a child was over its limit, {mb} MB.");
         }
         if args.verbose {
             let _ = writeln!(out, "% processes: {}", ends.join(", "));
