@@ -25,6 +25,7 @@
 use super::*;
 use crate::rewrite::Premise;
 use crate::store::TermNode;
+use crate::under::LARGE;
 use std::cmp::Reverse;
 
 /// The most literals of a nucleus: each unit takes a bank of the unifier.
@@ -269,11 +270,83 @@ impl Eres {
 /// Is term `t` of bank `b` ground under the unifier?
 fn ground_under(st: &Store, u: &Unifier, t: TermId, b: u8) -> bool {
     let (t, b) = u.deref(st, t, b);
-    if st.is_ground(t) {
+    let info = &st.terms[t as usize];
+    if info.ground {
         return true;
     }
-    match &st.terms[t as usize].node {
+    if info.size > LARGE {
+        return ground_under_dag(st, u, t, b);
+    }
+    match &info.node {
         TermNode::Var(_) => false,
         TermNode::App(_, args) => args.iter().all(|&x| ground_under(st, u, x, b)),
+    }
+}
+
+/// `ground_under` for a term large as a tree, which may be a small dag:
+/// each (term, bank) found ground is kept, and not walked again.
+#[cold]
+#[inline(never)]
+fn ground_under_dag(st: &Store, u: &Unifier, t: TermId, b: u8) -> bool {
+    fn walk(st: &Store, u: &Unifier, t: TermId, b: u8, ground: &mut FxHashSet<(TermId, u8)>) -> bool {
+        let (t, b) = u.deref(st, t, b);
+        if st.is_ground(t) || ground.contains(&(t, b)) {
+            return true;
+        }
+        let found = match &st.terms[t as usize].node {
+            TermNode::Var(_) => false,
+            TermNode::App(_, args) => args.iter().all(|&x| walk(st, u, x, b, ground)),
+        };
+        if found {
+            ground.insert((t, b));
+        }
+        found
+    }
+    walk(st, u, t, b, &mut FxHashSet::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unify::tests::{next, pool};
+
+    /// On random terms under random unifiers, the walk that keeps the
+    /// (term, bank) pairs found ground answers as the walk of the tree;
+    /// and a term of more than 2^40 symbols as a tree is walked at once.
+    #[test]
+    fn ground_under_agrees_on_dags() {
+        let mut st = Store::new();
+        let pool = pool(&mut st, 0x853c49e6748fea9b, 4000);
+        let grounds: Vec<TermId> = pool.iter().copied().filter(|&t| st.is_ground(t)).collect();
+        let mut seed = 0x9e3779b97f4a7c15;
+        let mut u = Unifier::new(4, 4);
+        let mut ground = 0;
+        for _ in 0..2000 {
+            u.reset(4, 4);
+            for (b, v) in (0..2).flat_map(|b| (0..4).map(move |v| (b, v))) {
+                let t = match next(&mut seed, 8) {
+                    0 => continue,
+                    1 => pool[next(&mut seed, pool.len())],
+                    _ => grounds[next(&mut seed, grounds.len())],
+                };
+                let (x, m) = (st.var(v), u.mark());
+                if !u.unify(&st, x, b, t, next(&mut seed, 2) as u8) {
+                    u.undo(m);
+                }
+            }
+            let (t, b) = (pool[next(&mut seed, pool.len())], next(&mut seed, 2) as u8);
+            let tree = ground_under(&st, &u, t, b);
+            assert_eq!(ground_under_dag(&st, &u, t, b), tree);
+            ground += tree as usize;
+        }
+        assert!((200..=1800).contains(&ground), "{ground} ground");
+        // d = g(d', d') 40 times from h(X, Y)
+        let (g, h, a) = (st.sym("g", 2, false), st.sym("h", 2, false), st.sym("a", 0, false));
+        let (a, x, y) = (st.app(a, vec![]), st.var(0), st.var(1));
+        let hxy = st.app(h, vec![x, y]);
+        let d = (0..40).fold(hxy, |d, _| st.app(g, vec![d, d]));
+        u.reset(2, 0);
+        assert!(u.unify(&st, x, 0, a, 1) && !ground_under(&st, &u, d, 0));
+        assert!(u.unify(&st, y, 0, a, 1) && ground_under(&st, &u, d, 0));
     }
 }

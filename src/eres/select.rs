@@ -44,9 +44,9 @@
 
 use super::{Eres, lit_weight};
 use crate::clausify::Lit;
-use crate::order::{lit_gt, maximal};
+use crate::order::{lit_gt, maximal, var_counts};
 use crate::store::{Store, TermId, TermNode};
-use crate::under::{unify_atoms, vars_of};
+use crate::under::{LARGE, unify_atoms, vars_of};
 use std::cmp::Ordering;
 
 /// The numbers of the selection functions of `eres:sN`.
@@ -54,13 +54,26 @@ pub(super) const SELECTIONS: &[u32] = &[0, 1, 2, 3, 4, 10, 11, 20, 21, 22, 1002,
 
 /// How many variable occurrences `t` has.
 fn var_occurrences(st: &Store, t: TermId) -> u32 {
-    if st.terms[t as usize].ground {
+    let info = &st.terms[t as usize];
+    if info.ground {
         return 0;
     }
-    match &st.terms[t as usize].node {
+    if info.size > LARGE {
+        return var_occurrences_dag(st, t);
+    }
+    match &info.node {
         TermNode::Var(_) => 1,
         TermNode::App(_, args) => args.iter().map(|&a| var_occurrences(st, a)).sum(),
     }
+}
+
+/// `var_occurrences` of a term large as a tree, which may be a small dag:
+/// counted on the dag (`var_counts`), at most `u32::MAX`.
+#[cold]
+#[inline(never)]
+fn var_occurrences_dag(st: &Store, t: TermId) -> u32 {
+    let n = var_counts(st, &[t]).iter().fold(0u64, |n, x| n.saturating_add(x.1));
+    n.min(u32::MAX as u64) as u32
 }
 
 /// The symbols of `t` in prefix order, a variable as `(false, v)` below
@@ -86,7 +99,35 @@ fn lex(st: &Store, x: Lit, y: Lit) -> Ordering {
         out
     };
     let (a, b) = (&st.atoms[x.0 as usize], &st.atoms[y.0 as usize]);
-    (a.pred, x.1).cmp(&(b.pred, y.1)).then_with(|| symbols(x).cmp(&symbols(y)))
+    let large =
+        |args: &[TermId]| args.iter().fold(0u32, |n, &t| n.saturating_add(st.terms[t as usize].size)) > LARGE;
+    (a.pred, x.1).cmp(&(b.pred, y.1)).then_with(|| match large(&a.args) || large(&b.args) {
+        true => lex_dag(st, &a.args, &b.args),
+        false => symbols(x).cmp(&symbols(y)),
+    })
+}
+
+/// `lex` of the arguments of two atoms of one predicate, one of them large
+/// as a tree, without writing them out. The symbols of a term in prefix
+/// order are never the beginning of those of another term, so the first
+/// pair of different arguments decides, and in it the first pair of
+/// different symbols: both are found going down that pair, and if its
+/// symbols are the same, into its first pair of different arguments.
+#[cold]
+#[inline(never)]
+fn lex_dag<'a>(st: &'a Store, mut xs: &'a [TermId], mut ys: &'a [TermId]) -> Ordering {
+    let symbol = |t: TermId| match &st.terms[t as usize].node {
+        TermNode::Var(v) => (false, *v),
+        TermNode::App(f, _) => (true, *f),
+    };
+    // terms are shared: different ids are different terms
+    while let Some((&s, &t)) = xs.iter().zip(ys).find(|(s, t)| s != t) {
+        match symbol(s).cmp(&symbol(t)) {
+            Ordering::Equal => (xs, ys) = (st.args(s), st.args(t)),
+            order => return order,
+        }
+    }
+    Ordering::Equal
 }
 
 impl Eres {
@@ -224,7 +265,8 @@ impl Eres {
                 [!(eq && l.1) as u32, top, fewest(vars.len()), 0]
             }
             4 => {
-                let occurrences: u32 = atom.args.iter().map(|&t| var_occurrences(st, t)).sum();
+                let occurrences =
+                    atom.args.iter().fold(0u32, |n, &t| n.saturating_add(var_occurrences(st, t)));
                 [!(eq && l.1) as u32, top, fewest(occurrences as usize), weight]
             }
             _ => [(eq && !l.1) as u32, weight, self.negative(st, l) as u32, 0],
@@ -275,5 +317,70 @@ impl Eres {
     pub(super) fn single_negative(&self, st: &Store, c: u32) -> bool {
         let x = &self.clauses[c as usize];
         matches!(*x.sel, [i] if self.negative(st, x.lits[i as usize]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::AtomId;
+    use crate::unify::tests::next;
+
+    /// On random literals of shared terms, `lex_dag` orders the arguments
+    /// as their symbols written out in prefix order, and the variable
+    /// occurrences counted on the dag are those of the trees.
+    #[test]
+    fn dag_keys_agree_with_trees() {
+        let mut st = Store::new();
+        let terms = crate::under::tests::shared_terms(&mut st, 0x2545f4914f6cdd1d, 300, 4000);
+        let p = st.sym("p", 2, true);
+        let symbols = |st: &Store, a: AtomId| {
+            let mut out = Vec::new();
+            st.atoms[a as usize].args.iter().for_each(|&t| prefix(st, t, &mut out));
+            out
+        };
+        let mut seed = 0x9e3779b97f4a7c15;
+        let mut orders = [0; 3];
+        for _ in 0..2000 {
+            let s: Vec<TermId> = (0..2).map(|_| terms[next(&mut seed, terms.len())]).collect();
+            let mut t: Vec<TermId> = (0..2).map(|_| terms[next(&mut seed, terms.len())]).collect();
+            // often the same first argument, sometimes the same literal
+            for i in 0..2 {
+                if next(&mut seed, 2 + 2 * i) == 0 {
+                    t[i] = s[i];
+                }
+            }
+            let (a, b) = (st.atom(p, s), st.atom(p, t));
+            let order = symbols(&st, a).cmp(&symbols(&st, b));
+            assert_eq!(lex_dag(&st, &st.atoms[a as usize].args, &st.atoms[b as usize].args), order);
+            assert_eq!(lex(&st, (a, true), (b, true)), order);
+            orders[(order as i8 + 1) as usize] += 1;
+        }
+        assert!(orders.iter().all(|&n| n >= 100), "{orders:?}");
+        for &t in &terms {
+            assert_eq!(var_occurrences(&st, t), var_occurrences_dag(&st, t));
+        }
+    }
+
+    /// Two literals of more than 2^40 symbols as trees, which differ deep
+    /// inside, compare at once, and their variable occurrences are counted
+    /// at once.
+    #[test]
+    fn huge_literals_compare_at_once() {
+        let mut st = Store::new();
+        let (p, g, h) = (st.sym("p", 1, true), st.sym("g", 2, false), st.sym("h", 2, false));
+        let (a, b) = (st.sym("a", 0, false), st.sym("b", 0, false));
+        let (a, b, x) = (st.app(a, vec![]), st.app(b, vec![]), st.var(0));
+        let (hxa, hxb) = (st.app(h, vec![x, a]), st.app(h, vec![x, b]));
+        // d = g(d', d') 40 times from h(X, a), and from h(X, b)
+        let mut nest = |t: TermId, n: usize| (0..n).fold(t, |d, _| st.app(g, vec![d, d]));
+        let (da, db, d30) = (nest(hxa, 40), nest(hxb, 40), nest(x, 30));
+        let (pa, pb) = (st.atom(p, vec![da]), st.atom(p, vec![db]));
+        // the first symbols that differ are a and b, a made first
+        assert_eq!(lex(&st, (pa, true), (pb, true)), Ordering::Less);
+        assert_eq!(lex(&st, (pb, false), (pa, false)), Ordering::Greater);
+        assert_eq!(lex(&st, (pa, false), (pb, true)), Ordering::Less);
+        assert_eq!(lex(&st, (pb, true), (pb, true)), Ordering::Equal);
+        assert_eq!((var_occurrences(&st, da), var_occurrences(&st, d30)), (u32::MAX, 1 << 30));
     }
 }
