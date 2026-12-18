@@ -21,6 +21,17 @@ pub const LARGE: u32 = 1 << 16;
 
 const _: () = assert!(LARGE > MAX_SIZE);
 
+/// The size as a tree above which an index of the searches on this store
+/// keeps a stored argument list beside its tree, not flattened in it:
+/// `LARGE` if the input has epsilon terms of its own
+/// (`Store::per_occurrence`), whose clauses may be small dags that are
+/// huge trees; otherwise never, so that the indexes are the ones they
+/// always were. The discrimination trees of eres and unit are to be built
+/// with it.
+pub fn index_large(st: &Store) -> u32 {
+    if st.per_occurrence { LARGE } else { u32::MAX }
+}
+
 /// The size of the literals as trees.
 pub fn tree_size(st: &Store, lits: &[Lit]) -> u32 {
     let args = lits.iter().flat_map(|l| st.atoms[l.0 as usize].args.iter());

@@ -81,11 +81,10 @@ impl Eres {
             if lits.len() == 1 {
                 let (a, s) = lits[0];
                 let pred = st.atoms[a as usize].pred;
-                self.units.entry((pred, s)).or_insert_with(DTree::new).insert(
-                    st,
-                    &st.atoms[a as usize].args,
-                    c,
-                );
+                self.units
+                    .entry((pred, s))
+                    .or_insert_with(|| DTree::with_large(crate::under::index_large(st)))
+                    .insert(st, &st.atoms[a as usize].args, c);
             }
             if !stay && light {
                 let (subsumed, cut) = self.backward(st, c, true, true);

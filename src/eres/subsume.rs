@@ -46,11 +46,10 @@ impl Eres {
             (Reverse(lit_weight(st, a)), q)
         });
         let key = st.atoms[by[0].0 as usize].pred;
-        self.by_lit.entry((key, by[0].1)).or_insert_with(DTree::new).insert(
-            st,
-            &st.atoms[by[0].0 as usize].args,
-            id,
-        );
+        self.by_lit
+            .entry((key, by[0].1))
+            .or_insert_with(|| DTree::with_large(crate::under::index_large(st)))
+            .insert(st, &st.atoms[by[0].0 as usize].args, id);
         if lits.len() == 1 {
             let (a, s) = lits[0];
             let info = &st.atoms[a as usize];
@@ -444,7 +443,10 @@ impl Eres {
         let cuts = if bsr { self.backward_cuts(st, g) } else { Vec::new() };
         let ncuts = cuts.len();
         for &(a, s) in self.clauses[g as usize].lits.iter() {
-            let e = self.back.entry(lit_key(st, (a, s))).or_insert_with(|| (0, DTree::new()));
+            let e = self
+                .back
+                .entry(lit_key(st, (a, s)))
+                .or_insert_with(|| (0, DTree::with_large(crate::under::index_large(st))));
             e.0 += 1;
             e.1.insert(st, &st.atoms[a as usize].args, g);
         }

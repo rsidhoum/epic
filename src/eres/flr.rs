@@ -81,7 +81,10 @@ impl Eres {
             }
             let r = self.flr_rules.len() as u32;
             self.flr_rules.push((p, i as u8));
-            let tree = self.flr_index.entry((st.atoms[a as usize].pred, s)).or_insert_with(DTree::new);
+            let tree = self
+                .flr_index
+                .entry((st.atoms[a as usize].pred, s))
+                .or_insert_with(|| DTree::with_large(crate::under::index_large(st)));
             tree.insert(st, &st.atoms[a as usize].args, r);
         }
     }

@@ -1753,7 +1753,10 @@ impl Eres {
         if lits.len() == 1 {
             let (a, s) = lits[0];
             let pred = st.atoms[a as usize].pred;
-            self.units.entry((pred, s)).or_insert_with(DTree::new).insert(st, &st.atoms[a as usize].args, g);
+            self.units
+                .entry((pred, s))
+                .or_insert_with(|| DTree::with_large(crate::under::index_large(st)))
+                .insert(st, &st.atoms[a as usize].args, g);
         }
         // backward subsumption, and subsumption resolution, of the active
         // clauses

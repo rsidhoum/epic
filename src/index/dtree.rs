@@ -8,6 +8,12 @@
 //! point are kept in the node (`tail`), not as a chain of nodes with one
 //! child each. The stored lists of one tree have the same number of terms,
 //! so none is a prefix of another, and items sit at branching points.
+//!
+//! A tree made `with_large` keeps the stored lists larger than a bound as
+//! trees beside it, not flattened: with the parameters of nested epsilon
+//! terms, a small dag can be a tree far too large to write out. Such a list
+//! is a candidate of every query whose argument roots it may fit, after the
+//! candidates of the tree.
 
 use crate::store::{Store, TermId, TermNode};
 
@@ -61,6 +67,11 @@ pub struct DTree {
     skip: Vec<u32>,
     /// Positions to visit: node, offset into its tail, query position.
     stack: Vec<(u32, u32, u32)>,
+    /// The size as a tree above which a stored list goes to `side`.
+    large: u32,
+    /// The stored lists larger than `large`, with their items, in the order
+    /// of insertion.
+    side: Vec<(Box<[TermId]>, u32)>,
 }
 
 /// The size of an argument list as a tree (saturating).
@@ -134,7 +145,20 @@ fn walk(st: &Store, t: TermId, flat: &mut Vec<u32>, skip: &mut Vec<u32>) {
 
 impl DTree {
     pub fn new() -> Self {
-        DTree { nodes: vec![Node::new()], flat: Vec::new(), skip: Vec::new(), stack: Vec::new() }
+        DTree::with_large(u32::MAX)
+    }
+
+    /// A tree that keeps the stored lists larger than `large` as trees
+    /// beside it; `new()` keeps every list in the tree.
+    pub fn with_large(large: u32) -> Self {
+        DTree {
+            nodes: vec![Node::new()],
+            flat: Vec::new(),
+            skip: Vec::new(),
+            stack: Vec::new(),
+            large,
+            side: Vec::new(),
+        }
     }
 
     fn flatten(&mut self, st: &Store, args: &[TermId]) {
@@ -146,6 +170,10 @@ impl DTree {
     }
 
     pub fn insert(&mut self, st: &Store, args: &[TermId], item: u32) {
+        if list_size(st, args) > self.large {
+            self.side.push((args.into(), item));
+            return;
+        }
         self.flatten(st, args);
         let keys = &self.flat;
         let (mut n, mut i) = (0usize, 0usize);
@@ -194,25 +222,51 @@ impl DTree {
     }
 
     /// The items stored under argument lists that may be more general than
-    /// `args` (each one at most once).
+    /// `args` (each one at most once): those of the tree, then those beside
+    /// it.
     pub fn generalizations(&mut self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
         if list_size(st, args) > FLATTEN_AT_MOST {
-            return self.retrieve_reading(st, args, out);
+            self.retrieve_reading(st, args, out);
+        } else {
+            self.flatten(st, args);
+            self.retrieve(out);
         }
-        self.flatten(st, args);
-        self.retrieve(out);
+        if !self.side.is_empty() {
+            self.side_candidates(st, args, false, out);
+        }
     }
 
     /// The items stored under argument lists that may be instances of
-    /// `args` (each one at most once). Where the query has a variable, a
-    /// whole stored term is skipped: `left` counts the terms still to skip,
-    /// by the arities of the symbols met.
+    /// `args` (each one at most once): those of the tree, then those beside
+    /// it. Where the query has a variable, a whole stored term is skipped:
+    /// `left` counts the terms still to skip, by the arities of the symbols
+    /// met.
     pub fn instances(&mut self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
         if list_size(st, args) > FLATTEN_AT_MOST {
-            return self.instances_reading(st, args, out);
+            self.instances_reading(st, args, out);
+        } else {
+            self.flatten(st, args);
+            self.retrieve_instances(st, out);
         }
-        self.flatten(st, args);
-        self.retrieve_instances(st, out);
+        if !self.side.is_empty() {
+            self.side_candidates(st, args, true, out);
+        }
+    }
+
+    /// The items of the lists beside the tree whose argument roots may fit
+    /// those of the query `args`, in the order of insertion: the same symbol
+    /// or a variable, of the stored list for generalizations, of the query
+    /// for `instances`. As with the tree's candidates, the caller matches.
+    fn side_candidates(&self, st: &Store, args: &[TermId], instances: bool, out: &mut Vec<u32>) {
+        for (stored, item) in &self.side {
+            let fits = stored.iter().zip(args).all(|(&s, &q)| {
+                let (ks, kq) = (key(st, s), key(st, q));
+                ks == kq || (if instances { kq } else { ks }) == STAR
+            });
+            if fits {
+                out.push(*item);
+            }
+        }
     }
 
     /// The instances of the flattened query.
@@ -773,5 +827,165 @@ mod tests {
         t.instances(&st, &[kx, x], &mut out);
         out.sort();
         assert_eq!(out, [0, 1, 5]);
+    }
+
+    /// Do the roots of the stored list `p` fit those of the query `q`: the
+    /// same symbol, or a variable of `p` (of `q` for instances)?
+    fn roots_fit(st: &Store, p: &[TermId], q: &[TermId], instances: bool) -> bool {
+        let root = |t: TermId| match &st.terms[t as usize].node {
+            TermNode::App(f, _) => Some(*f),
+            TermNode::Var(_) => None,
+        };
+        p.iter().zip(q).all(|(&s, &x)| root(s) == root(x) || root(if instances { x } else { s }).is_none())
+    }
+
+    /// With the lists over `large` symbols beside the tree, each query
+    /// finds the candidates of a tree that holds every list (`new()`):
+    /// those of the lists in the tree first, in the same order, then the
+    /// lists beside it whose argument roots fit the query's, in the order
+    /// of insertion. So no list that matches linearly is lost. Returns how
+    /// many matches it found beside the tree.
+    fn side_lists_agree(st: &Store, lists: &[Vec<TermId>], queries: &[Vec<TermId>], large: u32) -> usize {
+        let (mut all, mut cut) = (DTree::new(), DTree::with_large(large));
+        for (i, l) in lists.iter().enumerate() {
+            all.insert(st, l, i as u32);
+            cut.insert(st, l, i as u32);
+        }
+        let side: Vec<u32> =
+            (0..lists.len() as u32).filter(|&i| list_size(st, &lists[i as usize]) > large).collect();
+        assert!(side.len() >= 50 && lists.len() - side.len() >= 50, "{} beside the tree", side.len());
+        assert_eq!(cut.side.len(), side.len());
+        let fits = |p: &[TermId], q: &[TermId]| p.iter().zip(q).all(|(&p, &x)| linear(st, p, x));
+        let mut beside = 0;
+        for q in queries {
+            for instances in [false, true] {
+                let (mut tree, mut got) = (Vec::new(), Vec::new());
+                if instances {
+                    all.instances(st, q, &mut tree);
+                    cut.instances(st, q, &mut got);
+                } else {
+                    all.generalizations(st, q, &mut tree);
+                    cut.generalizations(st, q, &mut got);
+                }
+                tree.retain(|i| !side.contains(i));
+                let mut want = tree;
+                want.extend(side.iter().filter(|&&i| roots_fit(st, &lists[i as usize], q, instances)));
+                assert_eq!(got, want);
+                for (i, l) in lists.iter().enumerate() {
+                    let matches = if instances { fits(q, l) } else { fits(l, q) };
+                    if matches {
+                        assert!(got.contains(&(i as u32)));
+                        beside += side.contains(&(i as u32)) as usize;
+                    }
+                }
+            }
+        }
+        beside
+    }
+
+    /// Lists beside the tree, on the random lists of `agrees_with_linear`
+    /// (those of more than 3 symbols) and on random shared terms (those of
+    /// more than 1000 symbols as trees).
+    #[test]
+    fn side_lists_lose_no_match() {
+        let mut st = Store::new();
+        let syms =
+            (st.sym("f", 2, false), st.sym("g", 1, false), st.sym("a", 0, false), st.sym("b", 0, false));
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let mut random_lists = |st: &mut Store, n: usize| -> Vec<Vec<TermId>> {
+            (0..n).map(|_| (0..2).map(|_| random_term(st, &mut next, syms, 3)).collect()).collect()
+        };
+        let lists = random_lists(&mut st, 300);
+        let queries = random_lists(&mut st, 300);
+        let beside = side_lists_agree(&st, &lists, &queries, 3);
+        assert!(beside >= 50, "too few matches beside the tree: {beside}");
+        // shared terms, each stored with a generalization of it
+        let mut st = Store::new();
+        let pool = crate::under::tests::shared_terms(&mut st, 0x5851f42d4c957f2d, 300, 4000);
+        let mut seed = 0xda942042e4dd58b5u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let mut lists: Vec<Vec<TermId>> = Vec::new();
+        for _ in 0..150 {
+            let l = vec![pool[next(300) as usize], pool[next(300) as usize]];
+            let more = l.iter().map(|&x| generalize(&mut st, x, &mut next)).collect();
+            lists.extend([l, more]);
+        }
+        let mut queries = Vec::new();
+        for k in 0..300 {
+            let l = lists[next(300) as usize].clone();
+            queries.push(match k % 3 {
+                0 => l,
+                1 => l.iter().map(|&x| generalize(&mut st, x, &mut next)).collect(),
+                _ => vec![pool[next(300) as usize], pool[next(300) as usize]],
+            });
+        }
+        let beside = side_lists_agree(&st, &lists, &queries, 1000);
+        assert!(beside >= 50, "too few matches beside the tree: {beside}");
+    }
+
+    /// A stored list of 2^40 symbols goes beside the tree at once, and is a
+    /// candidate after those of the tree, for small and huge queries; the
+    /// caller's matching of it is exact.
+    #[test]
+    fn huge_lists_go_beside_the_tree() {
+        use crate::subsume::match_term;
+        let mut st = Store::new();
+        let (f, g) = (st.sym("f", 2, false), st.sym("g", 2, false));
+        let (a0, b0) = (st.sym("a", 0, false), st.sym("b", 0, false));
+        let (a, b) = (st.app(a0, vec![]), st.app(b0, vec![]));
+        let (x, y) = (st.var(0), st.var(1));
+        // d(t) = g(d', d') 40 times from t: 2^40 copies of t
+        let mut d = |t: TermId| (0..40).fold(t, |d, _| st.app(g, vec![d, d]));
+        let (dx, da, db) = (d(x), d(a), d(b));
+        let gxy = st.app(g, vec![x, y]);
+        let mut t = DTree::with_large(crate::under::LARGE);
+        let stored = [[x, y], [dx, y], [gxy, a], [da, a], [a, y]];
+        for (i, s) in stored.iter().enumerate() {
+            let s = st.app(f, s.to_vec());
+            t.insert(&st, &[s], i as u32);
+        }
+        t.insert(&st, &[x], 5);
+        assert_eq!(t.side.len(), 2);
+        let mut out = Vec::new();
+        // generalizations of f(d(a), a), read as they go
+        let fda_a = st.app(f, vec![da, a]);
+        t.generalizations(&st, &[fda_a], &mut out);
+        out[..3].sort();
+        assert_eq!(out, [0, 2, 5, 1, 3]);
+        let (mut bind, mut trail) = (vec![None; 2], Vec::new());
+        let fdx_y = st.app(f, vec![dx, y]);
+        assert!(match_term(&st, fdx_y, fda_a, &mut bind, &mut trail));
+        assert_eq!(bind, [Some(a), Some(a)]);
+        // f(d(b), a): both huge lists fit by their roots, one matches
+        out.clear();
+        let fdb_a = st.app(f, vec![db, a]);
+        t.generalizations(&st, &[fdb_a], &mut out);
+        out[..3].sort();
+        assert_eq!(out, [0, 2, 5, 1, 3]);
+        let fda_a_stored = st.app(f, vec![da, a]);
+        assert!(!match_term(&st, fda_a_stored, fdb_a, &mut vec![None; 2], &mut Vec::new()));
+        assert!(match_term(&st, fdx_y, fdb_a, &mut vec![None; 2], &mut Vec::new()));
+        // instances of a small query, then of a huge one
+        out.clear();
+        let fxy = st.app(f, vec![x, y]);
+        t.instances(&st, &[fxy], &mut out);
+        out[..3].sort();
+        assert_eq!(out, [0, 2, 4, 1, 3]);
+        out.clear();
+        t.instances(&st, &[fdx_y], &mut out);
+        assert_eq!(out, [1, 3]);
+        // a tree made with `new()` keeps every list in it
+        assert_eq!(DTree::new().large, u32::MAX);
     }
 }
