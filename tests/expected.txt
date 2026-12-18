@@ -703,3 +703,78 @@ eps-vacuous.p                Unsatisfiable        --strategies unit
 # per occurrence the search would not end, in gigabytes: hence the limits)
 eps-clause-variables.p       Theorem
 eps-clause-variables.p       Theorem              --strategies eres -t 2 --memory-limit 100
+# quantifiers in the body of an epsilon term under a quantifier: an
+# existential one, one on the left of an implication, one under an
+# equivalence (used both ways; unit gives up on that one, as it does on
+# the same problem with function symbols for the terms)
+eps-quantifier-body-exists.p Unsatisfiable
+eps-quantifier-body-exists.p Unsatisfiable        --strategies fifo
+eps-quantifier-body-exists.p Unsatisfiable        --strategies cost
+eps-quantifier-body-exists.p Unsatisfiable        --strategies eres
+eps-quantifier-body-exists.p Unsatisfiable        --strategies unit
+eps-quantifier-body-left.p   Unsatisfiable
+eps-quantifier-body-left.p   Unsatisfiable        --strategies fifo
+eps-quantifier-body-left.p   Unsatisfiable        --strategies cost
+eps-quantifier-body-left.p   Unsatisfiable        --strategies eres
+eps-quantifier-body-left.p   Unsatisfiable        --strategies unit
+eps-quantifier-body-iff.p    Unsatisfiable
+eps-quantifier-body-iff.p    Unsatisfiable        --strategies fifo
+eps-quantifier-body-iff.p    Unsatisfiable        --strategies cost
+eps-quantifier-body-iff.p    Unsatisfiable        --strategies eres
+# an epsilon term as the parameter of another one, under a quantifier
+eps-parameter-nested.p       Unsatisfiable
+eps-parameter-nested.p       Unsatisfiable        --strategies fifo
+eps-parameter-nested.p       Unsatisfiable        --strategies cost
+eps-parameter-nested.p       Unsatisfiable        --strategies eres
+eps-parameter-nested.p       Unsatisfiable        --strategies unit
+# an epsilon term under the quantifier of a conjecture, under a
+# quantifier under an equivalence, under a negated quantifier, and in a
+# clause
+eps-conjecture.p             Theorem
+eps-conjecture.p             Theorem              --strategies fifo
+eps-conjecture.p             Theorem              --strategies cost
+eps-conjecture.p             Theorem              --strategies eres
+eps-conjecture.p             Theorem              --strategies unit
+eps-equivalence.p            Unsatisfiable
+eps-equivalence.p            Unsatisfiable        --strategies fifo
+eps-equivalence.p            Unsatisfiable        --strategies cost
+eps-equivalence.p            Unsatisfiable        --strategies eres
+eps-equivalence.p            Unsatisfiable        --strategies unit
+eps-negated.p                Unsatisfiable
+eps-negated.p                Unsatisfiable        --strategies fifo
+eps-negated.p                Unsatisfiable        --strategies cost
+eps-negated.p                Unsatisfiable        --strategies eres
+eps-negated.p                Unsatisfiable        --strategies unit
+eps-cnf.p                    Unsatisfiable
+eps-cnf.p                    Unsatisfiable        --strategies fifo
+eps-cnf.p                    Unsatisfiable        --strategies cost
+eps-cnf.p                    Unsatisfiable        --strategies eres
+eps-cnf.p                    Unsatisfiable        --strategies unit
+# the same term three times, with other names for its variables: one
+# schema (tests/output.rs)
+eps-twice.p                  Unsatisfiable
+eps-twice.p                  Unsatisfiable        --strategies fifo
+eps-twice.p                  Unsatisfiable        --strategies cost
+eps-twice.p                  Unsatisfiable        --strategies eres
+eps-twice.p                  Unsatisfiable        --strategies unit
+# equality and an epsilon term under a quantifier: the schema with the
+# axioms of equality, and the formula of equal parameters at a term
+# under a quantifier
+eps-equality-schema.p        Unsatisfiable
+eps-equality-schema.p        Unsatisfiable        --strategies fifo
+eps-equality-schema.p        Unsatisfiable        --strategies cost
+eps-equality-schema.p        Unsatisfiable        --strategies eres
+eps-equality-schema.p        Unsatisfiable        --strategies unit
+eps-equality-term.p          Unsatisfiable
+eps-equality-term.p          Unsatisfiable        --strategies fifo
+eps-equality-term.p          Unsatisfiable        --strategies cost
+eps-equality-term.p          Unsatisfiable        --strategies eres
+eps-equality-term.p          Unsatisfiable        --strategies unit
+eps-equality.p               Theorem              --strategies fifo
+eps-equality.p               Theorem              --strategies cost
+eps-equality.p               Theorem              --strategies eres
+eps-equality.p               Theorem              --strategies unit
+eps-equality-nested.p        Theorem              --strategies fifo
+eps-equality-nested.p        Theorem              --strategies cost
+eps-equality-nested.p        Theorem              --strategies eres
+eps-equality-nested.p        Theorem              --strategies unit
