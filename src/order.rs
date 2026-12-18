@@ -30,7 +30,7 @@ use crate::problem::{Problem, Using};
 use crate::store::{AtomId, FId, FNode, Store, SymId, SymKind, TermId, TermNode};
 use crate::strategy::setting;
 use crate::tptp;
-use crate::under::vars_of;
+use crate::under::{LARGE, vars_of};
 use rustc_hash::FxHashMap;
 
 /// Add `d` to the count of every variable occurrence of `t`.
@@ -78,10 +78,72 @@ fn covers(st: &Store, xs: &[TermId], ys: &[TermId]) -> bool {
     if ys.iter().all(|&t| st.is_ground(t)) {
         return true;
     }
+    if xs.iter().chain(ys).fold(0u32, |n, &t| n.saturating_add(st.terms[t as usize].size)) > dag_above() {
+        return covers_dag(st, xs, ys);
+    }
     let mut cnt = Vec::new();
     xs.iter().for_each(|&t| count_vars(st, t, 1, &mut cnt));
     ys.iter().for_each(|&t| count_vars(st, t, -1, &mut cnt));
     cnt.iter().all(|x| x.1 >= 0)
+}
+
+/// `covers` for terms large as trees, which may be small dags: the
+/// occurrences counted on the dag (`var_counts`), exactly. A count of `ys`
+/// that saturates is not known to be covered.
+#[cold]
+#[inline(never)]
+fn covers_dag(st: &Store, xs: &[TermId], ys: &[TermId]) -> bool {
+    let x = var_counts(st, xs);
+    let covered = |&(v, n): &(u32, u64)| n < u64::MAX && x.iter().any(|&(w, m)| w == v && m >= n);
+    var_counts(st, ys).iter().all(covered)
+}
+
+/// The size as trees above which `covers` counts on the dag.
+#[cfg(not(test))]
+fn dag_above() -> u32 {
+    LARGE
+}
+
+/// In the tests, `LARGE` unless a test sets another.
+#[cfg(test)]
+fn dag_above() -> u32 {
+    tests::DAG_ABOVE.get()
+}
+
+/// The occurrences of each variable in the trees of `ts`, counted on the
+/// dag (saturating at `u64::MAX`), in no particular order. The number of
+/// places of a subterm in the trees is the sum of those of its parents,
+/// once per argument where it is, and its parents were all made after it:
+/// so the counts go down the subterms in the reverse order of the store.
+pub(crate) fn var_counts(st: &Store, ts: &[TermId]) -> Vec<(u32, u64)> {
+    // the subterms with variables, each with its places
+    let mut places: FxHashMap<TermId, u64> = FxHashMap::default();
+    let mut stack: Vec<TermId> = ts.iter().copied().filter(|&t| !st.is_ground(t)).collect();
+    while let Some(t) = stack.pop() {
+        if places.insert(t, 0).is_none()
+            && let TermNode::App(_, args) = &st.terms[t as usize].node
+        {
+            stack.extend(args.iter().copied().filter(|&a| !st.is_ground(a)));
+        }
+    }
+    for &t in ts.iter().filter(|&&t| !st.is_ground(t)) {
+        places.entry(t).and_modify(|n| *n = n.saturating_add(1));
+    }
+    let mut order: Vec<TermId> = places.keys().copied().collect();
+    order.sort_unstable_by(|a, b| b.cmp(a));
+    let mut out = Vec::new();
+    for t in order {
+        let n = places[&t];
+        match &st.terms[t as usize].node {
+            TermNode::Var(v) => out.push((*v, n)),
+            TermNode::App(_, args) => {
+                for &a in args.iter().filter(|&&a| !st.is_ground(a)) {
+                    places.entry(a).and_modify(|m| *m = m.saturating_add(n));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `s > t` in the order on terms.
@@ -183,15 +245,16 @@ pub fn atom_gt(st: &Store, a: AtomId, b: AtomId) -> bool {
             None => false,
         };
     }
+    // lighter, or both may weigh more: not above, whatever the variables
+    let (wx, wy) = (atom_size(st, a), atom_size(st, b));
+    if wx < wy || wx == SATURATED && wy == SATURATED {
+        return false;
+    }
     if !covers(st, &x.args, &y.args) {
         return false;
     }
-    let (wx, wy) = (atom_size(st, a), atom_size(st, b));
-    if wx != wy {
-        return wx > wy;
-    }
-    if wx == SATURATED {
-        return false;
+    if wx > wy {
+        return true;
     }
     if x.pred != y.pred {
         return prec_gt(st, x.pred, y.pred);
@@ -220,11 +283,11 @@ fn member_gt(st: &Store, x: Member, y: Member) -> bool {
         (Member::Atom(a), Member::Term(t)) => {
             let args = &st.atoms[a as usize].args;
             // not if both may weigh more
-            covers(st, args, &[t]) && atom_size(st, a) >= size(st, t) && size(st, t) != SATURATED
+            atom_size(st, a) >= size(st, t) && size(st, t) != SATURATED && covers(st, args, &[t])
         }
         (Member::Term(t), Member::Atom(a)) => {
             let args = &st.atoms[a as usize].args;
-            covers(st, &[t], args) && size(st, t) > atom_size(st, a)
+            size(st, t) > atom_size(st, a) && covers(st, &[t], args)
         }
     }
 }
@@ -735,6 +798,12 @@ fn occurrences(st: &Store, roots: impl Iterator<Item = FId>) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The size as trees above which `covers` counts on the dag.
+        pub(super) static DAG_ABOVE: Cell<u32> = const { Cell::new(LARGE) };
+    }
 
     #[test]
     fn lpo_orients_by_precedence_first() {
@@ -839,5 +908,91 @@ mod tests {
         assert_eq!(chosen(&["prec=arity", "ord=auto"], "FUUPFGS"), "kw=rare");
         assert_eq!(chosen(&["ord=auto", "kwc2"], "FUUPFGS"), "kw=rare:kwc2:prec=rare");
         assert_eq!(chosen(&["ord=auto", "kwe3"], "FHUSFGM"), "kw=rare:kwe3");
+    }
+
+    /// The occurrences of the variables of `ts` as `count_vars` counts them
+    /// on the trees, by variable.
+    fn tree_counts(st: &Store, ts: &[TermId]) -> Vec<(u32, u64)> {
+        let mut cnt = Vec::new();
+        ts.iter().for_each(|&t| count_vars(st, t, 1, &mut cnt));
+        let mut out: Vec<(u32, u64)> = cnt.iter().map(|&(v, n)| (v, n as u64)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// On random shared terms, the variables counted on the dag are those
+    /// counted on the trees, and the orders on terms, atoms and literals
+    /// answer the same when `covers` counts on the dag.
+    #[test]
+    fn dag_counts_agree_with_trees() {
+        let mut st = Store::new();
+        let terms = crate::under::tests::shared_terms(&mut st, 0x2545f4914f6cdd1d, 300, 4000);
+        let (p, q, eq) = (st.sym("p", 2, true), st.sym("q", 1, true), st.sym("=", 2, true));
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let (mut covered, mut above) = (0, 0);
+        for _ in 0..2000 {
+            let xs: Vec<TermId> = (0..1 + next(3)).map(|_| terms[next(terms.len())]).collect();
+            let ys: Vec<TermId> = (0..1 + next(3)).map(|_| terms[next(terms.len())]).collect();
+            let mut dag = var_counts(&st, &xs);
+            dag.sort_unstable();
+            assert_eq!(dag, tree_counts(&st, &xs));
+            let tree = covers(&st, &xs, &ys);
+            assert_eq!(covers_dag(&st, &xs, &ys), tree);
+            covered += tree as usize;
+            let (s, t) = (xs[0], ys[0]);
+            let (a, b) = (st.atom(p, vec![s, t]), st.atom(p, vec![t, s]));
+            let (c, e) = (st.atom(q, vec![xs[xs.len() - 1]]), st.atom(eq, vec![s, ys[ys.len() - 1]]));
+            let answers = |st: &Store| {
+                let lits = [(a, true), (b, false), (c, true), (e, false), (e, true)];
+                let mut out =
+                    vec![term_gt(st, s, t), term_gt(st, t, s), atom_gt(st, a, c), atom_gt(st, c, a)];
+                for x in lits {
+                    out.extend(lits.iter().map(|&y| lit_gt(st, Some(eq), x, y)));
+                }
+                out
+            };
+            let tree = answers(&st);
+            DAG_ABOVE.set(0);
+            let dag = answers(&st);
+            DAG_ABOVE.set(LARGE);
+            assert_eq!(tree, dag, "{} and {}", st.show_term(s), st.show_term(t));
+            above += tree[0] as usize + tree[1] as usize;
+        }
+        assert!(covered >= 300 && covered <= 1700 && above >= 300, "{covered} covered, {above} above");
+    }
+
+    /// A variable that occurs 2^32 times in a tree is counted exactly (an
+    /// `i32` wrapped), and counts that saturate are never covered.
+    #[test]
+    fn large_counts_are_exact() {
+        let mut st = Store::new();
+        let (f, g) = (st.sym("f", 1, false), st.sym("g", 2, false));
+        let (p, q) = (st.sym("p", 1, true), st.sym("q", 1, true));
+        let x = st.var(0);
+        let fx = st.app(f, vec![x]);
+        // d = g(d', d') 32 times from X, and 70 times
+        let d = (0..32).fold(x, |d, _| st.app(g, vec![d, d]));
+        let e = (0..70).fold(x, |d, _| st.app(g, vec![d, d]));
+        let fe = st.app(f, vec![e]);
+        assert_eq!(
+            (var_counts(&st, &[d]), var_counts(&st, &[d, x, d])),
+            (vec![(0, 1 << 32)], vec![(0, 1 << 33 | 1)])
+        );
+        assert_eq!(var_counts(&st, &[e]), [(0, u64::MAX)]);
+        assert!(term_gt(&st, d, fx) && !term_gt(&st, fx, d));
+        assert!(term_gt(&st, e, fx) && !term_gt(&st, fx, e));
+        // the weights saturate too, and the counts are not compared
+        assert!(!term_gt(&st, fe, e) && !term_gt(&st, e, fe));
+        let (pd, qfx, pe, qfe) =
+            (st.atom(p, vec![d]), st.atom(q, vec![fx]), st.atom(p, vec![e]), st.atom(q, vec![fe]));
+        assert!(atom_gt(&st, pd, qfx) && !atom_gt(&st, qfx, pd));
+        assert!(!atom_gt(&st, pe, qfe) && !atom_gt(&st, qfe, pe));
+        assert!(lit_gt(&st, None, (pe, true), (qfx, false)) && !lit_gt(&st, None, (qfx, false), (pe, true)));
     }
 }
