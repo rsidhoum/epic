@@ -131,9 +131,12 @@ needs; the search then gives up.
 With `deepen`, a search that runs out of clauses after one of its limits
 dropped some (`wN`, and `vN` in `unit`, included) does not give up: it
 starts again from the input, with every limit that dropped clauses
-doubled, as iProver's iterative deepening. It gives up only when no
-limit dropped anything; `-v` counts the starts as `deepened`, and the
-other counters are those of the last start.
+doubled, as iProver's iterative deepening. It gives up when no limit it
+can raise dropped anything, or none of those can grow any more. The size
+bound (50000 symbols as a tree) is never raised: in `unit` its drops
+(`large`) start nothing again; in `eres` they count as `heavy`, so the
+weight bound doubles until it can grow no more. `-v` counts the starts
+as `deepened`, and the other counters are those of the last start.
 
 With `-v`, a run in which every strategy stops without an answer says
 for each one why it stopped (`% stopped:`) and its statistics. A search
