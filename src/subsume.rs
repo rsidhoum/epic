@@ -3,8 +3,8 @@
 
 use crate::clausify::Lit;
 use crate::store::{AtomId, Store, TermId, TermNode};
-use crate::under::LARGE;
-use rustc_hash::FxHashSet;
+use crate::under::{LARGE, tree_size};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Extend `bind` so that `p` becomes `t`; `trail` gets the variables bound
 /// (on failure too). A pattern larger than `LARGE` as a tree is matched as
@@ -104,7 +104,12 @@ fn match_dag(
     }
 }
 
+/// A bit for each predicate and sign (bits 0-31) and for each function
+/// symbol (bits 32-63) of the clause, modulo 32.
 pub fn clause_mask(st: &Store, lits: &[Lit]) -> u64 {
+    if tree_size(st, lits) > LARGE {
+        return clause_mask_dag(st, lits);
+    }
     let mut m = 0u64;
     for &(a, s) in lits {
         let info = &st.atoms[a as usize];
@@ -125,9 +130,35 @@ fn term_mask(st: &Store, t: TermId, m: &mut u64) {
     }
 }
 
+/// `clause_mask` for a clause large as a tree, which may be a small dag:
+/// each shared subterm is visited once, without recursion. A bit set again
+/// changes nothing, so the mask is the same.
+fn clause_mask_dag(st: &Store, lits: &[Lit]) -> u64 {
+    let mut m = 0u64;
+    let mut todo = Vec::new();
+    for &(a, s) in lits {
+        let info = &st.atoms[a as usize];
+        m |= 1u64 << ((info.pred * 2 + s as u32) % 32);
+        todo.extend(info.args.iter().copied());
+    }
+    let mut seen = FxHashSet::default();
+    while let Some(t) = todo.pop() {
+        if let TermNode::App(f, args) = &st.terms[t as usize].node
+            && seen.insert(t)
+        {
+            m |= 1u64 << (32 + f % 32);
+            todo.extend(args.iter().copied());
+        }
+    }
+    m
+}
+
 /// Literal counts by predicate and sign (buckets 0-15) and symbol counts
 /// (buckets 16-31), saturating.
 pub fn features(st: &Store, lits: &[Lit]) -> [u8; 32] {
+    if tree_size(st, lits) > LARGE {
+        return features_dag(st, lits);
+    }
     fn term(st: &Store, t: TermId, f: &mut [u8; 32]) {
         if let TermNode::App(g, args) = &st.terms[t as usize].node {
             let b = 16 + (*g % 16) as usize;
@@ -149,6 +180,45 @@ pub fn features(st: &Store, lits: &[Lit]) -> [u8; 32] {
     f
 }
 
+/// `features` for a clause large as a tree, which may be a small dag: the
+/// symbols of each shared subterm are counted once (`symbol_counts`).
+fn features_dag(st: &Store, lits: &[Lit]) -> [u8; 32] {
+    let mut counts = FxHashMap::default();
+    let mut f = [0u8; 32];
+    for &(a, s) in lits {
+        let info = &st.atoms[a as usize];
+        let b = ((info.pred * 2 + s as u32) % 16) as usize;
+        f[b] = f[b].saturating_add(1);
+        for &t in info.args.iter() {
+            let c = symbol_counts(st, t, &mut counts);
+            f[16..].iter_mut().zip(c).for_each(|(x, y)| *x = x.saturating_add(y));
+        }
+    }
+    f
+}
+
+/// The function symbols of `t` as a tree, counted by symbol modulo 16 and
+/// saturating at 255, with those of each subterm kept in `memo`. A count
+/// made of saturated counts is still exact up to 255, since min(255, a +
+/// min(255, x) + min(255, y)) = min(255, a + x + y): so the counts are those
+/// of the walk of the tree in `features`.
+fn symbol_counts(st: &Store, t: TermId, memo: &mut FxHashMap<TermId, [u8; 16]>) -> [u8; 16] {
+    let TermNode::App(g, args) = &st.terms[t as usize].node else {
+        return [0; 16];
+    };
+    if let Some(c) = memo.get(&t) {
+        return *c;
+    }
+    let mut c = [0u8; 16];
+    c[(*g % 16) as usize] = 1;
+    for &a in args.iter() {
+        let ca = symbol_counts(st, a, memo);
+        c.iter_mut().zip(ca).for_each(|(x, y)| *x = x.saturating_add(y));
+    }
+    memo.insert(t, c);
+    c
+}
+
 /// Undo the bindings made since `mark`.
 pub fn undo(bind: &mut [Option<TermId>], trail: &mut Vec<u32>, mark: usize) {
     while trail.len() > mark {
@@ -161,7 +231,6 @@ pub fn undo(bind: &mut [Option<TermId>], trail: &mut Vec<u32>, mark: usize) {
 mod tests {
     use super::*;
     use crate::under::tests::shared_terms;
-    use rustc_hash::FxHashMap;
 
     /// `t` with the variable `v` replaced by `sigma[v]`.
     fn subst(st: &mut Store, t: TermId, sigma: &[TermId], memo: &mut FxHashMap<TermId, TermId>) -> TermId {
@@ -255,5 +324,61 @@ mod tests {
         assert_eq!(trail, [0, 1]);
         let (mut bind, mut trail) = (vec![None; 2], Vec::new());
         assert!(!match_atom(&st, qp, qd, &mut bind, &mut trail));
+    }
+
+    /// On random clauses of shared terms, the mask and the features made
+    /// on the dags are those made on the trees.
+    #[test]
+    fn dag_masks_and_features_agree() {
+        let mut st = Store::new();
+        // symbols past 16 and 32, for the buckets
+        for i in 0..20 {
+            st.sym(&format!("s{i}"), 0, false);
+        }
+        let terms = shared_terms(&mut st, 0x2c1b3c6d8a5f7e91, 300, 4000);
+        let preds: Vec<_> = (0..20).map(|i| st.sym(&format!("p{i}"), 2, true)).collect();
+        let mut seed = 0x7f4a7c159e3779b9u64;
+        let mut next = move |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let mut saturated = 0;
+        for _ in 0..300 {
+            let lits: Vec<Lit> = (0..1 + next(3))
+                .map(|_| {
+                    let (x, y) = (terms[next(terms.len())], terms[next(terms.len())]);
+                    (st.atom(preds[next(preds.len())], vec![x, y]), next(2) == 0)
+                })
+                .collect();
+            assert!(tree_size(&st, &lits) <= LARGE);
+            assert_eq!(clause_mask(&st, &lits), clause_mask_dag(&st, &lits));
+            let fv = features(&st, &lits);
+            assert_eq!(fv, features_dag(&st, &lits));
+            saturated += fv[16..].contains(&255) as usize;
+        }
+        assert!(saturated >= 50, "too few saturated counts to test: {saturated}");
+    }
+
+    /// A clause of more than 2^40 symbols as a tree, 43 as a dag, has its
+    /// mask and its features at once.
+    #[test]
+    fn huge_clauses_are_counted_at_once() {
+        let mut st = Store::new();
+        let (g, h, p) = (st.sym("g", 2, false), st.sym("h", 2, false), st.sym("p", 1, true));
+        let (x, y) = (st.var(0), st.var(1));
+        let hxy = st.app(h, vec![x, y]);
+        let d = (0..40).fold(hxy, |d, _| st.app(g, vec![d, d]));
+        let pd = st.atom(p, vec![d]);
+        let lits = [(pd, true)];
+        assert!(tree_size(&st, &lits) > LARGE);
+        let lit = 1u64 << ((p * 2 + 1) % 32);
+        assert_eq!(clause_mask(&st, &lits), lit | 1 << (32 + g % 32) | 1 << (32 + h % 32));
+        let mut want = [0u8; 32];
+        want[((p * 2 + 1) % 16) as usize] = 1;
+        want[16 + (g % 16) as usize] = 255;
+        want[16 + (h % 16) as usize] = 255;
+        assert_eq!(features(&st, &lits), want);
     }
 }
