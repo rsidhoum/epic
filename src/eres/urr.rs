@@ -267,19 +267,41 @@ impl Eres {
     }
 }
 
-/// Is term `t` of bank `b` ground under the unifier?
+/// Is term `t` of bank `b` ground under the unifier? Walked as a tree,
+/// unless that takes more than `LARGE` steps or meets a term larger than
+/// `LARGE` as a tree: then walked again by `ground_under_dag`, which gives
+/// the same. Small terms bound to each other can make an instance that is
+/// a huge tree, as `X0 := h(X1, X1)`, ..., `X39 := h(X40, X40)`.
 fn ground_under(st: &Store, u: &Unifier, t: TermId, b: u8) -> bool {
+    let mut steps = 0;
+    ground_tree(st, u, t, b, &mut steps).unwrap_or_else(|| ground_under_dag(st, u, t, b))
+}
+
+/// `ground_under` as a walk of the tree: `None` once it takes more than
+/// `LARGE` steps, or meets a term larger than `LARGE` as a tree.
+fn ground_tree(st: &Store, u: &Unifier, t: TermId, b: u8, steps: &mut u32) -> Option<bool> {
+    *steps += 1;
+    if *steps > LARGE {
+        return None;
+    }
     let (t, b) = u.deref(st, t, b);
     let info = &st.terms[t as usize];
     if info.ground {
-        return true;
+        return Some(true);
     }
     if info.size > LARGE {
-        return ground_under_dag(st, u, t, b);
+        return None;
     }
     match &info.node {
-        TermNode::Var(_) => false,
-        TermNode::App(_, args) => args.iter().all(|&x| ground_under(st, u, x, b)),
+        TermNode::Var(_) => Some(false),
+        TermNode::App(_, args) => {
+            for &x in args.iter() {
+                if !ground_tree(st, u, x, b, steps)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
     }
 }
 
@@ -348,5 +370,50 @@ mod tests {
         u.reset(2, 0);
         assert!(u.unify(&st, x, 0, a, 1) && !ground_under(&st, &u, d, 0));
         assert!(u.unify(&st, y, 0, a, 1) && ground_under(&st, &u, d, 0));
+    }
+
+    /// Small terms bound to each other, `X0 := h(X1, X1)`, ..., `Xk :=
+    /// g(a, a)`, alternately in two banks: the instance of `X0` is a tree
+    /// of 2^k leaves. `ground_under` answers as the walk of the tree when
+    /// that walk takes more than `LARGE` steps, and at once for k = 40.
+    #[test]
+    fn ground_under_gives_up_on_huge_instances() {
+        fn tree(st: &Store, u: &Unifier, t: TermId, b: u8) -> bool {
+            let (t, b) = u.deref(st, t, b);
+            match &st.terms[t as usize].node {
+                _ if st.is_ground(t) => true,
+                TermNode::Var(_) => false,
+                TermNode::App(_, args) => args.iter().all(|&x| tree(st, u, x, b)),
+            }
+        }
+        let mut st = Store::new();
+        let (g, h, a) = (st.sym("g", 2, false), st.sym("h", 2, false), st.sym("a", 0, false));
+        let a = st.app(a, vec![]);
+        let (gaa, w) = (st.app(g, vec![a, a]), st.var(50));
+        for k in [15, 17, 20, 40] {
+            let mut u = Unifier::new(51, 51);
+            for i in 0..k {
+                let (x, y) = (st.var(i), st.var(i + 1));
+                let hyy = st.app(h, vec![y, y]);
+                assert!(u.unify(&st, x, (i % 2) as u8, hyy, ((i + 1) % 2) as u8));
+            }
+            let (x0, xk) = (st.var(0), st.var(k));
+            // h(X0, W): W unbound is met after the whole instance of X0
+            let late = st.app(h, vec![x0, w]);
+            for (value, ground) in [(None, false), (Some(gaa), true)] {
+                let m = u.mark();
+                if let Some(t) = value {
+                    assert!(u.unify(&st, xk, (k % 2) as u8, t, 0));
+                }
+                for t in [x0, late] {
+                    let expected = ground && t == x0;
+                    assert_eq!(ground_under(&st, &u, t, 0), expected, "{k}");
+                    if k <= 20 {
+                        assert_eq!(tree(&st, &u, t, 0), expected);
+                    }
+                }
+                u.undo(m);
+            }
+        }
     }
 }
