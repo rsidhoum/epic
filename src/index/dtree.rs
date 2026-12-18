@@ -14,10 +14,11 @@ use crate::store::{Store, TermId, TermNode};
 const STAR: u32 = u32::MAX;
 const NONE: u32 = u32::MAX;
 
-/// The largest query, as a tree, that `generalizations` flattens. A larger
-/// one may be a small term whose subterms repeat each other (the
-/// parameters of nested epsilon terms do), with a flattening far too long
-/// to write: it is read as the retrieval goes (`retrieve_reading`).
+/// The largest query, as a tree, that `generalizations` and `instances`
+/// flatten. A larger one may be a small term whose subterms repeat each
+/// other (the parameters of nested epsilon terms do), with a flattening far
+/// too long to write: it is read as the retrieval goes (`retrieve_reading`,
+/// `instances_reading`).
 const FLATTEN_AT_MOST: u32 = crate::under::LARGE;
 
 struct Node {
@@ -60,6 +61,62 @@ pub struct DTree {
     skip: Vec<u32>,
     /// Positions to visit: node, offset into its tail, query position.
     stack: Vec<(u32, u32, u32)>,
+}
+
+/// The size of an argument list as a tree (saturating).
+fn list_size(st: &Store, args: &[TermId]) -> u32 {
+    args.iter().fold(0u32, |n, &t| n.saturating_add(st.terms[t as usize].size))
+}
+
+/// The key of the root of `t`: its symbol, or `STAR` for a variable.
+fn key(st: &Store, t: TermId) -> u32 {
+    match &st.terms[t as usize].node {
+        TermNode::App(f, _) => *f,
+        TermNode::Var(_) => STAR,
+    }
+}
+
+/// A position in a query that is read, not flattened. The subterms still
+/// to read are, from the last frame to the first, the arguments of each
+/// frame's list from its next index on. No frame is done: the next subterm
+/// is the last frame's, and the query is read when there is no frame left.
+/// A copy costs the depth of the position, not the number of subterms
+/// still to read, which a symbol of a huge arity makes large.
+#[derive(Clone)]
+struct Reading<'a> {
+    frames: Vec<(&'a [TermId], u32)>,
+}
+
+impl<'a> Reading<'a> {
+    fn new(args: &'a [TermId]) -> Self {
+        Reading { frames: if args.is_empty() { Vec::new() } else { vec![(args, 0)] } }
+    }
+
+    /// The next subterm to read, if any.
+    fn next(&self) -> Option<TermId> {
+        self.frames.last().map(|&(xs, i)| xs[i as usize])
+    }
+
+    /// Past the next subterm, without reading it.
+    fn skip(&mut self) {
+        if let Some((xs, i)) = self.frames.last_mut() {
+            *i += 1;
+            if *i as usize == xs.len() {
+                self.frames.pop();
+            }
+        }
+    }
+
+    /// Past the symbol of the next subterm, into its arguments.
+    fn enter(&mut self, st: &'a Store) {
+        let Some(t) = self.next() else { return };
+        self.skip();
+        if let TermNode::App(_, xs) = &st.terms[t as usize].node
+            && !xs.is_empty()
+        {
+            self.frames.push((&xs[..], 0));
+        }
+    }
 }
 
 fn walk(st: &Store, t: TermId, flat: &mut Vec<u32>, skip: &mut Vec<u32>) {
@@ -139,8 +196,7 @@ impl DTree {
     /// The items stored under argument lists that may be more general than
     /// `args` (each one at most once).
     pub fn generalizations(&mut self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
-        let size = args.iter().fold(0u32, |n, &t| n.saturating_add(st.terms[t as usize].size));
-        if size > FLATTEN_AT_MOST {
+        if list_size(st, args) > FLATTEN_AT_MOST {
             return self.retrieve_reading(st, args, out);
         }
         self.flatten(st, args);
@@ -152,7 +208,15 @@ impl DTree {
     /// whole stored term is skipped: `left` counts the terms still to skip,
     /// by the arities of the symbols met.
     pub fn instances(&mut self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
+        if list_size(st, args) > FLATTEN_AT_MOST {
+            return self.instances_reading(st, args, out);
+        }
         self.flatten(st, args);
+        self.retrieve_instances(st, out);
+    }
+
+    /// The instances of the flattened query.
+    fn retrieve_instances(&self, st: &Store, out: &mut Vec<u32>) {
         let arity = |key: u32| if key == STAR { 0 } else { st.syms[key as usize].arity };
         // node, offset into its tail, query position, terms left to skip
         let mut stack: Vec<(u32, u32, u32, u32)> = vec![(0, 0, 0, 0)];
@@ -238,55 +302,104 @@ impl DTree {
         }
     }
 
-    /// `retrieve` for the query `args` not flattened: a position in it is
-    /// the list of the subterms still to read, the next one last, so that
-    /// the parts that a variable of the tree skips are never read. The
-    /// candidates are those of `retrieve`, in the same order.
+    /// `retrieve` for the query `args` not flattened, read as a `Reading`,
+    /// so that the parts that a variable of the tree skips are never read.
+    /// The candidates are those of `retrieve`, in the same order.
     fn retrieve_reading(&self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
-        let key = |t: TermId| match &st.terms[t as usize].node {
-            TermNode::App(f, _) => *f,
-            TermNode::Var(_) => STAR,
-        };
-        // past the symbol of the next subterm, into its arguments
-        let enter = |q: &mut Vec<TermId>| {
-            if let Some(t) = q.pop()
-                && let TermNode::App(_, xs) = &st.terms[t as usize].node
-            {
-                q.extend(xs.iter().rev());
-            }
-        };
-        let mut stack: Vec<(u32, u32, Vec<TermId>)> = vec![(0, 0, args.iter().rev().copied().collect())];
+        let mut stack: Vec<(u32, u32, Reading)> = vec![(0, 0, Reading::new(args))];
         while let Some((n, o, mut q)) = stack.pop() {
             let node = &self.nodes[n as usize];
             if (o as usize) < node.tail.len() {
-                let Some(&t) = q.last() else { continue };
+                let Some(t) = q.next() else { continue };
                 let k = node.tail[o as usize];
                 if k == STAR {
-                    q.pop();
-                } else if key(t) == k {
-                    enter(&mut q);
+                    q.skip();
+                } else if key(st, t) == k {
+                    q.enter(st);
                 } else {
                     continue;
                 }
                 stack.push((n, o + 1, q));
                 continue;
             }
-            let Some(&t) = q.last() else {
+            let Some(t) = q.next() else {
                 out.extend_from_slice(&node.items);
                 continue;
             };
             if node.star != NONE {
                 let mut past = q.clone();
-                past.pop();
+                past.skip();
                 stack.push((node.star, 0, past));
             }
-            let k = key(t);
+            let k = key(st, t);
             if k != STAR {
                 let c = node.child(k);
                 if c != NONE {
-                    enter(&mut q);
+                    q.enter(st);
                     stack.push((c, 0, q));
                 }
+            }
+        }
+    }
+
+    /// `instances` for the query `args` not flattened, read as a `Reading`:
+    /// a variable of the query passes one subterm of the reading, and
+    /// `left` counts the stored terms that it covers. The candidates are
+    /// those of `instances`, in the same order.
+    fn instances_reading(&self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
+        let arity = |key: u32| if key == STAR { 0 } else { st.syms[key as usize].arity };
+        // node, offset into its tail, query position, terms left to skip
+        let mut stack: Vec<(u32, u32, Reading, u32)> = vec![(0, 0, Reading::new(args), 0)];
+        while let Some((n, o, mut q, left)) = stack.pop() {
+            let node = &self.nodes[n as usize];
+            if (o as usize) < node.tail.len() {
+                let k = node.tail[o as usize];
+                let left = if left > 0 {
+                    left - 1 + arity(k)
+                } else {
+                    let Some(t) = q.next() else { continue };
+                    match key(st, t) {
+                        STAR => {
+                            q.skip();
+                            arity(k)
+                        }
+                        f if f == k => {
+                            q.enter(st);
+                            0
+                        }
+                        _ => continue,
+                    }
+                };
+                stack.push((n, o + 1, q, left));
+                continue;
+            }
+            // every child gets the position past the query's variable and
+            // skips its own stored term: `left` and the arity of its key
+            let left = if left > 0 {
+                left - 1
+            } else {
+                let Some(t) = q.next() else {
+                    out.extend_from_slice(&node.items);
+                    continue;
+                };
+                let f = key(st, t);
+                if f != STAR {
+                    // one symbol only
+                    let c = node.child(f);
+                    if c != NONE {
+                        q.enter(st);
+                        stack.push((c, 0, q, 0));
+                    }
+                    continue;
+                }
+                q.skip();
+                0
+            };
+            if node.star != NONE {
+                stack.push((node.star, 0, q.clone(), left));
+            }
+            for &(k, c) in &node.kids {
+                stack.push((c, 0, q.clone(), left + arity(k)));
             }
         }
     }
@@ -481,5 +594,184 @@ mod tests {
             assert!(!out.is_empty());
             flat.clear();
         }
+    }
+
+    /// A query of instances that is not flattened has the instances of one
+    /// that is, in the same order; a query far too large to flatten is read
+    /// only as deep as the stored lists go.
+    #[test]
+    fn instances_reading_agrees_with_flattening() {
+        agrees_with_linear(|t, st, q, out| t.instances_reading(st, q, out), |st, p, x| linear(st, x, p));
+        // in the same order
+        let mut st = Store::new();
+        let syms =
+            (st.sym("f", 2, false), st.sym("g", 1, false), st.sym("a", 0, false), st.sym("b", 0, false));
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let mut t = DTree::new();
+        for i in 0..300 {
+            let s: Vec<TermId> = (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect();
+            t.insert(&st, &s, i);
+        }
+        let (mut flat, mut read) = (Vec::new(), Vec::new());
+        for _ in 0..300 {
+            let q: Vec<TermId> = (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect();
+            t.instances(&st, &q, &mut flat);
+            t.instances_reading(&st, &q, &mut read);
+        }
+        assert_eq!(flat, read);
+        assert!(flat.len() >= 50, "too few matches to test: {}", flat.len());
+        // d = g(d', d') 40 times from a: 2^40 leaves
+        let mut st = Store::new();
+        let f = st.sym("f", 2, false);
+        let g = st.sym("g", 2, false);
+        let (a0, b0) = (st.sym("a", 0, false), st.sym("b", 0, false));
+        let (a, b) = (st.app(a0, vec![]), st.app(b0, vec![]));
+        let (x, y) = (st.var(0), st.var(1));
+        let d3 = (0..3).fold(a, |d, _| st.app(g, vec![d, d]));
+        let d = (0..37).fold(d3, |d, _| st.app(g, vec![d, d]));
+        let gxy = st.app(g, vec![x, y]);
+        let mut t = DTree::new();
+        let stored = [[d3, a], [d3, b], [x, a], [gxy, b], [a, a], [b, d3]];
+        for (i, s) in stored.iter().enumerate() {
+            let s = st.app(f, s.to_vec());
+            t.insert(&st, &[s], i as u32);
+        }
+        // none is an instance: d3 is d down to depth 3 only
+        let mut out = Vec::new();
+        for q in [st.app(f, vec![d, y]), st.app(f, vec![y, d]), st.app(f, vec![d, d])] {
+            t.instances(&st, &[q], &mut out);
+            assert!(out.is_empty());
+        }
+        // d3 in a query of instances small enough to flatten
+        let q = st.app(f, vec![d3, x]);
+        t.instances(&st, &[q], &mut out);
+        out.sort();
+        assert_eq!(out, [0, 1]);
+    }
+
+    /// `t` with some of its subterms below the root replaced by variables:
+    /// a term of which `t` is an instance.
+    fn generalize(st: &mut Store, t: TermId, next: &mut dyn FnMut(u64) -> u64) -> TermId {
+        let TermNode::App(f, xs) = st.terms[t as usize].node.clone() else { return t };
+        let ys = xs
+            .iter()
+            .map(|&x| if next(3) == 0 { st.var(next(4) as u32) } else { generalize(st, x, next) })
+            .collect();
+        st.app(f, ys)
+    }
+
+    /// On random shared terms, much larger as trees than as dags, the
+    /// readings find the candidates of the flattenings, in the same order,
+    /// and these are the stored lists that match with every variable
+    /// occurrence taken apart.
+    #[test]
+    fn readings_agree_on_shared_terms() {
+        let mut st = Store::new();
+        let pool = crate::under::tests::shared_terms(&mut st, 0x5851f42d4c957f2d, 300, 4000);
+        let mut seed = 0xda942042e4dd58b5u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        // pairs of pool terms, each stored with a generalization of it
+        let mut lists: Vec<Vec<TermId>> = Vec::new();
+        for _ in 0..150 {
+            let l = vec![pool[next(300) as usize], pool[next(300) as usize]];
+            let more = l.iter().map(|&x| generalize(&mut st, x, &mut next)).collect();
+            lists.extend([l, more]);
+        }
+        let mut t = DTree::new();
+        for (i, l) in lists.iter().enumerate() {
+            t.insert(&st, l, i as u32);
+        }
+        let fits = |st: &Store, p: &[TermId], q: &[TermId]| p.iter().zip(q).all(|(&p, &x)| linear(st, p, x));
+        let (mut gens, mut insts) = (0, 0);
+        for k in 0..600 {
+            // a stored list, a generalization of one, or two pool terms
+            let l = lists[next(300) as usize].clone();
+            let q: Vec<TermId> = match k % 3 {
+                0 => l,
+                1 => l.iter().map(|&x| generalize(&mut st, x, &mut next)).collect(),
+                _ => vec![pool[next(300) as usize], pool[next(300) as usize]],
+            };
+            let (mut flat, mut read) = (Vec::new(), Vec::new());
+            t.generalizations(&st, &q, &mut flat);
+            t.retrieve_reading(&st, &q, &mut read);
+            assert_eq!(flat, read);
+            let want: Vec<u32> =
+                (0..lists.len() as u32).filter(|&i| fits(&st, &lists[i as usize], &q)).collect();
+            flat.sort();
+            assert_eq!(flat, want);
+            gens += flat.len();
+            let (mut flat, mut read) = (Vec::new(), Vec::new());
+            t.instances(&st, &q, &mut flat);
+            t.instances_reading(&st, &q, &mut read);
+            assert_eq!(flat, read);
+            let want: Vec<u32> =
+                (0..lists.len() as u32).filter(|&i| fits(&st, &q, &lists[i as usize])).collect();
+            flat.sort();
+            assert_eq!(flat, want);
+            insts += flat.len();
+        }
+        assert!(gens >= 400 && insts >= 400, "too few matches to test: {gens}, {insts}");
+    }
+
+    /// A query with a symbol of a huge arity, as epsilon terms with many
+    /// parameters have, is read as it is flattened.
+    #[test]
+    fn readings_agree_on_a_huge_arity() {
+        let mut st = Store::new();
+        let n = 100_000;
+        let k = st.sym("k", n, false);
+        let (a0, b0) = (st.sym("a", 0, false), st.sym("b", 0, false));
+        let (a, b, x) = (st.app(a0, vec![]), st.app(b0, vec![]), st.var(0));
+        let mut args = vec![a; n as usize];
+        let kas = st.app(k, args.clone());
+        args[0] = x;
+        let kx = st.app(k, args.clone());
+        args[n as usize - 1] = b;
+        let kxb = st.app(k, args);
+        assert!(st.terms[kas as usize].size > FLATTEN_AT_MOST);
+        let mut t = DTree::new();
+        for (i, s) in [[kas, a], [kx, a], [x, a], [kxb, x], [x, x], [kas, b]].iter().enumerate() {
+            t.insert(&st, s, i as u32);
+        }
+        let (mut flat, mut read) = (Vec::new(), Vec::new());
+        for q in [[kas, a], [kx, a], [kxb, b], [kx, x], [x, b]] {
+            t.flatten(&st, &q);
+            t.retrieve(&mut flat);
+            t.retrieve_reading(&st, &q, &mut read);
+            assert_eq!(flat, read);
+            flat.clear();
+            read.clear();
+            t.generalizations(&st, &q, &mut read);
+            t.flatten(&st, &q);
+            t.retrieve(&mut flat);
+            assert_eq!(flat, read);
+            flat.clear();
+            read.clear();
+            t.flatten(&st, &q);
+            t.retrieve_instances(&st, &mut flat);
+            t.instances(&st, &q, &mut read);
+            assert_eq!(flat, read);
+            flat.clear();
+            read.clear();
+        }
+        let mut out = Vec::new();
+        t.generalizations(&st, &[kas, a], &mut out);
+        out.sort();
+        assert_eq!(out, [0, 1, 2, 4]);
+        out.clear();
+        t.instances(&st, &[kx, x], &mut out);
+        out.sort();
+        assert_eq!(out, [0, 1, 5]);
     }
 }
