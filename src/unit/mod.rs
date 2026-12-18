@@ -146,6 +146,9 @@ enum Recipe {
 struct Stats {
     pub rules: usize,
     pub input_facts: usize,
+    /// Input clauses left out before the search: their tree is larger than
+    /// `MAX_SIZE`.
+    pub large_inputs: usize,
     pub given: usize,
     pub leaves: usize,
     pub generated: usize,
@@ -525,6 +528,7 @@ impl Units {
             let Some(clauses) = input_clauses(st, l) else { continue };
             for (k, c) in clauses.into_iter().enumerate() {
                 if tree_size(st, &c) > MAX_SIZE {
+                    me.stats.large_inputs += 1;
                     continue;
                 }
                 if axiom {
