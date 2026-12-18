@@ -14,6 +14,12 @@ use crate::store::{Store, TermId, TermNode};
 const STAR: u32 = u32::MAX;
 const NONE: u32 = u32::MAX;
 
+/// The largest query, as a tree, that `generalizations` flattens. A larger
+/// one may be a small term whose subterms repeat each other (the
+/// parameters of nested epsilon terms do), with a flattening far too long
+/// to write: it is read as the retrieval goes (`retrieve_reading`).
+const FLATTEN_AT_MOST: u32 = 1 << 16;
+
 struct Node {
     /// The keys after the edge into this node, before its children.
     tail: Vec<u32>,
@@ -133,6 +139,10 @@ impl DTree {
     /// The items stored under argument lists that may be more general than
     /// `args` (each one at most once).
     pub fn generalizations(&mut self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
+        let size = args.iter().fold(0u32, |n, &t| n.saturating_add(st.terms[t as usize].size));
+        if size > FLATTEN_AT_MOST {
+            return self.retrieve_reading(st, args, out);
+        }
         self.flatten(st, args);
         self.retrieve(out);
     }
@@ -223,6 +233,59 @@ impl DTree {
                 let c = node.child(q);
                 if c != NONE {
                     self.stack.push((c, 0, i + 1));
+                }
+            }
+        }
+    }
+
+    /// `retrieve` for the query `args` not flattened: a position in it is
+    /// the list of the subterms still to read, the next one last, so that
+    /// the parts that a variable of the tree skips are never read. The
+    /// candidates are those of `retrieve`, in the same order.
+    fn retrieve_reading(&self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
+        let key = |t: TermId| match &st.terms[t as usize].node {
+            TermNode::App(f, _) => *f,
+            TermNode::Var(_) => STAR,
+        };
+        // past the symbol of the next subterm, into its arguments
+        let enter = |q: &mut Vec<TermId>| {
+            if let Some(t) = q.pop()
+                && let TermNode::App(_, xs) = &st.terms[t as usize].node
+            {
+                q.extend(xs.iter().rev());
+            }
+        };
+        let mut stack: Vec<(u32, u32, Vec<TermId>)> = vec![(0, 0, args.iter().rev().copied().collect())];
+        while let Some((n, o, mut q)) = stack.pop() {
+            let node = &self.nodes[n as usize];
+            if (o as usize) < node.tail.len() {
+                let Some(&t) = q.last() else { continue };
+                let k = node.tail[o as usize];
+                if k == STAR {
+                    q.pop();
+                } else if key(t) == k {
+                    enter(&mut q);
+                } else {
+                    continue;
+                }
+                stack.push((n, o + 1, q));
+                continue;
+            }
+            let Some(&t) = q.last() else {
+                out.extend_from_slice(&node.items);
+                continue;
+            };
+            if node.star != NONE {
+                let mut past = q.clone();
+                past.pop();
+                stack.push((node.star, 0, past));
+            }
+            let k = key(t);
+            if k != STAR {
+                let c = node.child(k);
+                if c != NONE {
+                    enter(&mut q);
+                    stack.push((c, 0, q));
                 }
             }
         }
@@ -356,5 +419,67 @@ mod tests {
     #[test]
     fn instances_agree_with_linear_matching() {
         agrees_with_linear(DTree::instances, |st, p, x| linear(st, x, p));
+    }
+
+    /// A query that is not flattened has the generalizations of one that
+    /// is, in the same order; a query far too large to flatten has its
+    /// generalizations.
+    #[test]
+    fn reading_agrees_with_flattening() {
+        agrees_with_linear(|t, st, q, out| t.retrieve_reading(st, q, out), linear);
+        // in the same order
+        let mut st = Store::new();
+        let syms =
+            (st.sym("f", 2, false), st.sym("g", 1, false), st.sym("a", 0, false), st.sym("b", 0, false));
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let mut t = DTree::new();
+        for i in 0..300 {
+            let s: Vec<TermId> = (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect();
+            t.insert(&st, &s, i);
+        }
+        let (mut flat, mut read) = (Vec::new(), Vec::new());
+        for _ in 0..300 {
+            let q: Vec<TermId> = (0..2).map(|_| random_term(&mut st, &mut next, syms, 3)).collect();
+            t.generalizations(&st, &q, &mut flat);
+            t.retrieve_reading(&st, &q, &mut read);
+        }
+        assert_eq!(flat, read);
+        assert!(flat.len() >= 50, "too few matches to test: {}", flat.len());
+        let mut st = Store::new();
+        let f = st.sym("f", 2, false);
+        let g = st.sym("g", 2, false);
+        let (a0, b0) = (st.sym("a", 0, false), st.sym("b", 0, false));
+        let (a, b) = (st.app(a0, vec![]), st.app(b0, vec![]));
+        let (x, y, z) = (st.var(0), st.var(1), st.var(2));
+        let (gxy, ga_x) = (st.app(g, vec![x, y]), st.app(g, vec![a, x]));
+        let ggxy_z = st.app(g, vec![gxy, z]);
+        let mut t = DTree::new();
+        for (i, (s, u)) in [(x, a), (gxy, a), (ggxy_z, a), (a, a), (ga_x, a), (x, b)].into_iter().enumerate()
+        {
+            let stored = st.app(f, vec![s, u]);
+            t.insert(&st, &[stored], i as u32);
+        }
+        // d = g(d', d') 40 times from a: 2^40 leaves
+        let d = (0..40).fold(a, |d, _| st.app(g, vec![d, d]));
+        let query = st.app(f, vec![d, a]);
+        let mut out = Vec::new();
+        t.generalizations(&st, &[query], &mut out);
+        out.sort();
+        assert_eq!(out, [0, 1, 2]);
+        let mut flat = Vec::new();
+        for q in [st.app(f, vec![ggxy_z, a]), st.app(f, vec![ga_x, a]), st.app(f, vec![x, b])] {
+            out.clear();
+            t.retrieve_reading(&st, &[q], &mut out);
+            t.generalizations(&st, &[q], &mut flat);
+            assert_eq!(out, flat);
+            assert!(!out.is_empty());
+            flat.clear();
+        }
     }
 }

@@ -778,3 +778,10 @@ eps-equality-nested.p        Theorem              --strategies fifo
 eps-equality-nested.p        Theorem              --strategies cost
 eps-equality-nested.p        Theorem              --strategies eres
 eps-equality-nested.p        Theorem              --strategies unit
+# a block of alternating quantifiers in the body of an epsilon term: the
+# clauses of its schema are huge as trees; eres leaves them out (and no
+# longer writes out the literals of its resolvents to delete them)
+eps-quantifier-body-cycle.p  Unsatisfiable
+eps-quantifier-body-cycle.p  Unsatisfiable        --strategies fifo
+eps-quantifier-body-cycle.p  Unsatisfiable        --strategies cost
+eps-quantifier-body-cycle.p  Timeout              --strategies eres -t 1
