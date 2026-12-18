@@ -16,7 +16,9 @@
 //! A query of generalizations larger than `LARGE` as a tree may be a small
 //! dag whose subterms repeat each other, as the parameters of nested
 //! epsilon terms do, with a flattening far too long to write: it is read
-//! as the retrieval goes (`PDTree::read`), with the same result.
+//! as the retrieval goes (`PDTree::read`), with the same result. A query
+//! of instances that large is flattened only if a stored list is as long
+//! as its flattening: no other can be an instance of it.
 
 use crate::store::{Store, TermId, TermNode};
 use crate::under::LARGE;
@@ -53,6 +55,8 @@ pub struct PDTree {
     /// Per variable of the stored list being followed: the query position
     /// it stands for, or `NONE`.
     bind: Vec<u32>,
+    /// The most keys of a stored list.
+    longest: usize,
 }
 
 /// The keys of the stored term `t`, its variables numbered in `vmap` order.
@@ -281,6 +285,7 @@ impl PDTree {
             vid: Vec::new(),
             skip: Vec::new(),
             bind: Vec::new(),
+            longest: 0,
         }
     }
 
@@ -290,6 +295,7 @@ impl PDTree {
         for &a in args {
             pattern(st, a, &mut keys, &mut vmap);
         }
+        self.longest = self.longest.max(keys.len());
         let (mut n, mut i) = (0usize, 0usize);
         loop {
             let tail = &self.nodes[n].tail;
@@ -406,6 +412,13 @@ impl PDTree {
     /// Every item stored under an instance of `args` (whose variables are
     /// numbered `0..`), into `out`.
     pub fn instances(&self, st: &Store, args: &[TermId], out: &mut Vec<u32>) {
+        // an instance has a key for each symbol and variable of the query
+        // at least, one per position of its flattening: if no stored list
+        // is that long, none is an instance
+        let size = args.iter().fold(0u32, |n, &t| n.saturating_add(st.terms[t as usize].size));
+        if size > LARGE && size as usize > self.longest {
+            return;
+        }
         let mut q = Vec::new();
         let mut vmap = Vec::new();
         for &a in args {
@@ -955,6 +968,51 @@ mod tests {
             flattened >= 500 && items >= 1000 && stops >= 400 && by_only >= 50,
             "too few cases: {flattened} {items} {stops} {by_only}"
         );
+    }
+
+    /// A query of instances larger than `LARGE` as a tree is flattened only
+    /// if a stored list is as long: the instances are those of matching,
+    /// and a query of more than 2^40 symbols, 43 as a dag, returns at once.
+    /// (On the stack of a search: `inst` follows the stored lists of more
+    /// than `LARGE` keys one frame per key.)
+    #[test]
+    fn instances_of_large_queries() {
+        let test = || {
+            let mut st = Store::new();
+            let (g, h) = (st.sym("g", 2, false), st.sym("h", 2, false));
+            let (a, b) = (st.sym("a", 0, false), st.sym("b", 0, false));
+            let (a, b) = (st.app(a, vec![]), st.app(b, vec![]));
+            let (x, y) = (st.var(0), st.var(1));
+            // g(d, d) n times from d
+            let nest = |st: &mut Store, d: TermId, n: u32| (0..n).fold(d, |d, _| st.app(g, vec![d, d]));
+            let (hab, hxy, gxy) = (st.app(h, vec![a, b]), st.app(h, vec![x, y]), st.app(g, vec![x, y]));
+            // 2^17 - 1 keys stored for each of the first two
+            let (dab, dxy) = (nest(&mut st, hab, 15), nest(&mut st, hxy, 15));
+            assert!(st.terms[dab as usize].size > LARGE);
+            let stored = [dab, dxy, hab, x, gxy];
+            let mut t = PDTree::new();
+            for (i, &s) in stored.iter().enumerate() {
+                t.insert(&st, &[s], i as u32);
+            }
+            let (dxy16, dxy40) = (nest(&mut st, hxy, 16), nest(&mut st, hxy, 40));
+            let mut small = PDTree::new();
+            small.insert(&st, &[gxy], 0);
+            for (q, want) in
+                [(dxy, vec![0, 1]), (dab, vec![0]), (dxy16, vec![]), (dxy40, vec![]), (gxy, vec![0, 1, 4])]
+            {
+                let mut got = Vec::new();
+                t.instances(&st, &[q], &mut got);
+                got.sort();
+                assert_eq!(got, want);
+                let matched: Vec<u32> =
+                    (0..stored.len() as u32).filter(|&i| lists(&st, &[q], &[stored[i as usize]])).collect();
+                assert_eq!(got, matched);
+                got.clear();
+                small.instances(&st, &[q], &mut got);
+                assert_eq!(got.is_empty(), q != gxy);
+            }
+        };
+        std::thread::Builder::new().stack_size(crate::run::STACK).spawn(test).unwrap().join().unwrap();
     }
 
     /// A query of more than 2^40 symbols as a tree, 43 as a dag, is read:
