@@ -3,9 +3,12 @@
 
 use crate::clausify::Lit;
 use crate::store::{AtomId, Store, TermId, TermNode};
+use crate::under::LARGE;
+use rustc_hash::FxHashSet;
 
 /// Extend `bind` so that `p` becomes `t`; `trail` gets the variables bound
-/// (on failure too).
+/// (on failure too). A pattern larger than `LARGE` as a tree is matched as
+/// the dag it may be (`match_dag`).
 pub fn match_term(
     st: &Store,
     p: TermId,
@@ -13,10 +16,14 @@ pub fn match_term(
     bind: &mut [Option<TermId>],
     trail: &mut Vec<u32>,
 ) -> bool {
-    if st.is_ground(p) {
+    let info = &st.terms[p as usize];
+    if info.ground {
         return p == t;
     }
-    match &st.terms[p as usize].node {
+    if info.size > LARGE {
+        return match_large(st, p, t, bind, trail);
+    }
+    match &info.node {
         TermNode::Var(v) => match bind[*v as usize] {
             Some(x) => x == t,
             None => {
@@ -44,6 +51,57 @@ pub fn match_atom(
 ) -> bool {
     let (pa, ta) = (&st.atoms[p as usize], &st.atoms[t as usize]);
     pa.pred == ta.pred && pa.args.iter().zip(ta.args.iter()).all(|(&a, &b)| match_term(st, a, b, bind, trail))
+}
+
+/// `match_term` for a pattern larger than `LARGE` as a tree. It is a
+/// function apart, so that the walk of the small patterns, which takes
+/// most of the time of subsumption, is compiled as it was without it.
+#[cold]
+#[inline(never)]
+fn match_large(st: &Store, p: TermId, t: TermId, bind: &mut [Option<TermId>], trail: &mut Vec<u32>) -> bool {
+    match_dag(st, p, t, bind, trail, &mut FxHashSet::default())
+}
+
+/// The smallest pattern, as a tree, of the pairs that `match_dag` keeps:
+/// a smaller one is matched as a tree, in at most 15 steps.
+const KEEP_AT_LEAST: u32 = 16;
+
+/// `match_term` for a pattern large as a tree, which may be a small dag.
+/// Within one match, the bindings only grow, and the first failure ends
+/// the match. So a pair (pattern, term) matched once has all its variables
+/// bound, and would match again binding nothing: `done` keeps such pairs,
+/// and a pair met again is not walked again. The other pairs are visited
+/// in the order of the walk of the tree, so the result, the bindings and
+/// the trail are the same. The pairs of a pattern smaller than
+/// `KEEP_AT_LEAST` are walked as trees, by `match_term`.
+fn match_dag(
+    st: &Store,
+    p: TermId,
+    t: TermId,
+    bind: &mut [Option<TermId>],
+    trail: &mut Vec<u32>,
+    done: &mut FxHashSet<(TermId, TermId)>,
+) -> bool {
+    let info = &st.terms[p as usize];
+    let TermNode::App(f, args) = &info.node else {
+        return match_term(st, p, t, bind, trail);
+    };
+    if info.ground || info.size < KEEP_AT_LEAST {
+        return match_term(st, p, t, bind, trail);
+    }
+    if done.contains(&(p, t)) {
+        return true;
+    }
+    match &st.terms[t as usize].node {
+        TermNode::App(g, targs) if f == g => {
+            let ok = args.iter().zip(targs.iter()).all(|(&a, &b)| match_dag(st, a, b, bind, trail, done));
+            if ok {
+                done.insert((p, t));
+            }
+            ok
+        }
+        _ => false,
+    }
 }
 
 pub fn clause_mask(st: &Store, lits: &[Lit]) -> u64 {
@@ -96,5 +154,106 @@ pub fn undo(bind: &mut [Option<TermId>], trail: &mut Vec<u32>, mark: usize) {
     while trail.len() > mark {
         let v = trail.pop().unwrap();
         bind[v as usize] = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::under::tests::shared_terms;
+    use rustc_hash::FxHashMap;
+
+    /// `t` with the variable `v` replaced by `sigma[v]`.
+    fn subst(st: &mut Store, t: TermId, sigma: &[TermId], memo: &mut FxHashMap<TermId, TermId>) -> TermId {
+        if st.is_ground(t) {
+            return t;
+        }
+        if let Some(&r) = memo.get(&t) {
+            return r;
+        }
+        let r = match st.terms[t as usize].node.clone() {
+            TermNode::Var(v) => sigma[v as usize],
+            TermNode::App(f, args) => {
+                let args = args.iter().map(|&a| subst(st, a, sigma, memo)).collect();
+                st.app(f, args)
+            }
+        };
+        memo.insert(t, r);
+        r
+    }
+
+    /// On random shared patterns, matching the dag gives the result, the
+    /// bindings and the trail of matching the tree: onto an instance, onto
+    /// an instance with a variable bound before, as in the instance or
+    /// not, and onto another term.
+    #[test]
+    fn memo_matching_agrees() {
+        let mut st = Store::new();
+        let terms = shared_terms(&mut st, 0x5851f42d4c957f2d, 300, 4000);
+        let mut seed = 0x14057b7ef767814fu64;
+        let mut next = move |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let (mut matched, mut kept, mut failed) = (0, 0, 0);
+        for &p in &terms {
+            let sigma: Vec<TermId> = (0..4).map(|_| terms[next(terms.len())]).collect();
+            let inst = subst(&mut st, p, &sigma, &mut FxHashMap::default());
+            let other = terms[next(terms.len())];
+            let v = next(4);
+            for (t, before) in [(inst, None), (inst, Some(sigma[v])), (inst, Some(other)), (other, None)] {
+                let mut bind = vec![None; 4];
+                bind[v] = before;
+                let (mut bind_tree, mut trail_tree) = (bind.clone(), Vec::new());
+                let (mut bind_dag, mut trail_dag, mut done) = (bind, Vec::new(), FxHashSet::default());
+                let tree = match_term(&st, p, t, &mut bind_tree, &mut trail_tree);
+                let dag = match_dag(&st, p, t, &mut bind_dag, &mut trail_dag, &mut done);
+                assert_eq!((tree, bind_tree, &trail_tree), (dag, bind_dag, &trail_dag));
+                matched += tree as usize;
+                failed += (!tree && !trail_tree.is_empty()) as usize;
+                kept += !done.is_empty() as usize;
+            }
+        }
+        assert!(matched >= 300 && failed >= 50 && kept >= 300, "too few cases: {matched} {failed} {kept}");
+    }
+
+    /// A pattern of more than 2^40 symbols as a tree, 43 as a dag, matches
+    /// at once onto the same dag over other leaves, and fails at once onto
+    /// a term that differs deep inside.
+    #[test]
+    fn huge_patterns_match_at_once() {
+        let mut st = Store::new();
+        let (g, h, q) = (st.sym("g", 2, false), st.sym("h", 2, false), st.sym("q", 2, true));
+        let (a, b) = (st.sym("a", 0, false), st.sym("b", 0, false));
+        let (a, b) = (st.app(a, vec![]), st.app(b, vec![]));
+        let (x, y) = (st.var(0), st.var(1));
+        // g(d, d) n times from d
+        let nest = |st: &mut Store, d: TermId, n: u32| (0..n).fold(d, |d, _| st.app(g, vec![d, d]));
+        let (hxy, hab, hbb) = (st.app(h, vec![x, y]), st.app(h, vec![a, b]), st.app(h, vec![b, b]));
+        let pattern = nest(&mut st, hxy, 40);
+        assert!(st.terms[pattern as usize].size > LARGE);
+        let same = nest(&mut st, hab, 40);
+        let (mut bind, mut trail) = (vec![None; 2], Vec::new());
+        assert!(match_term(&st, pattern, same, &mut bind, &mut trail));
+        assert_eq!((&bind[..], &trail[..]), (&[Some(a), Some(b)][..], &[0, 1][..]));
+        // g(i, j): i as `same` one level down, j the same from h(b, b)
+        let (i, j) = (nest(&mut st, hab, 39), nest(&mut st, hbb, 39));
+        let differs = st.app(g, vec![i, j]);
+        let (mut bind, mut trail) = (vec![None; 2], Vec::new());
+        assert!(!match_term(&st, pattern, differs, &mut bind, &mut trail));
+        assert_eq!(trail, [0, 1]);
+        // atoms: each large argument is matched as a dag
+        let (qp, qs, qd) = (
+            st.atom(q, vec![pattern, pattern]),
+            st.atom(q, vec![same, same]),
+            st.atom(q, vec![same, differs]),
+        );
+        let (mut bind, mut trail) = (vec![None; 2], Vec::new());
+        assert!(match_atom(&st, qp, qs, &mut bind, &mut trail));
+        assert_eq!(trail, [0, 1]);
+        let (mut bind, mut trail) = (vec![None; 2], Vec::new());
+        assert!(!match_atom(&st, qp, qd, &mut bind, &mut trail));
     }
 }
