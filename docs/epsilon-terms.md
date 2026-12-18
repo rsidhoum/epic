@@ -115,6 +115,30 @@ cnf(c4,plain,(~ r(X0,X1) | r(eps0(X1),X1)),introduced(axiom_of_choice,[],[])).
   variables of a derived clause) stand for arbitrary elements and do
   not have this cost (`examples/eps-variables.p`,
   `examples/eps-clause-variables.p`).
+- **Large clauses in eres and unit.** eres and unit leave out every
+  clause that has more than 50000 symbols written out as a tree. In a
+  problem with epsilon terms, the terms of the inner quantifiers of a
+  block have those of the outer ones as parameters, at each occurrence:
+  with four alternating quantifiers, written out, a clause can have
+  hundreds of thousands of symbols or more, though εpic shares its
+  subterms. eres and unit then miss refutations, whether the block is
+  in the body of an epsilon term (`examples/eps-quantifier-body-alternation.p`:
+  the clauses of its schema) or in any formula of the problem
+  (`examples/eps-unrelated-block.p`, where the epsilon term is not even
+  used); on `examples/eps-quantifier-body-cycle.p` eres runs out of
+  time. fifo and cost prove all three at once, and so does the default
+  portfolio, which runs them. `--print-clauses` refuses such a problem
+  (`a clause is too large`).
+- **Long proofs.** A printed proof writes the epsilon terms out: the
+  proof of `examples/eps-unrelated-block.p` has 37 MB, and with five
+  nested quantifiers it does not fit in 2 GB. `--no-proof` prints the
+  status alone.
+- **Speed.** An epsilon term anywhere in a problem changes how all its
+  formulas are read (one parameter per occurrence, equality as a
+  predicate) and adds schemas, which the searches instantiate: a search
+  can be much slower than on the same problem without the term. fifo
+  proves `examples/cd.p` at once, and not in five seconds once the
+  formula `qq0(@+[X] : qq0(X)) | ~ qq0(@+[X] : qq0(X))` is added.
 - **Very many epsilon terms.** A problem where more than 2000 terms
   would get a schema gets none (`-v`: `schemas of epsilon terms too
   many`), and the searches read it as they did before there were

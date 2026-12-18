@@ -785,3 +785,13 @@ eps-quantifier-body-cycle.p  Unsatisfiable
 eps-quantifier-body-cycle.p  Unsatisfiable        --strategies fifo
 eps-quantifier-body-cycle.p  Unsatisfiable        --strategies cost
 eps-quantifier-body-cycle.p  Timeout              --strategies eres -t 1
+# what eres and unit do not prove: clauses larger than 50000 symbols as
+# trees are left out, and with one parameter per occurrence those of
+# alternating quantifiers are, in the body of an epsilon term or in any
+# formula of a problem with one (docs/epsilon-terms.md)
+eps-quantifier-body-alternation.p Unsatisfiable
+eps-quantifier-body-alternation.p Unsatisfiable   --strategies fifo
+eps-quantifier-body-alternation.p Unsatisfiable   --strategies cost
+eps-quantifier-body-alternation.p GaveUp          --strategies eres
+eps-unrelated-block.p        GaveUp               --strategies eres
+eps-unrelated-block.p        GaveUp               --strategies unit
