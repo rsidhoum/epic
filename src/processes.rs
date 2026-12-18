@@ -278,7 +278,7 @@ fn print_answer(args: &Args, r: &Running, text: &str) {
     let from = text.find("% SZS status").unwrap_or(0);
     for line in text[from..].lines() {
         if line.starts_with("% strategy: ") {
-            let _ = writeln!(out, "{}", strategy_line(args, r));
+            let _ = writeln!(out, "% strategy: {}", how_run(args, r));
         } else {
             let _ = writeln!(out, "{line}");
         }
@@ -286,27 +286,30 @@ fn print_answer(args: &Args, r: &Running, text: &str) {
     let _ = out.flush();
 }
 
-/// What a child that ended without an answer says of itself, for -v: its
-/// strategy line, why it stopped (`how` it ended, if it does not say), and
-/// the statistics it printed, if any.
+/// What a child that ended without an answer says of itself, for -v: how
+/// it was run and why it stopped (`how` it ended, unless it says why),
+/// then the statistics it printed, if any.
 fn stopped(args: &Args, r: &Running, text: &str, how: &str) -> String {
-    let mut lines = vec![strategy_line(args, r)];
-    let from = text.find("\n% strategy: ").map(|i| i + 1);
-    let own: Vec<&str> = from.map_or(Vec::new(), |i| text[i..].lines().skip(1).collect());
-    if !own.first().is_some_and(|l| l.starts_with("% stopped: ")) {
-        let why = match how {
-            "Timeout" => "its time is over",
-            "MemoryOut" | "memory" => "its memory is over the limit",
-            how => how,
-        };
-        lines.push(format!("% stopped: {why}"));
+    let lines: Vec<&str> = text.lines().collect();
+    // its own line: why it stopped, or that of the strategy that ran out of
+    // time or memory; its statistics follow
+    let own = lines.iter().position(|l| l.starts_with("% stopped: ") || l.starts_with("% strategy: "));
+    let said = own.and_then(|i| lines[i].strip_prefix("% stopped: ")?.split_once(": ")).map(|(_, why)| why);
+    let why = said.unwrap_or(match how {
+        "Timeout" => "its time is over",
+        "MemoryOut" | "memory" => "its memory is over the limit",
+        how => how,
+    });
+    let mut text = format!("% stopped: {}: {why}", how_run(args, r));
+    for line in own.map_or(&[][..], |i| &lines[i + 1..]) {
+        text += &format!("\n{line}");
     }
-    lines.extend(own.iter().map(|l| l.to_string()));
-    lines.join("\n")
+    text
 }
 
-/// The strategy line of a child: how it was run.
-fn strategy_line(args: &Args, r: &Running) -> String {
+/// How a child was run, for -v: its strategy, which it is of the list, and
+/// in processes.
+fn how_run(args: &Args, r: &Running) -> String {
     let (k, n, cores) = (r.number + 1, args.strategies.len(), args.cores);
-    format!("% strategy: {}, {k} of {n} run in turn in processes, {cores} at a time", r.strategy)
+    format!("{}, {k} of {n} run in turn in processes, {cores} at a time", r.strategy)
 }

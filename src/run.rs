@@ -179,7 +179,7 @@ impl<'r> Run<'r> {
         if !self.args.verbose {
             return;
         }
-        let mut text = format!("{}\n% stopped: {why}", self.strategy_line(number, strategy));
+        let mut text = format!("% stopped: {}: {why}", self.how_run(number, strategy));
         if let Some(search) = search {
             let statistics = search.statistics();
             text += &format!("\n{}", self.statistics(statistics, search.refutation(), None));
@@ -360,17 +360,13 @@ impl<'r> Run<'r> {
         statistics
     }
 
-    /// The line that says, for -v, which strategy this is of the list and
-    /// how the list was run.
-    fn strategy_line(&self, number: usize, strategy: &Strategy) -> String {
+    /// For -v: the strategy, which it is of the list, and how the list was
+    /// run.
+    fn how_run(&self, number: usize, strategy: &Strategy) -> String {
         let Args { strategies, cores, .. } = self.args;
         let s = if *cores > 1 { "s" } else { "" };
         let how = if self.timed() { "in turn" } else { "side by side" };
-        format!(
-            "% strategy: {strategy}, {} of {} run {how} on {cores} thread{s}",
-            number + 1,
-            strategies.len()
-        )
+        format!("{strategy}, {} of {} run {how} on {cores} thread{s}", number + 1, strategies.len())
     }
 
     /// Prints the answer (of a strategy, with its store) and returns the
@@ -432,7 +428,7 @@ impl<'r> Run<'r> {
             }
         }
         if let (Some((k, strategy, _)), true) = (winner, self.args.verbose) {
-            println!("{}", self.strategy_line(k, strategy));
+            println!("% strategy: {}", self.how_run(k, strategy));
             println!("{}", answer.statistics);
         }
         let _ = out.flush();
