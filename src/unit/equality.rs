@@ -460,7 +460,11 @@ impl Units {
         mut eqs: Vec<Premise>,
         size: u32,
     ) -> Option<u32> {
-        if self.simplify(st, &mut lits, &mut eqs) || tree_size(st, &lits) > MAX_SIZE {
+        if self.simplify(st, &mut lits, &mut eqs) {
+            return None;
+        }
+        if tree_size(st, &lits) > MAX_SIZE {
+            self.stats.large += 1;
             return None;
         }
         match lits.len() {

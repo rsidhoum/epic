@@ -147,7 +147,8 @@ struct Stats {
     pub rules: usize,
     pub input_facts: usize,
     /// Input clauses left out before the search: their tree is larger than
-    /// `MAX_SIZE`.
+    /// `MAX_SIZE`, or their input has more than `MAX_CLAUSES` (counted
+    /// once).
     pub large_inputs: usize,
     pub given: usize,
     pub leaves: usize,
@@ -156,8 +157,10 @@ struct Stats {
     pub kept: usize,
     /// Recipes kept that no queue takes: never given.
     pub unqueued: usize,
-    /// Steps dropped by the set of support.
+    /// Steps dropped by the set of support; without a goal, every input.
     pub unsupported: usize,
+    /// Facts and rules left out: their tree is larger than `MAX_SIZE`.
+    pub large: usize,
     /// Steps dropped by `lrs`: beyond the limits of the queues.
     pub limited: usize,
     /// Times the search started again from the input with larger limits
@@ -459,8 +462,10 @@ impl Saturate for Units {
         let s = &self.stats;
         if self.opts.act != 0 && s.given >= self.opts.act as usize {
             "at its bound on the given facts"
-        } else if s.heavy + s.limited + s.unsupported + s.lemma_stops > 0 {
-            "no fact left to give, but its limits left some out"
+        } else if s.large_inputs + s.heavy + s.large + s.limited + s.unqueued + s.unsupported + s.lemma_stops
+            > 0
+        {
+            "no fact left to give, but some were left out"
         } else {
             "no fact left to give"
         }
@@ -525,7 +530,10 @@ impl Units {
             if axiom && !opts.negative {
                 continue;
             }
-            let Some(clauses) = input_clauses(st, l) else { continue };
+            let Some(clauses) = input_clauses(st, l) else {
+                me.stats.large_inputs += 1;
+                continue;
+            };
             for (k, c) in clauses.into_iter().enumerate() {
                 if tree_size(st, &c) > MAX_SIZE {
                     me.stats.large_inputs += 1;
@@ -551,6 +559,7 @@ impl Units {
         let goal = goal_symbols(st, rules.chain(facts.chunks(1)));
         if opts.sos && goal.is_none() {
             // nothing is given: the search would be plain `unit`
+            me.stats.unsupported += me.inputs_left.len() + me.rules_left.len();
             me.inputs_left.clear();
             me.rules_left.clear();
         }
@@ -708,6 +717,7 @@ impl Units {
         let atom = resolve_atom(st, &self.u, a, 0, &mut names, &mut memo);
         let n = names.len() as u32;
         if tree_size(st, &[(atom, s)]) > MAX_SIZE {
+            self.stats.large += 1;
             return None;
         }
         if self.fact_of.contains_key(&(atom, s)) {
@@ -772,6 +782,7 @@ impl Units {
             };
             lit = self.renumber(st, l, &mut n, &mut rule, &mut prem);
             if tree_size(st, &[lit]) > MAX_SIZE {
+                self.stats.large += 1;
                 return None;
             }
             if self.fact_of.contains_key(&lit) {

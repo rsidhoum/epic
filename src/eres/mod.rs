@@ -234,7 +234,8 @@ struct Stats {
     pub subsumed_given: usize,
     /// Kept clauses that no queue takes: never given.
     pub unqueued: usize,
-    /// Inferences dropped by the set of support.
+    /// Inferences dropped by the set of support; without a goal, every
+    /// input.
     pub unsupported: usize,
     /// New clauses dropped by `lrs`: beyond the limits of the queues.
     pub limited: usize,
@@ -1309,8 +1310,10 @@ impl Saturate for Eres {
         let s = &self.stats;
         if self.opts.act != 0 && s.given >= self.opts.act as usize {
             "at its bound on the given clauses"
-        } else if s.large_inputs + s.heavy + s.limited + s.pruned + s.lemma_stops > 0 {
-            "no clause left to give, but its limits left some out"
+        } else if s.large_inputs + s.heavy + s.limited + s.pruned + s.unqueued + s.unsupported + s.lemma_stops
+            > 0
+        {
+            "no clause left to give, but some were left out"
         } else {
             "no clause left to give"
         }

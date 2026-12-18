@@ -140,6 +140,7 @@ impl Eres {
     /// search would be plain `eres`.
     pub(super) fn support(&mut self) {
         if !self.clauses.iter().any(|c| c.goal && !c.dead) {
+            self.stats.unsupported += self.inputs_left.len();
             self.inputs_left.clear();
             return;
         }

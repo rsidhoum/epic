@@ -757,8 +757,10 @@ impl<'a> InstGen<'a> {
     fn stopped(&self) -> &'static str {
         if self.eq.as_ref().is_some_and(Equality::full) {
             "no new instance, fact or epsilon term, and the equality facts are at their limit"
-        } else if self.stats.heavy > 0 || self.eq.as_ref().is_some_and(|eq| eq.left_out() > 0) {
-            "no new instance, fact or epsilon term, but its limits left some out"
+        } else if self.stats.heavy + self.stats.unqueued > 0
+            || self.eq.as_ref().is_some_and(|eq| eq.left_out() > 0)
+        {
+            "no new instance, fact or epsilon term, but some were left out"
         } else {
             "no new instance, fact or epsilon term"
         }

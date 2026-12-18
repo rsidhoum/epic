@@ -473,9 +473,7 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
         let (pairs, lemmas) = match self.procedure.saturate(self.r.st, self.r.config.until(SLICE)) {
             Status::Running => return Step::Continue,
             Status::Saturated if self.deepen() => return Step::Continue,
-            Status::Saturated if self.again.is_some() => {
-                return Step::Stopped("nothing left to derive, and no limit of deepening to raise");
-            }
+            // with deepening too: what was left out, deepening cannot raise
             Status::Saturated => return Step::Stopped(self.procedure.stopped()),
             Status::Refuted(pairs, lemmas) => (pairs, lemmas),
             Status::Check(pairs, conflicts) => {
