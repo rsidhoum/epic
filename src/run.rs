@@ -5,6 +5,7 @@ use crate::clausify::Lit;
 use crate::cli::Args;
 use crate::model::Checked;
 use crate::problem::Problem;
+use crate::processes;
 use crate::proof;
 use crate::refutation::{Config, Proof, Refutation};
 use crate::store::{Store, TermId};
@@ -34,8 +35,8 @@ static STOPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Why a strategy that does not apply to the problem stops at once.
 const NOT_FOR: &str = "not for this problem";
 
-/// Why a strategy stops over the memory limit.
-const OVER: &str = "its store is over the memory limit";
+/// How often a thread reads the memory of the process, with a memory limit.
+const MEMORY_EVERY: Duration = Duration::from_millis(10);
 
 /// May the caller print the final status? Only the first one may.
 pub fn claim_report() -> bool {
@@ -137,6 +138,7 @@ impl<'r> Run<'r> {
                 Some(Member { number, search, used: 0.0 })
             })
             .collect();
+        let mut read = Instant::now();
         while let Some(i) = (0..members.len()).min_by(|&i, &j| members[i].used.total_cmp(&members[j].used)) {
             let m = &mut members[i];
             let t0 = Instant::now();
@@ -144,10 +146,12 @@ impl<'r> Run<'r> {
             let share = self.args.shares.get(m.number).copied().filter(|&x| x > 0.0).unwrap_or(1.0);
             m.used += t0.elapsed().as_secs_f64() / share;
             match step {
-                Step::Continue if !self.over_memory(&self.args.strategies[m.number], &mut *m.search) => {}
+                Step::Continue if !self.over_memory(&mut read) => {}
+                // the memory is that of the process: the run ends
                 Step::Continue => {
-                    self.stopped(m.number, &self.args.strategies[m.number], Some(&mut *m.search), OVER);
-                    members.remove(i);
+                    let strategy = &self.args.strategies[m.number];
+                    self.finish(m.number, strategy, &mut *m.search, Outcome::MemoryOut);
+                    return; // another strategy reports
                 }
                 Step::Stopped(why) => {
                     self.stopped(m.number, &self.args.strategies[m.number], Some(&mut *m.search), why);
@@ -183,15 +187,15 @@ impl<'r> Run<'r> {
         STOPS.lock().unwrap_or_else(|e| e.into_inner()).push(text);
     }
 
-    /// Is the store of the search over the memory limit? The search then
-    /// stops; -v says so.
-    fn over_memory<'a>(&self, strategy: &Strategy, search: &mut (dyn Search<'a> + 'a)) -> bool {
+    /// Is the process over the memory limit? A thread reads its resident
+    /// memory at most every `MEMORY_EVERY`; `last`: when it last did.
+    fn over_memory(&self, last: &mut Instant) -> bool {
         let Some(mb) = self.args.memory_limit else { return false };
-        let over = search.refutation().st.bytes() > mb.saturating_mul(1 << 20);
-        if over && self.args.verbose {
-            println!("% memory: {strategy} stops, its store is over {mb} MB");
+        if last.elapsed() < MEMORY_EVERY {
+            return false;
         }
-        over
+        *last = Instant::now();
+        processes::resident("self").is_some_and(|kb| kb > mb.saturating_mul(1024))
     }
 
     /// Is the list a schedule, with times?
@@ -241,13 +245,14 @@ impl<'r> Run<'r> {
                 turns.stopped(number, false);
                 continue;
             };
+            let mut read = Instant::now();
             loop {
                 match search.step() {
-                    Step::Continue if !self.over_memory(&strategy, &mut *search) => {}
+                    Step::Continue if !self.over_memory(&mut read) => {}
+                    // the memory is that of the process: the run ends
                     Step::Continue => {
-                        self.stopped(number, &strategy, Some(&mut *search), OVER);
-                        turns.stopped(number, false);
-                        break;
+                        self.finish(number, &strategy, &mut *search, Outcome::MemoryOut);
+                        return; // another strategy reports
                     }
                     Step::Stopped(why) => {
                         self.stopped(number, &strategy, Some(&mut *search), why);
@@ -386,6 +391,7 @@ impl<'r> Run<'r> {
             Outcome::Satisfiable => "Satisfiable",
             Outcome::GaveUp => "GaveUp",
             Outcome::Timeout => "Timeout",
+            Outcome::MemoryOut => "MemoryOut",
         };
         println!("% SZS status {status} for {}", self.problem.name);
         if let (Some((_, _, st)), Some(answers)) = (winner, &answer.answers) {
@@ -394,6 +400,9 @@ impl<'r> Run<'r> {
             if let (Err(why), true) = (printed, self.args.verbose) {
                 println!("% no answer: {why}");
             }
+        }
+        if let (Outcome::MemoryOut, Some(mb)) = (answer.outcome, self.args.memory_limit) {
+            println!("% The memory of the process is over its limit, {mb} MB.");
         }
         if answer.outcome == Outcome::GaveUp {
             println!("% Every strategy stopped without an answer.");

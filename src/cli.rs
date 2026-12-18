@@ -196,9 +196,11 @@ Strategies:
                         (epic with -s and -t), at most --cores at a
                         time, in turn as a schedule: a child that runs
                         out of memory does not end the others
-      --memory-limit MB with --processes, kill a child whose memory is
-                        over MB megabytes; without, stop a search whose
-                        store of terms, atoms and formulas is over it
+      --memory-limit MB once the resident memory of the process is over
+                        MB megabytes, end with MemoryOut (-v: with the
+                        statistics of the strategy then running); with
+                        --processes, each child has the limit, and one
+                        still over it a little later is killed
 
 Instance generation:
       --batch N         most instances added per round (2048), unless the

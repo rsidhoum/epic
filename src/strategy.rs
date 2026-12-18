@@ -31,6 +31,9 @@ pub enum Outcome {
     /// Every strategy stopped without an answer.
     GaveUp,
     Timeout,
+    /// The process is over its memory limit (`--memory-limit`); no search
+    /// answers it.
+    MemoryOut,
 }
 
 /// The result of one step of a search.

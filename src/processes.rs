@@ -34,6 +34,9 @@ struct Running {
     child: Child,
     /// Its time is what is left of the run's, not a slice of its own.
     to_the_end: bool,
+    /// Over the memory limit when the parent last looked: it is killed if
+    /// it still is at the next look, unless it has ended by itself.
+    over: bool,
     /// Killed for its memory.
     over_memory: bool,
 }
@@ -56,6 +59,8 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
     let mut ends: Vec<String> = Vec::new();
     let mut stops: Vec<String> = Vec::new();
     let mut out_of_time = false;
+    // some child ran out of memory
+    let mut memory = false;
     let mut ids = 0..;
     loop {
         while running.len() < args.cores
@@ -91,17 +96,27 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
                 });
             }
             let to_the_end = slice.is_none();
-            running.push(Running { id, number, strategy: *strategy, child, to_the_end, over_memory: false });
+            running.push(Running {
+                id,
+                number,
+                strategy: *strategy,
+                child,
+                to_the_end,
+                over: false,
+                over_memory: false,
+            });
         }
         if running.is_empty() {
             break;
         }
         if let Some(mb) = args.memory_limit {
             for r in running.iter_mut().filter(|r| !r.over_memory) {
-                if resident(r.child.id()).is_some_and(|kb| kb > mb.saturating_mul(1024)) {
+                let over = resident(r.child.id()).is_some_and(|kb| kb > mb.saturating_mul(1024));
+                if over && r.over {
                     let _ = r.child.kill();
                     r.over_memory = true;
                 }
+                r.over = over;
             }
         }
         let (id, out) = match rx.recv_timeout(POLL) {
@@ -144,6 +159,7 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
             _ => turns.stopped(r.number, false),
         }
         let how = if r.over_memory { "memory".to_string() } else { how(status, exit) };
+        memory |= r.over_memory || status == Some("MemoryOut");
         if args.verbose {
             stops.push(stopped(args, &r, &text, &how));
         }
@@ -151,7 +167,11 @@ pub fn run(args: &Args, name: &str, start: Instant) -> u8 {
     }
     if run::claim_report() {
         let mut out = std::io::stdout().lock();
-        let status = if out_of_time { "Timeout" } else { "GaveUp" };
+        let status = match (out_of_time, memory) {
+            (true, _) => "Timeout",
+            (false, true) => "MemoryOut",
+            (false, false) => "GaveUp",
+        };
         let _ = writeln!(out, "% SZS status {status} for {name}");
         if !out_of_time {
             let _ = writeln!(out, "% Every strategy stopped without an answer.");
@@ -185,6 +205,11 @@ fn spawn(
     }
     c.arg("-s").arg(strategy.with_time(None).to_string());
     c.args(["--cores", "1"]);
+    // the child ends by itself with its statistics, before the parent
+    // kills it
+    if let Some(mb) = args.memory_limit {
+        c.arg("--memory-limit").arg(mb.to_string());
+    }
     if let Some(root) = &args.root {
         c.arg("--tptp-root").arg(root);
     }
@@ -219,8 +244,8 @@ fn spawn(
 }
 
 /// The resident memory of a process, in kB (`VmRSS` in /proc).
-fn resident(pid: u32) -> Option<usize> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+pub fn resident(process: impl std::fmt::Display) -> Option<usize> {
+    let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
     let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
     line.split_whitespace().next()?.parse().ok()
 }
@@ -269,7 +294,11 @@ fn stopped(args: &Args, r: &Running, text: &str, how: &str) -> String {
     let from = text.find("\n% strategy: ").map(|i| i + 1);
     let own: Vec<&str> = from.map_or(Vec::new(), |i| text[i..].lines().skip(1).collect());
     if !own.first().is_some_and(|l| l.starts_with("% stopped: ")) {
-        let why = if how == "Timeout" { "its time is over" } else { how };
+        let why = match how {
+            "Timeout" => "its time is over",
+            "MemoryOut" | "memory" => "its memory is over the limit",
+            how => how,
+        };
         lines.push(format!("% stopped: {why}"));
     }
     lines.extend(own.iter().map(|l| l.to_string()));
