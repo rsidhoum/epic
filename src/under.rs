@@ -119,7 +119,9 @@ pub fn ground_hash(st: &Store, t: TermId, memo: &mut Vec<u64>) -> u64 {
 /// for the predicate, and the weights of the arguments as the store weighs
 /// terms; anything above `limit` may be cut short), and a hash of it up to
 /// the names of its variables (numbered in order of occurrence): variants
-/// hash alike.
+/// hash alike. The literal is walked as a tree; if that takes more than
+/// `LARGE` steps, it is walked again by `canon_shared`, which gives the
+/// same.
 #[allow(clippy::too_many_arguments)]
 pub fn canon_under(
     st: &Store,
@@ -131,6 +133,7 @@ pub fn canon_under(
     memo: &mut Vec<u64>,
     vars: &mut Vec<(u32, u8)>,
 ) -> (u32, u64) {
+    #[allow(clippy::too_many_arguments)]
     fn term(
         st: &Store,
         u: &Unifier,
@@ -139,7 +142,13 @@ pub fn canon_under(
         limit: u32,
         memo: &mut Vec<u64>,
         vars: &mut Vec<(u32, u8)>,
+        steps: &mut u32,
     ) -> (u32, u64) {
+        // past `LARGE` steps, the walk is given up
+        *steps += 1;
+        if *steps > LARGE {
+            return (0, 0);
+        }
         let (t, b) = u.deref(st, t, b);
         let info = &st.terms[t as usize];
         if info.ground {
@@ -161,7 +170,7 @@ pub fn canon_under(
                 let mut h = mix(3, *f as u64);
                 let mut w = if eps { 0u32 } else { 1u32 };
                 for &x in args.iter() {
-                    let (wx, hx) = term(st, u, x, b, limit, memo, vars);
+                    let (wx, hx) = term(st, u, x, b, limit, memo, vars, steps);
                     h = mix(h, hx);
                     // as the store weighs an epsilon term: one over its largest argument
                     w = if eps { w.max(wx) } else { w.saturating_add(wx) };
@@ -174,10 +183,96 @@ pub fn canon_under(
         }
     }
     vars.clear();
+    let mut steps = 0;
     let mut h = mix(7, (st.atoms[a as usize].pred as u64) << 1 | s as u64);
     let mut w = 1u32;
     for &t in st.atoms[a as usize].args.iter() {
-        let (wt, ht) = term(st, u, t, b, limit, memo, vars);
+        let (wt, ht) = term(st, u, t, b, limit, memo, vars, &mut steps);
+        h = mix(h, ht);
+        w = w.saturating_add(wt);
+        if w > limit {
+            break;
+        }
+    }
+    if steps > LARGE {
+        return canon_shared(st, u, a, s, b, limit, memo, vars);
+    }
+    (w, h)
+}
+
+/// `canon_under`, walking each (term, bank) under the unifier once: the
+/// instance of a literal may be a small dag but a huge tree. A subterm met
+/// again had its variables numbered at its first visit, so its weight and
+/// hash are those of that visit, which are kept. Where its weight went
+/// past `limit` and the walk of its arguments stopped, that walk stops at
+/// the same place again, as weights do not depend on the numbering.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn canon_shared(
+    st: &Store,
+    u: &Unifier,
+    a: AtomId,
+    s: bool,
+    b: u8,
+    limit: u32,
+    memo: &mut Vec<u64>,
+    vars: &mut Vec<(u32, u8)>,
+) -> (u32, u64) {
+    #[allow(clippy::too_many_arguments)]
+    fn term(
+        st: &Store,
+        u: &Unifier,
+        t: TermId,
+        b: u8,
+        limit: u32,
+        memo: &mut Vec<u64>,
+        vars: &mut Vec<(u32, u8)>,
+        done: &mut FxHashMap<(TermId, u8), (u32, u64)>,
+    ) -> (u32, u64) {
+        let (t, b) = u.deref(st, t, b);
+        let info = &st.terms[t as usize];
+        if info.ground {
+            return (info.weight, ground_hash(st, t, memo));
+        }
+        match &info.node {
+            TermNode::Var(v) => {
+                let k = match vars.iter().position(|&x| x == (*v, b)) {
+                    Some(k) => k,
+                    None => {
+                        vars.push((*v, b));
+                        vars.len() - 1
+                    }
+                };
+                (1, mix(5, k as u64))
+            }
+            TermNode::App(f, args) => {
+                if let Some(&r) = done.get(&(t, b)) {
+                    return r;
+                }
+                let eps = matches!(st.syms[*f as usize].kind, SymKind::Eps(_));
+                let mut h = mix(3, *f as u64);
+                let mut w = if eps { 0u32 } else { 1u32 };
+                for &x in args.iter() {
+                    let (wx, hx) = term(st, u, x, b, limit, memo, vars, done);
+                    h = mix(h, hx);
+                    w = if eps { w.max(wx) } else { w.saturating_add(wx) };
+                    if !eps && w > limit {
+                        break;
+                    }
+                }
+                let r = (if eps { w.saturating_add(1) } else { w }, h);
+                done.insert((t, b), r);
+                r
+            }
+        }
+    }
+    vars.clear();
+    let mut done = FxHashMap::default();
+    let mut h = mix(7, (st.atoms[a as usize].pred as u64) << 1 | s as u64);
+    let mut w = 1u32;
+    for &t in st.atoms[a as usize].args.iter() {
+        let (wt, ht) = term(st, u, t, b, limit, memo, vars, &mut done);
         h = mix(h, ht);
         w = w.saturating_add(wt);
         if w > limit {
@@ -287,6 +382,72 @@ pub(crate) mod tests {
         let mut n = 0;
         st.max_var(d, &mut n);
         assert_eq!(n, 2);
+    }
+
+    /// On random literals under random unifiers and limits, the walk of
+    /// each (term, bank) once gives the weight, the hash and the variables
+    /// of the walk of the tree.
+    #[test]
+    fn shared_walks_under_a_unifier_agree_with_trees() {
+        use crate::unify::tests::{next, pool};
+        let mut st = Store::new();
+        let pool = pool(&mut st, 0x853c49e6748fea9b, 2000);
+        let p = st.sym("p", 2, true);
+        let mut seed = 0x9e3779b97f4a7c15;
+        let (mut ghash, mut u, mut trees) = (Vec::new(), Unifier::new(4, 4), 0);
+        for case in 0..1000 {
+            u.reset(4, 4);
+            for _ in 0..next(&mut seed, 4) {
+                let v = st.var(next(&mut seed, 4) as u32);
+                let t = pool[next(&mut seed, pool.len())];
+                let (bv, bt) = (next(&mut seed, 2) as u8, next(&mut seed, 2) as u8);
+                let m = u.mark();
+                if !u.unify(&st, v, bv, t, bt) {
+                    u.undo(m);
+                }
+            }
+            let args = vec![pool[next(&mut seed, pool.len())], pool[next(&mut seed, pool.len())]];
+            let a = st.atom(p, args);
+            let (s, b) = (case % 2 == 0, next(&mut seed, 2) as u8);
+            let limit = [u32::MAX, 64, 16, 1000][case % 4];
+            let (mut tv, mut sv) = (Vec::new(), Vec::new());
+            let tree = canon_under(&st, &u, a, s, b, limit, &mut ghash, &mut tv);
+            let shared = canon_shared(&st, &u, a, s, b, limit, &mut ghash, &mut sv);
+            assert_eq!((tree, &tv), (shared, &sv), "{case}");
+            // the instance is small enough to be walked as a tree
+            let (mut names, mut memo) = (FxHashMap::default(), FxHashMap::default());
+            let x = resolve_atom(&mut st, &u, a, b, &mut names, &mut memo);
+            trees += (tree_size(&st, &[(x, s)]) < LARGE) as u32;
+        }
+        assert!(trees >= 500, "too few instances walked as trees: {trees}");
+    }
+
+    /// A literal whose instance is a tree of more than 2^40 symbols, but a
+    /// small dag, is weighed and hashed at once.
+    #[test]
+    fn huge_instances_are_walked_once() {
+        let mut st = Store::new();
+        let (p, g, h) = (st.sym("p", 1, true), st.sym("g", 2, false), st.sym("h", 2, false));
+        let e = crate::unify::tests::eps_symbol(&mut st, 16);
+        let (x, y, z) = (st.var(0), st.var(1), st.var(2));
+        let hyz = st.app(h, vec![y, z]);
+        // d = g(d', d') 40 times from h(Y, Z), and ten epsilon terms of
+        // arity 16 nested over Y: it weighs 11
+        let d = (0..40).fold(hyz, |d, _| st.app(g, vec![d, d]));
+        let n = (0..10).fold(y, |n, _| st.app(e, vec![n; 16]));
+        let px = st.atom(p, vec![x]);
+        for (t, w) in [(d, u32::MAX), (n, 12)] {
+            assert_eq!(st.terms[t as usize].size, u32::MAX);
+            let mut u = Unifier::new(1, 3);
+            assert!(u.unify(&st, x, 0, t, 1));
+            let mut vars = Vec::new();
+            let (wt, _) = canon_under(&st, &u, px, true, 0, u32::MAX, &mut Vec::new(), &mut vars);
+            assert_eq!(wt, w);
+            assert_eq!(vars, if t == d { vec![(1, 1), (2, 1)] } else { vec![(1, 1)] });
+            // cut short: no walk of the tree either
+            let (wt, _) = canon_under(&st, &u, px, true, 0, 64, &mut Vec::new(), &mut vars);
+            assert!(if t == d { wt > 64 } else { wt == 12 });
+        }
     }
 
     #[test]

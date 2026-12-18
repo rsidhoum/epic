@@ -15,8 +15,9 @@
 
 use crate::clausify::Lit;
 use crate::store::{Store, SymId, SymKind, TermId, TermNode};
+use crate::under::LARGE;
 use crate::unify::Unifier;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The parameters of `w`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +117,8 @@ pub struct Weigher {
     /// The weight of each term without a unifier, in tenths, and its
     /// occurrences of foreign symbols; `u32::MAX` if not known.
     memo: Vec<(u32, u32)>,
+    /// The steps of the walk of a literal under a unifier (`lit_walk`).
+    steps: u32,
 }
 
 impl Weigher {
@@ -124,7 +127,7 @@ impl Weigher {
         if goal.is_none() {
             (w.cm, w.nwc) = (10, 10);
         }
-        Weigher { w, neutral: w.neutral(), goal, memo: Vec::new() }
+        Weigher { w, neutral: w.neutral(), goal, memo: Vec::new(), steps: 0 }
     }
 
     /// The weight of a clause, which descends from the goal or not; `sym`,
@@ -143,7 +146,7 @@ impl Weigher {
         if self.neutral {
             return sym;
         }
-        let w = self.lit(st, l, Some((u, b))).0;
+        let w = self.lit_walk(st, u, l, b).0;
         self.total(&[w], goal)
     }
 
@@ -156,7 +159,19 @@ impl Weigher {
 
     /// The same for literal `l` at bank `b` under the unifier.
     pub fn far_under(&mut self, st: &Store, u: &Unifier, l: Lit, b: u8) -> u32 {
-        self.lit(st, l, Some((u, b))).1
+        self.lit_walk(st, u, l, b).1
+    }
+
+    /// `lit` under the unifier: walked as a tree, unless that takes more
+    /// than `LARGE` steps; then walked again by `lit_shared`, which gives
+    /// the same.
+    fn lit_walk(&mut self, st: &Store, u: &Unifier, l: Lit, b: u8) -> (u64, u32) {
+        self.steps = 0;
+        let r = self.lit(st, l, Some((u, b)));
+        if self.steps > LARGE {
+            return self.lit_shared(st, u, l, b);
+        }
+        r
     }
 
     /// A clause from the weights of its literals, in hundredths: their sum,
@@ -197,6 +212,11 @@ impl Weigher {
     fn term(&mut self, st: &Store, t: TermId, under: Option<(&Unifier, u8)>) -> (u64, u32) {
         let (t, under) = match under {
             Some((u, b)) => {
+                // past `LARGE` steps, the walk is given up (`lit_walk`)
+                self.steps += 1;
+                if self.steps > LARGE {
+                    return (0, 0);
+                }
                 let (t, b) = u.deref(st, t, b);
                 // a term with variables weighs what they are bound to
                 (t, (!st.terms[t as usize].ground).then_some((u, b)))
@@ -236,6 +256,66 @@ impl Weigher {
             self.memo[t as usize] = (w.min(u32::MAX as u64 - 1) as u32, far);
         }
         (w, far)
+    }
+
+    /// `lit` under the unifier, walking each (term, bank) once: the
+    /// instance of a literal may be a small dag but a huge tree. Under
+    /// fixed bindings, the weight of a term and its foreign symbols depend
+    /// on nothing else, so those of a subterm met again are kept.
+    #[cold]
+    #[inline(never)]
+    fn lit_shared(&mut self, st: &Store, u: &Unifier, (a, s): Lit, b: u8) -> (u64, u32) {
+        let mut done = FxHashMap::default();
+        let pred = st.atoms[a as usize].pred;
+        let (mut w, mut far) = (self.symbol(pred, self.w.fw), self.foreign(pred) as u32);
+        for &t in st.atoms[a as usize].args.iter() {
+            let (wt, ft) = self.term_shared(st, u, t, b, &mut done);
+            (w, far) = (w.saturating_add(wt), far.saturating_add(ft));
+        }
+        (w.saturating_mul(if s { self.w.pm } else { 10 } as u64), far)
+    }
+
+    /// `term` under the unifier for `lit_shared`: `done` holds the weights
+    /// and foreign symbols of the (term, bank) pairs met so far.
+    fn term_shared(
+        &mut self,
+        st: &Store,
+        u: &Unifier,
+        t: TermId,
+        b: u8,
+        done: &mut FxHashMap<(TermId, u8), (u64, u32)>,
+    ) -> (u64, u32) {
+        let (t, b) = u.deref(st, t, b);
+        if st.is_ground(t) {
+            return self.term(st, t, None);
+        }
+        if let Some(&r) = done.get(&(t, b)) {
+            return r;
+        }
+        let r = match &st.terms[t as usize].node {
+            TermNode::Var(_) => (self.w.vw as u64 * 10, 0),
+            TermNode::App(f, args) => {
+                let own = self.foreign(*f) as u32;
+                if let SymKind::Eps(_) = st.syms[*f as usize].kind {
+                    let ew = if self.w.ew == 0 { self.w.fw } else { self.w.ew };
+                    let (mut w, mut far) = (0, 0);
+                    for &x in args.iter() {
+                        let (wx, fx) = self.term_shared(st, u, x, b, done);
+                        (w, far) = (w.max(wx), far.max(fx));
+                    }
+                    (w.saturating_add(self.symbol(*f, ew)), far.saturating_add(own))
+                } else {
+                    let (mut w, mut far) = (self.symbol(*f, self.w.fw), own);
+                    for &x in args.iter() {
+                        let (wx, fx) = self.term_shared(st, u, x, b, done);
+                        (w, far) = (w.saturating_add(wx), far.saturating_add(fx));
+                    }
+                    (w, far)
+                }
+            }
+        };
+        done.insert((t, b), r);
+        r
     }
 }
 
@@ -319,6 +399,60 @@ mod tests {
         let mut w = Weigher::new(Weights { cm: 30, ..Weights::default() }, goal);
         assert_eq!(w.lit_under(&st, &u, lits[1], 0, true, 0), 8);
         assert_eq!(w.far_under(&st, &u, lits[1], 0), 2);
+    }
+
+    /// On random literals under random unifiers, the walk of each (term,
+    /// bank) once gives the weight and the foreign symbols of the walk of
+    /// the tree; and a literal whose instance is a tree of more than 2^40
+    /// symbols is weighed at once.
+    #[test]
+    fn shared_walks_under_a_unifier_weigh_as_trees() {
+        use crate::unify::tests::{eps_symbol, next, pool};
+        let mut st = Store::new();
+        let pool = pool(&mut st, 0x853c49e6748fea9b, 2000);
+        let (p, q) = (st.sym("p", 2, true), st.sym("q", 1, true));
+        let goal_lit = (st.atom(q, vec![pool[3]]), true);
+        let goal = goal_symbols(&st, [&[goal_lit][..]]);
+        let ws = Weights { fw: 2, vw: 3, ew: 5, pm: 15, ml: 20, cm: 30, nwc: 10 };
+        let mut w = Weigher::new(ws, goal);
+        let mut seed = 0x9e3779b97f4a7c15;
+        let (mut u, mut trees) = (Unifier::new(4, 4), 0);
+        for case in 0..1000 {
+            u.reset(4, 4);
+            for _ in 0..next(&mut seed, 4) {
+                let v = st.var(next(&mut seed, 4) as u32);
+                let t = pool[next(&mut seed, pool.len())];
+                let (bv, bt) = (next(&mut seed, 2) as u8, next(&mut seed, 2) as u8);
+                let m = u.mark();
+                if !u.unify(&st, v, bv, t, bt) {
+                    u.undo(m);
+                }
+            }
+            let args = vec![pool[next(&mut seed, pool.len())], pool[next(&mut seed, pool.len())]];
+            let l = (st.atom(p, args), case % 2 == 0);
+            let b = next(&mut seed, 2) as u8;
+            w.steps = 0;
+            let tree = w.lit(&st, l, Some((&u, b)));
+            let shared = w.lit_shared(&st, &u, l, b);
+            // unless the walk of the tree was given up
+            if w.steps <= LARGE {
+                assert_eq!(tree, shared, "{case}");
+                trees += 1;
+            }
+            assert_eq!(w.lit_walk(&st, &u, l, b), shared);
+        }
+        assert!(trees >= 500, "too few instances walked as trees: {trees}");
+        // p(X) with X bound to ten epsilon terms of arity 16 nested over Y
+        let e = eps_symbol(&mut st, 16);
+        let y = st.var(1);
+        let n = (0..10).fold(y, |n, _| st.app(e, vec![n; 16]));
+        let (x, p1) = (st.var(0), st.sym("p", 1, true));
+        let l = (st.atom(p1, vec![x]), false);
+        u.reset(1, 2);
+        assert!(u.unify(&st, x, 0, n, 1));
+        // p, ten epsilon symbols and Y, times ten; all but Y foreign
+        assert_eq!(w.lit_walk(&st, &u, l, 0), ((2 * 30 + 10 * 5 * 30 + 3 * 10) * 10, 11));
+        assert_eq!(w.far_under(&st, &u, l, 0), 11);
     }
 
     #[test]
