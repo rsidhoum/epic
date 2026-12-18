@@ -191,17 +191,24 @@ fn schemas_of_epsilon_terms() {
 
 /// In a problem with epsilon terms of its own, eres and unit keep the
 /// clauses that are huge as trees but small as dags: here those of a block
-/// of alternating quantifiers in a formula that the proof does not need.
-/// The proof is not printed: it writes the terms out, 37 MB.
-/// --print-clauses, which writes the clauses out too, still refuses such a
-/// problem.
+/// of alternating quantifiers in a formula that the proof does not need,
+/// and of a wider block whose innermost epsilon term has 1.3 million
+/// parameters. The proof is not printed: it writes the terms out, 37 MB
+/// for the first one. --print-clauses, which writes the clauses out too,
+/// still refuses such a problem.
 #[test]
 fn large_clauses_of_epsilon_terms() {
-    for search in ["eres", "unit"] {
-        let out = run(&["-s", search, "-v", "--no-proof"], "eps-unrelated-block.p");
-        assert!(out.contains("\n% SZS status Theorem for eps-unrelated-block\n"), "{search}: {out}");
-        assert!(out.contains(" checked yes("), "{search}: {out}");
-        assert!(out.contains(" kept_large: ") && !out.contains(" kept_large: 0,"), "{search}: {out}");
+    for name in ["eps-unrelated-block", "eps-unrelated-block-wide"] {
+        for search in ["eres", "unit"] {
+            let out = run(&["-s", search, "-v", "--no-proof"], &format!("{name}.p"));
+            assert!(out.contains(&format!("\n% SZS status Theorem for {name}\n")), "{name} {search}: {out}");
+            assert!(out.contains(" checked yes("), "{name} {search}: {out}");
+            assert!(
+                out.contains(" kept_large: ") && !out.contains(" kept_large: 0,"),
+                "{name} {search}: {out}"
+            );
+            assert!(out.contains(" large_inputs: 0,"), "{name} {search}: {out}");
+        }
     }
     for file in ["eps-unrelated-block.p", "eps-quantifier-body-cycle.p"] {
         let out = run(&["--print-clauses"], file);

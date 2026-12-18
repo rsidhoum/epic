@@ -125,19 +125,21 @@ cnf(c4,plain,(~ r(X0,X1) | r(eps0(X1),X1)),introduced(axiom_of_choice,[],[])).
   which εpic shares. eres and unit keep such a clause (a fact or rule,
   in unit): in a first-order problem with epsilon terms of its own, they
   leave out only the clauses that are also large as dags, with more than
-  50000 distinct subterms, or more than 2^20 (1048576) distinct subterms
+  50000 distinct subterms, or more than 2^23 (8388608) distinct subterms
   and argument places together, and their walks visit each shared
   subterm of a large clause once. So both prove the problems where the
   block is in the body of an epsilon term
   (`examples/eps-quantifier-body-alternation.p` and
   `examples/eps-quantifier-body-cycle.p`: the clauses of its schema) or
   in any formula of the problem (`examples/eps-unrelated-block.p`, where
-  the epsilon term is not even used). `-v` counts the clauses larger
-  than 50000 symbols as trees that they kept (`kept_large`). Still left
-  out: the clauses too large as dags, and in higher-order problems and
-  problems without epsilon terms of their own, every clause over 50000
-  symbols as a tree. fifo and cost prove all three as well, and so does
-  the default portfolio. `--print-clauses`, which writes the clauses
+  the epsilon term is not even used, and
+  `examples/eps-unrelated-block-wide.p`, whose innermost epsilon term has
+  1.3 million parameters). `-v` counts the clauses larger than 50000
+  symbols as trees that they kept (`kept_large`). Still left out: the
+  clauses too large as dags, and in higher-order problems and problems
+  without epsilon terms of their own, every clause over 50000 symbols as
+  a tree. fifo and cost prove all four as well, and so does the default
+  portfolio. `--print-clauses`, which writes the clauses
   out, refuses such a problem (`a clause is too large`).
 - **Long proofs.** A printed proof writes the epsilon terms out: the
   proof of `examples/eps-unrelated-block.p` has 37 MB, and with five

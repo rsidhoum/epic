@@ -36,9 +36,12 @@ pub fn index_large(st: &Store) -> u32 {
 /// The most distinct subterms and argument places together of a clause
 /// larger than `MAX_SIZE` as a tree that a search with the bound on the
 /// dag keeps (`too_large`). With its distinct subterms at most `MAX_SIZE`,
-/// this bounds what one clause adds to the store and what a walk of each
-/// shared subterm once costs on it.
-pub const MAX_SHARED: u32 = 1 << 20;
+/// this bounds what one clause adds to the store (about 35 MB) and what a
+/// walk of each shared subterm once costs on it. An epsilon term of a
+/// block of four or five quantifiers can have millions of parameters:
+/// input clauses of 6 to 15 distinct subterms with up to 8.2 million
+/// places were seen, which a bound of 2^20 left out.
+pub const MAX_SHARED: u32 = 1 << 23;
 
 /// Does a search on this store bound its clauses as dags (`too_large`)?
 /// Only in a first-order problem with epsilon terms of its own
