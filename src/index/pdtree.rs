@@ -1320,4 +1320,475 @@ mod tests {
         assert_eq!(insts(&t, &[d, e]), [1]);
         assert_eq!(insts(&t, &[x, x]), [3, 0, 1]);
     }
+
+    /// The items of `t` in the order in which `go` and `inst` meet them: at
+    /// a branching point, the variable children in order, then the symbol
+    /// children. A query reaches some of them, in this order.
+    fn tree_order(t: &PDTree) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut todo = vec![0u32];
+        while let Some(n) = todo.pop() {
+            let node = &t.nodes[n as usize];
+            out.extend_from_slice(&node.items);
+            todo.extend(node.kids.iter().rev().map(|&(_, c)| c));
+            todo.extend(node.vars.iter().rev().map(|&(_, c)| c));
+        }
+        out
+    }
+
+    /// Does the list `p` match onto the list `t`, whose variables are
+    /// constants? By `match_term`, which walks the shared subterms of a
+    /// large pattern once.
+    fn dag_lists(st: &Store, p: &[TermId], t: &[TermId]) -> bool {
+        let mut n = 0;
+        p.iter().for_each(|&x| st.max_var(x, &mut n));
+        let (mut bind, mut trail) = (vec![None; n as usize], Vec::new());
+        p.len() == t.len() && p.iter().zip(t).all(|(&x, &y)| match_term(st, x, y, &mut bind, &mut trail))
+    }
+
+    /// Queries larger than `LARGE`, which are read, against stored lists of
+    /// which some are larger than `LARGE` too: as they are, and under
+    /// unifiers over three banks where some variables of each bank stay
+    /// unbound, so that a variable and the same variable of another bank
+    /// differ. The items come in the order of the tree, and are exactly
+    /// those of matching onto the query or onto its resolved instance; a
+    /// search stops at the item where `found` holds. A tree `with_large`
+    /// gives the items of a tree of its small lists, then those of the side
+    /// list. Instances too.
+    #[test]
+    fn large_queries_keep_the_order_of_the_tree() {
+        let test = || {
+            let mut st = Store::new();
+            let pool = shared_terms(&mut st, 0x1f83d9abfb41bd6b, 200, 1000);
+            let syms =
+                (st.sym("f", 2, false), st.sym("g", 1, false), st.sym("a", 0, false), st.sym("b", 0, false));
+            let k = st.sym("k", 2, false);
+            // k(d, d) n times from d
+            let nest = |st: &mut Store, d: TermId, n: u64| (0..n).fold(d, |d, _| st.app(k, vec![d, d]));
+            let mut next = numbers(0x5be0cd19137e2179);
+            let mut stored: Vec<Vec<TermId>> = Vec::new();
+            for i in 0..120 {
+                let mut s = Vec::new();
+                for _ in 0..2 {
+                    s.push(match next(6) {
+                        // two lists longer than LARGE
+                        _ if i < 2 => {
+                            let p = random_term(&mut st, &mut next, syms, 2);
+                            nest(&mut st, p, 14)
+                        }
+                        0 => pool[next(pool.len() as u64) as usize],
+                        1 => {
+                            let p = random_term(&mut st, &mut next, syms, 2);
+                            let n = next(12);
+                            nest(&mut st, p, n)
+                        }
+                        _ => random_term(&mut st, &mut next, syms, 2),
+                    });
+                }
+                stored.push(s);
+            }
+            // lists whose variables repeat, so that a branching point has
+            // several variable children that a large query takes
+            let (x, y) = (st.var(0), st.var(1));
+            let (fxx, fxy) = (st.app(syms.0, vec![x, x]), st.app(syms.0, vec![x, y]));
+            for s in [[x, x], [x, y], [fxy, x], [fxx, y], [x, fxy], [y, x]] {
+                stored.push(s.to_vec());
+            }
+            let sizes: Vec<u32> = stored.iter().map(|s| list_size(&st, s)).collect();
+            assert!(sizes[0] > LARGE && sizes[1] > LARGE);
+            let mut t = PDTree::new();
+            for (i, s) in stored.iter().enumerate() {
+                t.insert(&st, s, i as u32);
+            }
+            let order = tree_order(&t);
+            // trees that keep the lists larger than `l` beside them, and the
+            // order of a tree of the other lists
+            let mut trees: Vec<(u32, PDTree, Vec<u32>)> = [0, 40, LARGE]
+                .iter()
+                .map(|&l| {
+                    let (mut beside, mut small) = (PDTree::with_large(l), PDTree::new());
+                    for (i, s) in stored.iter().enumerate() {
+                        beside.insert(&st, s, i as u32);
+                        if sizes[i] <= l {
+                            small.insert(&st, s, i as u32);
+                        }
+                    }
+                    (l, beside, tree_order(&small))
+                })
+                .collect();
+            // the items of a tree in `order` with the lists larger than
+            // `large` beside it, when the lists `ok` match
+            let expect = |order: &[u32], large: u32, ok: &[bool]| {
+                let mut want: Vec<u32> = order.iter().copied().filter(|&i| ok[i as usize]).collect();
+                want.extend(
+                    (0..stored.len() as u32).filter(|&i| sizes[i as usize] > large && ok[i as usize]),
+                );
+                want
+            };
+            let (a, b) = (st.app(syms.2, vec![]), st.app(syms.3, vec![]));
+            let mut ground = vec![a, b];
+            ground.extend(pool.iter().copied().filter(|&p| st.is_ground(p)).take(20));
+            let huge = nest(&mut st, ground[ground.len() - 1], 20);
+            ground.push(huge);
+            let mut counts = [0usize; 7];
+            for _ in 0..3 {
+                // bank 2: ground terms or unbound; bank 1: terms of bank 2,
+                // some of them nests of up to 2^24 copies, or unbound; bank 0:
+                // ground terms, terms of bank 1, or unbound. `value` keeps
+                // the term each variable of bank 0 is bound to: in the
+                // query, of bank 0, it is the same term if it is ground, and
+                // otherwise a term over other variables
+                let mut u = Unifier::new(4, 4);
+                u.reset_banks(&[4, 4, 4]);
+                for v in 0..4 {
+                    let x = st.var(v);
+                    if next(3) != 0 {
+                        let g = ground[next(ground.len() as u64) as usize];
+                        assert!(u.unify(&st, x, 2, g, 2));
+                    }
+                }
+                for v in 0..4 {
+                    let x = st.var(v);
+                    if next(4) != 0 {
+                        let p = random_term(&mut st, &mut next, syms, 2);
+                        let n = if next(2) == 0 { next(25) } else { 0 };
+                        let p = nest(&mut st, p, n);
+                        assert!(u.unify(&st, x, 1, p, 2));
+                    }
+                }
+                let mut value = [None; 4];
+                for (v, e) in value.iter_mut().enumerate() {
+                    let x = st.var(v as u32);
+                    match next(4) {
+                        0 => {}
+                        1 => {
+                            let g = ground[next(ground.len() as u64) as usize];
+                            assert!(u.unify(&st, x, 0, g, 0));
+                            *e = Some(g);
+                        }
+                        _ => {
+                            let p = random_term(&mut st, &mut next, syms, 2);
+                            let n = if next(3) == 0 { next(25) } else { 0 };
+                            let p = nest(&mut st, p, n);
+                            assert!(u.unify(&st, x, 0, p, 1));
+                            *e = Some(p);
+                        }
+                    }
+                }
+                for _ in 0..60 {
+                    let q: Vec<TermId> = if next(2) == 0 {
+                        // an instance of a stored list, where a variable
+                        // stands for a term of the pool, for a nest of up to
+                        // 2^29 copies of one, or at each occurrence for a
+                        // variable of bank 0 or for its `value`
+                        let s = stored[next(stored.len() as u64) as usize].clone();
+                        let mut sigma = Vec::new();
+                        for _ in 0..4 {
+                            let i = next(4) as usize;
+                            sigma.push(match next(4) {
+                                0 => (pool[next(pool.len() as u64) as usize], None),
+                                1 => {
+                                    let p = pool[next(pool.len() as u64) as usize];
+                                    let n = next(30);
+                                    (nest(&mut st, p, n), None)
+                                }
+                                _ => (st.var(i as u32), value[i]),
+                            });
+                        }
+                        if list_size(&st, &s) <= 2000 {
+                            s.iter().map(|&x| mixed(&mut st, x, &sigma, &mut next)).collect()
+                        } else {
+                            let sigma: Vec<TermId> = sigma.iter().map(|x| x.0).collect();
+                            let mut memo = HashMap::new();
+                            s.iter().map(|&x| subst(&mut st, x, &sigma, &mut memo)).collect()
+                        }
+                    } else {
+                        (0..2)
+                            .map(|_| {
+                                let p = pool[next(pool.len() as u64) as usize];
+                                let n = if next(2) == 0 { next(30) } else { 0 };
+                                nest(&mut st, p, n)
+                            })
+                            .collect()
+                    };
+                    let (mut names, mut memo) = (Default::default(), Default::default());
+                    let resolved: Vec<TermId> =
+                        q.iter().map(|&x| u.resolve_memo(&mut st, x, 0, &mut names, &mut memo)).collect();
+                    let d = |x: TermId, b: u8| u.deref(&st, x, b);
+                    let mut oks = Vec::new();
+                    for (by, target) in [(false, &q), (true, &resolved)] {
+                        let ok: Vec<bool> = stored.iter().map(|s| dag_lists(&st, s, target)).collect();
+                        let deref: Option<&dyn Fn(TermId, u8) -> (TermId, u8)> =
+                            if by { Some(&d) } else { None };
+                        let search = |t: &mut PDTree, found: &mut dyn FnMut(u32) -> bool| match deref {
+                            Some(deref) => t.any_generalization_by(&st, &q, 0, deref, found),
+                            None => t.any_generalization(&st, &q, found),
+                        };
+                        let mut check = |t: &mut PDTree, want: Vec<u32>| {
+                            let (got, hit) = tried(None, |found| search(t, found));
+                            assert!(got == want && !hit, "under a unifier: {by}");
+                            if !got.is_empty() {
+                                let k = next(got.len() as u64) as usize;
+                                assert_eq!(
+                                    tried(Some(k), |found| search(t, found)),
+                                    (got[..=k].to_vec(), true)
+                                );
+                            }
+                            got.len()
+                        };
+                        let n = check(&mut t, expect(&order, u32::MAX, &ok));
+                        let large = list_size(&st, target) > LARGE;
+                        counts[by as usize] += large as usize;
+                        counts[2 + by as usize] += (large && n > 0) as usize;
+                        for (l, beside, small) in trees.iter_mut() {
+                            check(beside, expect(small, *l, &ok));
+                        }
+                        oks.push(ok);
+                    }
+                    // found only under the unifier
+                    counts[4] += oks[1].iter().zip(&oks[0]).any(|(&x, &y)| x && !y) as usize;
+                    let ok: Vec<bool> = stored.iter().map(|s| dag_lists(&st, &q, s)).collect();
+                    let mut got = Vec::new();
+                    t.instances(&st, &q, &mut got);
+                    assert_eq!(got, expect(&order, u32::MAX, &ok), "instances");
+                    counts[5] += got.len();
+                    for (l, beside, small) in &trees {
+                        got.clear();
+                        beside.instances(&st, &q, &mut got);
+                        assert_eq!(got, expect(small, *l, &ok), "instances beside");
+                        counts[6] += got.len();
+                    }
+                }
+            }
+            assert!(
+                counts[0] >= 50
+                    && counts[1] >= 50
+                    && counts[2] >= 20
+                    && counts[3] >= 20
+                    && counts[4] >= 10
+                    && counts[5] >= 20
+                    && counts[6] >= 60,
+                "too few cases: {counts:?}"
+            );
+        };
+        std::thread::Builder::new().stack_size(crate::run::STACK).spawn(test).unwrap().join().unwrap();
+    }
+
+    /// Over three banks, where some variables of each bank stay unbound,
+    /// `equal_under` is the equality of the resolved terms, and
+    /// `match_under` is `match_term` onto the resolved term, with the same
+    /// bindings once resolved.
+    #[test]
+    fn under_a_unifier_is_as_resolved() {
+        let mut st = Store::new();
+        let pool = shared_terms(&mut st, 0x3c6ef372fe94f82b, 150, 3000);
+        let syms =
+            (st.sym("f", 2, false), st.sym("g", 1, false), st.sym("a", 0, false), st.sym("b", 0, false));
+        let k = st.sym("k", 2, false);
+        // k(d, d) n times from d
+        let nest = |st: &mut Store, d: TermId, n: u64| (0..n).fold(d, |d, _| st.app(k, vec![d, d]));
+        let mut next = numbers(0xa54ff53a5f1d36f1);
+        let (a, b) = (st.app(syms.2, vec![]), st.app(syms.3, vec![]));
+        let mut ground = vec![a, b];
+        ground.extend(pool.iter().copied().filter(|&p| st.is_ground(p)).take(20));
+        let (mut equal_pairs, mut matches) = ([0usize; 2], [0usize; 2]);
+        for _ in 0..20 {
+            // the terms compared, each with its bank: the variables, the
+            // terms they are bound to, and terms of the pool with instances
+            // of them where a variable bound to a ground term is replaced by
+            // that term at some of its occurrences
+            let mut u = Unifier::new(4, 4);
+            u.reset_banks(&[4, 4, 4]);
+            let mut terms: Vec<(TermId, u8)> = Vec::new();
+            let mut sigma: Vec<Vec<(TermId, Option<TermId>)>> = vec![Vec::new(); 3];
+            for bank in (0..3u8).rev() {
+                for v in 0..4 {
+                    let x = st.var(v);
+                    terms.push((x, bank));
+                    let mut value = None;
+                    match next(4) {
+                        0 => {}
+                        1 => {
+                            let g = ground[next(ground.len() as u64) as usize];
+                            let n = if next(2) == 0 { next(20) } else { 0 };
+                            let g = nest(&mut st, g, n);
+                            assert!(u.unify(&st, x, bank, g, bank));
+                            value = Some(g);
+                        }
+                        _ if bank < 2 => {
+                            let p = if next(2) == 0 {
+                                random_term(&mut st, &mut next, syms, 2)
+                            } else {
+                                pool[next(pool.len() as u64) as usize]
+                            };
+                            let n = if next(3) == 0 { next(20) } else { 0 };
+                            let p = nest(&mut st, p, n);
+                            let into = if bank == 0 && next(2) == 0 { 2 } else { bank + 1 };
+                            assert!(u.unify(&st, x, bank, p, into));
+                            terms.push((p, into));
+                        }
+                        _ => {}
+                    }
+                    sigma[bank as usize].push((x, value));
+                }
+            }
+            for _ in 0..40 {
+                let p = pool[next(pool.len() as u64) as usize];
+                let bank = next(3) as u8;
+                let q = mixed(&mut st, p, &sigma[bank as usize], &mut next);
+                let n = if next(3) == 0 { next(20) } else { 0 };
+                let (p, q) = (nest(&mut st, p, n), nest(&mut st, q, n));
+                terms.extend([(p, bank), (q, bank), (p, (bank + 1) % 3)]);
+            }
+            let (mut names, mut memo) = (Default::default(), Default::default());
+            let mut resolve =
+                |st: &mut Store, (t, bank): (TermId, u8)| u.resolve_memo(st, t, bank, &mut names, &mut memo);
+            let resolved: Vec<TermId> = terms.iter().map(|&x| resolve(&mut st, x)).collect();
+            let patterns: Vec<TermId> = (0..30)
+                .map(|_| match next(3) {
+                    0 => pool[next(pool.len() as u64) as usize],
+                    _ => random_term(&mut st, &mut next, syms, 3),
+                })
+                .collect();
+            let d = |x: TermId, bank: u8| u.deref(&st, x, bank);
+            let mut equal = FxHashSet::default();
+            for _ in 0..400 {
+                // a term and the next one, often an instance of it, half of
+                // the time
+                let i = next(terms.len() as u64) as usize;
+                let j = if next(2) == 0 {
+                    (i + 1).min(terms.len() - 1)
+                } else {
+                    next(terms.len() as u64) as usize
+                };
+                let same = equal_under(&st, &d, terms[i], terms[j], &mut equal);
+                assert_eq!(same, resolved[i] == resolved[j]);
+                equal_pairs[same as usize] += 1;
+            }
+            let mut bound = Vec::new();
+            for &p in &patterns {
+                let mut n = 0;
+                st.max_var(p, &mut n);
+                for (&t, &r) in terms.iter().zip(&resolved) {
+                    let mut bind = vec![None; n as usize];
+                    let (mut done, mut equal) = (FxHashSet::default(), FxHashSet::default());
+                    let matched = match_under(&st, &d, p, t, &mut bind, &mut done, &mut equal);
+                    let (mut want, mut trail) = (vec![None; n as usize], Vec::new());
+                    assert_eq!(matched, match_term(&st, p, r, &mut want, &mut trail));
+                    matches[matched as usize] += 1;
+                    if matched {
+                        bound.push((bind, want));
+                    }
+                }
+            }
+            for (bind, want) in bound {
+                let got: Vec<Option<TermId>> = bind.iter().map(|x| x.map(|x| resolve(&mut st, x))).collect();
+                assert_eq!(got, want);
+            }
+        }
+        assert!(
+            equal_pairs[0] >= 500 && equal_pairs[1] >= 500 && matches[1] >= 1000,
+            "too few cases: {equal_pairs:?} {matches:?}"
+        );
+    }
+
+    /// Lists and queries of `LARGE` - 1 to `LARGE` + 2 symbols, chains of a
+    /// unary symbol: a list goes beside the tree past `LARGE`, a query as it
+    /// is is read past `LARGE`, a query under a unifier is read once its
+    /// flattening has more than `LARGE` positions, and a query of instances
+    /// skips the tree once it is longer than `LARGE` and than every list.
+    /// The items are those of matching, in the order of the tree, then the
+    /// side list.
+    #[test]
+    fn the_bounds_at_large_are_exact() {
+        let test = || {
+            let mut st = Store::new();
+            let (f, h) = (st.sym("f", 1, false), st.sym("h", 2, false));
+            let a = st.sym("a", 0, false);
+            let a = st.app(a, vec![]);
+            let (x, y, z) = (st.var(0), st.var(1), st.var(2));
+            // n times f from d: n + 1 symbols
+            let chain = |st: &mut Store, d: TermId, n: u32| (0..n).fold(d, |d, _| st.app(f, vec![d]));
+            let l = LARGE;
+            let stored = [
+                chain(&mut st, a, l - 1),
+                chain(&mut st, a, l),
+                chain(&mut st, x, l - 1),
+                chain(&mut st, x, l),
+                x,
+                chain(&mut st, a, l - 2),
+            ];
+            let queries = [
+                chain(&mut st, a, l - 2),
+                chain(&mut st, a, l - 1),
+                chain(&mut st, a, l),
+                chain(&mut st, a, l + 1),
+                chain(&mut st, x, l - 2),
+                chain(&mut st, x, l - 1),
+                chain(&mut st, x, l),
+                chain(&mut st, x, l + 1),
+                chain(&mut st, y, l),
+            ];
+            // Z of bank 0 stands for f^10(a) of bank 1: f^(L-10)(Z) is
+            // f^L(a), and f^(L-11)(Z) is f^(L-1)(a), whose flattening has
+            // exactly LARGE positions
+            let mut u = Unifier::new(4, 4);
+            let c10 = chain(&mut st, a, 10);
+            assert!(u.unify(&st, z, 0, c10, 1));
+            let (cz, cz1) = (chain(&mut st, z, l - 10), chain(&mut st, z, l - 11));
+            let (fa, fa1) = (queries[2], queries[1]);
+            let pairs = [st.app(h, vec![cz, fa]), st.app(h, vec![fa, cz]), st.app(h, vec![cz1, fa])];
+            let (hxx, hxy) = (st.app(h, vec![x, x]), st.app(h, vec![x, y]));
+            let d = |t: TermId, b: u8| u.deref(&st, t, b);
+            for large in [l, u32::MAX] {
+                let (mut t, mut t2) = (PDTree::with_large(large), PDTree::with_large(large));
+                for (i, &s) in stored.iter().enumerate() {
+                    t.insert(&st, &[s], i as u32);
+                }
+                t2.insert(&st, &[hxx], 0);
+                t2.insert(&st, &[hxy], 1);
+                let side: Vec<u32> = (0..stored.len() as u32)
+                    .filter(|&i| st.terms[stored[i as usize] as usize].size > large)
+                    .collect();
+                assert_eq!(t.side.len(), side.len());
+                assert_eq!(side.len(), if large == l { 2 } else { 0 });
+                let mut small = PDTree::new();
+                for (i, &s) in stored.iter().enumerate() {
+                    if !side.contains(&(i as u32)) {
+                        small.insert(&st, &[s], i as u32);
+                    }
+                }
+                let order = tree_order(&small);
+                // the items, in order, of the stored lists `fits` accepts
+                let expect = |fits: &dyn Fn(TermId) -> bool| {
+                    let mut want: Vec<u32> =
+                        order.iter().copied().filter(|&i| fits(stored[i as usize])).collect();
+                    want.extend(side.iter().copied().filter(|&i| fits(stored[i as usize])));
+                    want
+                };
+                for &q in &queries {
+                    let size = st.terms[q as usize].size;
+                    let want = expect(&|s| lists(&st, &[s], &[q]));
+                    assert_eq!(tried(None, |found| t.any_generalization(&st, &[q], found)).0, want, "{size}");
+                    let want = expect(&|s| lists(&st, &[q], &[s]));
+                    let mut got = Vec::new();
+                    t.instances(&st, &[q], &mut got);
+                    assert_eq!(got, want, "{size}");
+                }
+                for (q, r) in [(cz, fa), (cz1, fa1)] {
+                    let want = expect(&|s| lists(&st, &[s], &[r]));
+                    assert_eq!(tried(None, |found| t.any_generalization_by(&st, &[q], 0, &d, found)).0, want);
+                }
+                // h(X, X) meets two subterms that are equal only under the
+                // unifier
+                for (q, want) in pairs.iter().zip([vec![0, 1], vec![0, 1], vec![1]]) {
+                    assert_eq!(
+                        tried(None, |found| t2.any_generalization_by(&st, &[*q], 0, &d, found)).0,
+                        want
+                    );
+                }
+            }
+        };
+        std::thread::Builder::new().stack_size(crate::run::STACK).spawn(test).unwrap().join().unwrap();
+    }
 }
