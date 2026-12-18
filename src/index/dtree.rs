@@ -18,7 +18,7 @@ const NONE: u32 = u32::MAX;
 /// one may be a small term whose subterms repeat each other (the
 /// parameters of nested epsilon terms do), with a flattening far too long
 /// to write: it is read as the retrieval goes (`retrieve_reading`).
-const FLATTEN_AT_MOST: u32 = 1 << 16;
+const FLATTEN_AT_MOST: u32 = crate::under::LARGE;
 
 struct Node {
     /// The keys after the edge into this node, before its children.

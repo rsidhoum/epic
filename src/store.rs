@@ -710,14 +710,48 @@ impl Store {
         r
     }
 
+    /// Does the variable `x` occur in `t`?
     pub fn has_var(&self, t: TermId, x: u32) -> bool {
+        if self.terms[t as usize].size > crate::under::LARGE {
+            return self.vars_dag(t).any(|v| v == x);
+        }
+        self.has_var_tree(t, x)
+    }
+
+    fn has_var_tree(&self, t: TermId, x: u32) -> bool {
         if self.terms[t as usize].ground {
             return false;
         }
         match &self.terms[t as usize].node {
             TermNode::Var(v) => *v == x,
-            TermNode::App(_, args) => args.iter().any(|&a| self.has_var(a, x)),
+            TermNode::App(_, args) => args.iter().any(|&a| self.has_var_tree(a, x)),
         }
+    }
+
+    /// The variables of `t`, each shared subterm visited once and without
+    /// recursion, for a term that may be too large to walk as a tree
+    /// (above `crate::under::LARGE`). A variable may come more than once,
+    /// in no particular order.
+    fn vars_dag(&self, t: TermId) -> impl Iterator<Item = u32> + '_ {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut todo = vec![t];
+        std::iter::from_fn(move || {
+            while let Some(x) = todo.pop() {
+                let info = &self.terms[x as usize];
+                if info.ground {
+                    continue;
+                }
+                match &info.node {
+                    TermNode::Var(v) => return Some(*v),
+                    TermNode::App(_, args) => {
+                        if seen.insert(x) {
+                            todo.extend(args.iter().copied());
+                        }
+                    }
+                }
+            }
+            None
+        })
     }
 
     /// Does `n` occur in `t`? (A DAG traversal: terms are shared.)
@@ -744,12 +778,19 @@ impl Store {
 
     /// Raise `n` to one more than the largest variable of `t`.
     pub fn max_var(&self, t: TermId, n: &mut u32) {
+        if self.terms[t as usize].size > crate::under::LARGE {
+            return self.vars_dag(t).for_each(|v| *n = (*n).max(v + 1));
+        }
+        self.max_var_tree(t, n)
+    }
+
+    fn max_var_tree(&self, t: TermId, n: &mut u32) {
         if self.terms[t as usize].ground {
             return;
         }
         match &self.terms[t as usize].node {
             TermNode::Var(v) => *n = (*n).max(*v + 1),
-            TermNode::App(_, args) => args.iter().for_each(|&a| self.max_var(a, n)),
+            TermNode::App(_, args) => args.iter().for_each(|&a| self.max_var_tree(a, n)),
         }
     }
 
@@ -925,6 +966,23 @@ mod tests {
         assert!(st.has_subterm(fd, a));
         assert!(!st.has_subterm(d, fd));
         assert!(!st.has_subterm(fd, b));
+    }
+
+    /// On random shared terms, the walks of the dags find the variables
+    /// that the walks of the trees find.
+    #[test]
+    fn dag_walks_agree_with_trees() {
+        let mut st = Store::new();
+        let terms = crate::under::tests::shared_terms(&mut st, 0x9e3779b97f4a7c15, 300, 4000);
+        for (i, &t) in terms.iter().enumerate() {
+            for x in 0..5 {
+                assert_eq!(st.has_var_tree(t, x), st.vars_dag(t).any(|v| v == x));
+            }
+            let (mut tree, mut dag) = (i as u32 % 3, i as u32 % 3);
+            st.max_var_tree(t, &mut tree);
+            st.vars_dag(t).for_each(|v| dag = dag.max(v + 1));
+            assert_eq!(tree, dag);
+        }
     }
 
     #[test]
