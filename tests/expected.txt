@@ -677,10 +677,14 @@ eps-quantifier-type.p        Theorem              --strategies unit
 eps-parameters.p             Unsatisfiable
 eps-parameters.p             Unsatisfiable        --strategies eres
 eps-parameters.p             Unsatisfiable        --strategies unit
-# a term with five variables: its schema is too large, the problem is
-# read without schemas (tests/output.rs)
-eps-variables.p              Theorem
-eps-variables.p              Theorem              --strategies eres
+# a term with five variables: the six quantifiers of its schema have
+# epsilon terms with shared parameters (with one parameter per occurrence
+# they could not be made, and the problem had no schema)
+eps-variables.p              Unsatisfiable
+eps-variables.p              Unsatisfiable        --strategies fifo
+eps-variables.p              Unsatisfiable        --strategies cost
+eps-variables.p              Unsatisfiable        --strategies eres
+eps-variables.p              Unsatisfiable        --strategies unit
 # a block of quantifiers in a problem with an epsilon term: with
 # parameters one per occurrence, fifo and cost ask at the term whether a
 # nested term is the quantifier just inside

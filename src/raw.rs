@@ -60,18 +60,28 @@
 //! of a quantifier has its body once per occurrence of its variable, and
 //! the terms of nested quantifiers are far too large to write.
 //!
+//! The epsilon terms `tz`, `ty` of the quantifiers of a schema stand for
+//! arbitrary elements: the searches only instantiate them, and no formula
+//! has to find them again as the terms of the calculus that they are. So
+//! they are made with shared parameters (`Store::epsilon_shared`), though
+//! the problem has one parameter per occurrence: with one per occurrence
+//! the terms of nested quantifiers grow doubly exponentially with their
+//! number (for variables that occur twice each, the term of the second
+//! one has 2, 6, 42, 1806, 3263442 parameters), and the schema of a term
+//! with five variables could not be made.
+//!
 //! Why not one schema per type, with a variable for each parameter: a
-//! closed subterm of a body is a parameter, and with parameters one per
-//! occurrence the epsilon terms of nested quantifiers grow doubly
-//! exponentially with their number (for variables that occur twice each,
-//! the term of the second one has 2, 6, 42, 1806, 3263442 parameters). A
-//! type with five parameters is common, and its schema with six
-//! quantifiers cannot be made. The schema of a term has one quantifier per
-//! variable of the term, and one more. That can still be too many, for a
-//! term with five variables (see `size`): then the problem gets no schema
-//! at all and no type is marked as raw (`EpsType::raw`), so that the
-//! searches read it as they read a problem before there were schemas, and
-//! are not complete on it.
+//! closed subterm of a body is a parameter, one per occurrence, so a type
+//! has many of them, and the searches would have to find the values of as
+//! many variables. The schema of a term has one variable per variable of
+//! the term, and one more: that of a closed term has one.
+//!
+//! The terms that get a schema are few in the problems met so far, the
+//! epsilon terms of the input and of their bodies up to instances. Should
+//! there be more than `MAX_TERMS`, the problem gets no schema at all and
+//! no type is marked as raw (`EpsType::raw`), so that the searches read
+//! it as they read a problem before there were schemas, and are not
+//! complete on it.
 
 use crate::store::{FId, FNode, Store, TermId, TermNode};
 use crate::tptp::Statement;
@@ -94,84 +104,13 @@ pub struct Schema {
 /// quantifiers of the statements (`crate::translate`).
 const FIRST_VARIABLE: u32 = 1 << 28;
 
-/// No schema is made of a term larger than this, as a tree: the problem
-/// then has no schema at all.
-const MAX_TERM: u32 = 20_000;
-
-/// Nor schemas whose quantifiers would have epsilon terms with more
-/// parameters than this, all those of a problem together (see `size`):
-/// a parameter costs the store about a hundred bytes.
-const MAX_PARAMETERS: f64 = 1e6;
-
-/// Nor with more nodes than this in the bodies of these terms, all
-/// together: some tenths of a second.
-const MAX_NODES: f64 = 2e7;
-
-/// What making the epsilon term `eps x. f` costs the store when parameters
-/// are one per occurrence: the number of its parameters, each a term of
-/// its own in the canonical body, and the number of nodes of `f` with `x`,
-/// read as a tree, which are visited one by one. Both grow fast: see the
-/// head of the module.
-fn size(st: &Store, f: FId, x: u32) -> (f64, f64) {
-    type Size = (f64, f64);
-    /// The size of a term with `x`; none for a term without, a parameter.
-    fn term(st: &Store, t: TermId, x: u32, memo: &mut FxHashMap<TermId, Option<Size>>) -> Option<Size> {
-        if st.is_ground(t) {
-            return None;
-        }
-        if let Some(&n) = memo.get(&t) {
-            return n;
-        }
-        let n = match &st.terms[t as usize].node {
-            TermNode::Var(v) => (*v == x).then_some((0.0, 1.0)),
-            TermNode::App(_, args) => {
-                let args: Vec<Option<Size>> = args.iter().map(|&a| term(st, a, x, memo)).collect();
-                let with = args.iter().any(|a| a.is_some());
-                with.then(|| args.iter().fold((0.0, 1.0), |n, a| add(n, a.unwrap_or((1.0, 0.0)))))
-            }
-        };
-        memo.insert(t, n);
-        n
-    }
-    fn add(a: Size, b: Size) -> Size {
-        (a.0 + b.0, a.1 + b.1)
-    }
-    fn form(
-        st: &Store,
-        f: FId,
-        x: u32,
-        terms: &mut FxHashMap<TermId, Option<Size>>,
-        forms: &mut FxHashMap<FId, Size>,
-    ) -> Size {
-        if let Some(&n) = forms.get(&f) {
-            return n;
-        }
-        let n = match &st.forms[f as usize] {
-            FNode::True | FNode::False => (0.0, 1.0),
-            FNode::Atom(a) => {
-                let args = st.atoms[*a as usize].args.iter();
-                args.fold((0.0, 1.0), |n, &t| add(n, term(st, t, x, terms).unwrap_or((1.0, 0.0))))
-            }
-            FNode::Not(a) => add((0.0, 1.0), form(st, *a, x, terms, forms)),
-            FNode::And(xs) | FNode::Or(xs) => {
-                xs.iter().fold((0.0, 1.0), |n, &y| add(n, form(st, y, x, terms, forms)))
-            }
-            FNode::Imp(a, b) | FNode::Iff(a, b) => {
-                add((0.0, 1.0), add(form(st, *a, x, terms, forms), form(st, *b, x, terms, forms)))
-            }
-        };
-        forms.insert(f, n);
-        n
-    }
-    form(st, f, x, &mut FxHashMap::default(), &mut FxHashMap::default())
-}
+/// The most terms that get a schema, before those that are instances of
+/// others are left out: each is compared with the others.
+const MAX_TERMS: usize = 2000;
 
 /// The schema of the term `p` (see the head of the module), whose
 /// variables are `1..=m`; those of the schema are numbered from `first`.
-/// None if it is too large: the epsilon terms of its quantifiers have
-/// more parameters and nodes than `left`, which then holds what the
-/// schema did not use.
-fn schema(st: &mut Store, p: TermId, first: u32, left: &mut (f64, f64)) -> Option<Schema> {
+fn schema(st: &mut Store, p: TermId, first: u32) -> Schema {
     let m = variables(st, p);
     // the variables of the term, then `Y`
     let vars: Vec<TermId> = (0..=m).map(|i| st.var(first + i)).collect();
@@ -180,17 +119,13 @@ fn schema(st: &mut Store, p: TermId, first: u32, left: &mut (f64, f64)) -> Optio
     let chosen = st.instantiate_body(term, term);
     let lifted = st.f_imp(witness, chosen);
     // closed as the translation closes the axiom `! [X1..Xm,Y] : lifted`:
-    // each variable becomes its epsilon term, inner ones first
+    // each variable becomes its epsilon term, inner ones first; these
+    // terms have shared parameters
     let mut orig = lifted;
     let mut gvars = Vec::with_capacity(vars.len());
     for v in (first..=first + m).rev() {
         let neg = st.f_not(orig);
-        let (parameters, nodes) = size(st, neg, v);
-        *left = (left.0 - parameters, left.1 - nodes);
-        if left.0 < 0.0 || left.1 < 0.0 {
-            return None;
-        }
-        let e = st.epsilon(v, neg, true);
+        let e = st.epsilon_shared(v, neg, true);
         orig = st.subst1(orig, v, e);
         gvars.push((v, e));
     }
@@ -203,7 +138,7 @@ fn schema(st: &mut Store, p: TermId, first: u32, left: &mut (f64, f64)) -> Optio
         closed.push(e);
     }
     let pair = (at(st, p, &closed), closed[m as usize]);
-    Some(Schema { lifted: Lifted { orig, lifted, gvars }, pair })
+    Schema { lifted: Lifted { orig, lifted, gvars }, pair }
 }
 
 /// The term `p`, whose variables are `1..=m`, at the values `vals` of
@@ -215,9 +150,17 @@ fn at(st: &mut Store, p: TermId, vals: &[TermId]) -> TermId {
 
 /// The number of variables of a term whose variables are `1..=m`.
 fn variables(st: &Store, p: TermId) -> u32 {
-    let mut next = 1;
-    st.max_var(p, &mut next);
-    next - 1
+    let (mut m, mut seen, mut todo) = (0, FxHashSet::default(), vec![p]);
+    while let Some(t) = todo.pop() {
+        if st.is_ground(t) || !seen.insert(t) {
+            continue;
+        }
+        match &st.terms[t as usize].node {
+            TermNode::Var(v) => m = m.max(*v),
+            TermNode::App(_, args) => todo.extend(args.iter().copied()),
+        }
+    }
+    m
 }
 
 /// Adds to `out` the epsilon terms among the subterms of `t`.
@@ -264,26 +207,43 @@ fn renamed(st: &mut Store, t: TermId) -> TermId {
     st.subst_term(t, &env, &mut FxHashMap::default())
 }
 
-/// Is `t` the term `p` at some values of the variables of `p`? Those
-/// values are added to `values`.
-fn instance(st: &Store, p: TermId, t: TermId, values: &mut FxHashMap<u32, TermId>) -> bool {
-    if st.is_ground(p) {
-        return p == t;
-    }
-    match (&st.terms[p as usize].node, &st.terms[t as usize].node) {
-        (TermNode::Var(v), _) => *values.entry(*v).or_insert(t) == t,
-        (TermNode::App(f, ps), TermNode::App(g, ts)) => {
-            f == g && ps.len() == ts.len() && ps.iter().zip(ts).all(|(&a, &b)| instance(st, a, b, values))
+/// Is `t` the term `p` at some values of the variables of `p`?
+fn instance(st: &Store, p: TermId, t: TermId) -> bool {
+    /// Those values are added to `values`; `seen`: the pairs of subterms
+    /// found to agree so far (terms are shared, and are not read as trees).
+    fn at(
+        st: &Store,
+        p: TermId,
+        t: TermId,
+        values: &mut FxHashMap<u32, TermId>,
+        seen: &mut FxHashSet<(TermId, TermId)>,
+    ) -> bool {
+        if st.is_ground(p) {
+            return p == t;
         }
-        _ => false,
+        match (&st.terms[p as usize].node, &st.terms[t as usize].node) {
+            (TermNode::Var(v), _) => *values.entry(*v).or_insert(t) == t,
+            (TermNode::App(f, ps), TermNode::App(g, ts)) => {
+                f == g
+                    && ps.len() == ts.len()
+                    && (!seen.insert((p, t)) || ps.iter().zip(ts).all(|(&a, &b)| at(st, a, b, values, seen)))
+            }
+            _ => false,
+        }
     }
+    at(st, p, t, &mut FxHashMap::default(), &mut FxHashSet::default())
 }
 
 /// The terms among `all` that get a schema (see the head of the module),
 /// each with its variables renamed `1..=m`; `all` are the epsilon terms of
 /// the statements, `raw` the raw types, to which those of the terms found
-/// are added. None if one of them is too large.
-fn terms_with_schema(st: &mut Store, all: &[TermId], raw: &mut FxHashSet<u32>) -> Option<Vec<TermId>> {
+/// are added. None if there are more than `most`.
+fn terms_with_schema(
+    st: &mut Store,
+    all: &[TermId],
+    raw: &mut FxHashSet<u32>,
+    most: usize,
+) -> Option<Vec<TermId>> {
     let mut found: Vec<TermId> = Vec::new();
     let mut known = FxHashSet::default();
     loop {
@@ -301,7 +261,7 @@ fn terms_with_schema(st: &mut Store, all: &[TermId], raw: &mut FxHashSet<u32>) -
         while next < found.len() {
             let p = found[next];
             next += 1;
-            if st.terms[p as usize].size > MAX_TERM {
+            if found.len() > most {
                 return None;
             }
             let y = st.var(variables(st, p) + 1);
@@ -324,27 +284,32 @@ fn terms_with_schema(st: &mut Store, all: &[TermId], raw: &mut FxHashSet<u32>) -
 
 /// The schemas of the epsilon terms of `statements`, already translated
 /// (see the head of the module); the types of these terms are marked as
-/// raw. If a schema is too large, there are none, no type is raw and the
-/// store is left as it was: the searches then read the problem as they
-/// read one without schemas.
+/// raw. If too many terms would get one, there are none, no type is raw
+/// and the store is left as it was: the searches then read the problem as
+/// they read one without schemas.
 pub fn schemas(st: &mut Store, statements: &[Statement]) -> Result<Vec<Schema>, String> {
-    // made in a copy of the store: a schema that is too large is found
-    // only once the terms of its inner quantifiers are made
+    schemas_of(st, statements, MAX_TERMS)
+}
+
+/// `schemas`, for at most `most` terms.
+fn schemas_of(st: &mut Store, statements: &[Statement], most: usize) -> Result<Vec<Schema>, String> {
+    // made in a copy of the store: that there are too many terms is found
+    // once some schemas are made
     let mut copy = st.clone();
-    let out = schemas_in(&mut copy, statements)?;
+    let out = schemas_in(&mut copy, statements, most)?;
     if out.is_some() {
         *st = copy;
     }
     Ok(out.unwrap_or_default())
 }
 
-/// `schemas`, or none if a schema is too large: the store then keeps
-/// what was made.
-fn schemas_in(st: &mut Store, statements: &[Statement]) -> Result<Option<Vec<Schema>>, String> {
+/// `schemas_of`, or none if more than `most` terms would get a schema: the
+/// store then keeps what was made.
+fn schemas_in(st: &mut Store, statements: &[Statement], most: usize) -> Result<Option<Vec<Schema>>, String> {
     let written = |k: &u32| st.types[*k as usize].written;
     let mut raw: FxHashSet<u32> = (0..st.types.len() as u32).filter(written).collect();
     let mut out: Vec<Schema> = Vec::new();
-    let (mut first, mut left) = (FIRST_VARIABLE, (MAX_PARAMETERS, MAX_NODES));
+    let mut first = FIRST_VARIABLE;
     let mut done: Vec<TermId> = Vec::new();
     let (mut all, mut seen) = (Vec::new(), FxHashSet::default());
     for l in &translate::lift(st, statements, None)? {
@@ -355,10 +320,9 @@ fn schemas_in(st: &mut Store, statements: &[Statement]) -> Result<Option<Vec<Sch
     // second turn finds nothing, unless the input has a term of such a
     // type: that term and those quantifiers then get schemas in turn.
     loop {
-        let Some(found) = terms_with_schema(st, &all, &mut raw) else { return Ok(None) };
-        let instance_of = |st: &Store, t: TermId, terms: &[TermId]| {
-            terms.iter().any(|&p| p != t && instance(st, p, t, &mut FxHashMap::default()))
-        };
+        let Some(found) = terms_with_schema(st, &all, &mut raw, most) else { return Ok(None) };
+        let instance_of =
+            |st: &Store, t: TermId, terms: &[TermId]| terms.iter().any(|&p| p != t && instance(st, p, t));
         let new: Vec<TermId> = found
             .iter()
             .copied()
@@ -369,7 +333,7 @@ fn schemas_in(st: &mut Store, statements: &[Statement]) -> Result<Option<Vec<Sch
             return Ok(Some(out));
         }
         for &p in &new {
-            let Some(s) = schema(st, p, first, &mut left) else { return Ok(None) };
+            let s = schema(st, p, first);
             first += s.lifted.gvars.len() as u32;
             epsilon_terms_of(st, s.lifted.lifted, &mut seen, &mut all);
             s.lifted.gvars.iter().for_each(|&(_, e)| epsilon_terms(st, e, &mut seen, &mut all));
@@ -386,8 +350,8 @@ mod tests {
     use crate::tptp::{Role, formula};
     use std::sync::Arc;
 
-    /// The problem with these axioms.
-    fn problem(axioms: &[&str]) -> (Store, Problem) {
+    /// These axioms.
+    fn statements(axioms: &[&str]) -> Vec<Statement> {
         let statement = |(k, a): (usize, &&str)| Statement {
             name: format!("a{k}"),
             role: Role::Axiom,
@@ -398,9 +362,13 @@ mod tests {
             thf: None,
             written: None,
         };
-        let statements = axioms.iter().enumerate().map(statement).collect();
+        axioms.iter().enumerate().map(statement).collect()
+    }
+
+    /// The problem with these axioms.
+    fn problem(axioms: &[&str]) -> (Store, Problem) {
         let mut st = Store::new();
-        let problem = Problem::new("test".into(), statements, None, &mut st).ok().expect("a problem");
+        let problem = Problem::new("test".into(), statements(axioms), None, &mut st).ok().expect("a problem");
         (st, problem)
     }
 
@@ -530,68 +498,69 @@ mod tests {
 
     #[test]
     fn many_parameters_cost_nothing() {
-        // the schema of the type, with a variable per parameter, could
-        // not be made
+        // the schema of a closed term has one variable, not one more per
+        // parameter of its type
         let (mut st, problem) = problem(&["p(@+[X] : q(X, a, b, c, d, e, f, g, h))"]);
         assert_eq!(written(&mut st, &problem).len(), 1);
         assert_eq!(problem.inputs.iter().filter(|i| i.critical.is_some()).count(), 1);
+        assert_eq!(problem.lift(&mut st).unwrap()[1].gvars.len(), 1);
     }
 
     #[test]
-    fn a_schema_too_large_leaves_the_problem_as_it_is() {
-        let (mut st, problem) = problem(&["! [A,B,C,D,E] : p(@+[X] : q(X, A, B, C, D, E))", "~ p(c)"]);
-        // the store has what the translation alone makes
-        let mut plain = Store::new();
-        translate::translate(&mut plain, &problem.statements, None).unwrap();
-        assert_eq!((st.terms.len(), st.types.len()), (plain.terms.len(), plain.types.len()));
-        assert!(written(&mut st, &problem).is_empty());
-        assert_eq!(problem.assumptions(), problem.inputs.len());
+    fn too_many_terms_leave_the_problem_as_it_is() {
+        // two terms get a schema: the closed one and the one under the
+        // quantifier
+        let axioms = statements(&["! [Z] : p(@+[X] : q(X, Z))", "~ p(@+[X] : r(X))"]);
+        let mut st = Store::new();
+        translate::translate(&mut st, &axioms, None).unwrap();
+        let made = (st.terms.len(), st.forms.len(), st.types.len());
+        assert!(schemas_of(&mut st, &axioms, 1).unwrap().is_empty());
+        // the store has what the translation alone made
+        assert_eq!((st.terms.len(), st.forms.len(), st.types.len()), made);
         assert!(st.types.iter().any(|t| t.written) && st.types.iter().all(|t| !t.raw));
-        // with one variable less it is made
-        let (mut st, problem) = super::tests::problem(&["! [A,B,C,D] : p(@+[X] : q(X, A, B, C, D))"]);
-        assert_eq!(written(&mut st, &problem).len(), 1);
-        assert!(st.types.iter().any(|t| t.raw));
+        assert_eq!(schemas_of(&mut st, &axioms, 2).unwrap().len(), 2);
+        assert_eq!(st.types.iter().filter(|t| t.raw).count(), 2);
     }
 
     #[test]
-    fn the_size_of_the_terms_of_nested_quantifiers() {
-        // `! [A..] : p(A,A,..)`, each variable twice: the sizes of the
-        // epsilon terms of its variables, the last one first, up to the
-        // first one that is too large
-        let sizes = |n: usize| -> Vec<(f64, f64)> {
-            let mut st = Store::new();
-            st.per_occurrence = true;
-            let p = st.sym("p", 2 * n as u32, true);
-            let vars: Vec<TermId> = (0..n as u32).flat_map(|i| [st.var(i + 1), st.var(i + 1)]).collect();
-            let atom = st.atom(p, vars);
-            let mut f = st.f_atom(atom);
-            let mut out = Vec::new();
-            for v in (1..=n as u32).rev() {
-                let neg = st.f_not(f);
-                let (parameters, nodes) = size(&st, neg, v);
-                out.push((parameters, nodes));
-                if parameters > MAX_PARAMETERS || nodes > MAX_NODES {
-                    break;
-                }
-                let e = st.epsilon(v, neg, true);
-                // what the term has
-                assert_eq!(st.args(e).len() as f64, parameters);
-                f = st.subst1(f, v, e);
-            }
-            out
-        };
-        // the term of the second variable has the most parameters; the
-        // nodes are those above them, and they are all there are when
-        // the term is closed
-        assert_eq!(sizes(1), [(0.0, 4.0)]);
-        assert_eq!(sizes(2), [(2.0, 4.0), (0.0, 10.0)]);
-        assert_eq!(sizes(3).iter().map(|s| s.0).collect::<Vec<_>>(), [4.0, 6.0, 0.0]);
-        assert_eq!(sizes(4).iter().map(|s| s.0).collect::<Vec<_>>(), [6.0, 12.0, 42.0, 0.0]);
-        assert_eq!(sizes(5).iter().map(|s| s.0).collect::<Vec<_>>(), [8.0, 18.0, 84.0, 1806.0, 0.0]);
-        assert!(sizes(5).iter().all(|s| s.1 <= MAX_NODES));
-        // with six variables the term of the second one is too large
-        assert_eq!(sizes(6).len(), 5);
-        assert_eq!(sizes(6)[4].0, 3263442.0);
+    fn the_quantifiers_of_a_schema_share_their_parameters() {
+        // A term with five variables: its schema has six quantifiers. With
+        // one parameter per occurrence the epsilon term of the second one
+        // would have 3263442 parameters; shared, the term of each has the
+        // outer variables as parameters.
+        let axiom = "! [A,B,C,D,E] : p(@+[X] : q(X, A, B, C, D, E))";
+        let mut plain = Store::new();
+        translate::translate(&mut plain, &statements(&[axiom]), None).unwrap();
+        let (mut st, problem) = problem(&[axiom]);
+        assert!(st.per_occurrence);
+        assert!(st.terms.len() - plain.terms.len() < 200, "{} terms", st.terms.len() - plain.terms.len());
+        let e = term(&mut st, &["A", "B", "C", "D", "E"], "@+[X] : q(X, A, B, C, D, E)");
+        assert_eq!(written(&mut st, &problem), [format!("(q(X6,X1,X2,X3,X4,X5) => q({e},X1,X2,X3,X4,X5))")]);
+        let lifted = problem.lift(&mut st).unwrap();
+        let schema = &lifted[1];
+        assert_eq!(schema.gvars.len(), 6);
+        for (i, &(_, t)) in schema.gvars.iter().enumerate() {
+            // (for `Y`, the term itself is one more parameter)
+            assert_eq!(st.args(t).len(), i + (i == 5) as usize, "{}", st.show_term(t));
+        }
+        // and the closed schema is the critical formula of its pair
+        let (e, t) = problem.inputs[1].critical.unwrap();
+        assert_eq!(st.critical(e, t), problem.inputs[1].form);
+    }
+
+    #[test]
+    fn shared_subterms_are_read_once() {
+        // d = g(d', d') thirty times from a variable: a tree of 2^30 leaves
+        let mut st = Store::new();
+        let (g, f) = (st.sym("g", 2, false), st.sym("f", 1, false));
+        let deep = |st: &mut Store, x: TermId| (0..30).fold(x, |d, _| st.app(g, vec![d, d]));
+        let (x, y) = (st.var(1), st.var(2));
+        let (dx, dy) = (deep(&mut st, x), deep(&mut st, y));
+        let fy = st.app(f, vec![y]);
+        let dfy = deep(&mut st, fy);
+        assert_eq!(variables(&st, dx), 1);
+        assert!(instance(&st, dx, dy) && instance(&st, dx, dfy) && !instance(&st, dfy, dy));
+        assert_eq!(renamed(&mut st, dy), dx);
     }
 
     #[test]

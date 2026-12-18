@@ -136,10 +136,10 @@ fn schemas_of_epsilon_terms() {
     let out = run(&["-s", "eres", "-v"], "eps-quantifier-body-block.p");
     assert!(out.contains("\n% SZS status Theorem for eps-quantifier-body-block\n"), "{out}");
     assert!(out.contains("goals 1, schemas of epsilon terms 5\n"), "{out}");
-    // a schema that is too large to make: none at all
+    // a term with five variables has its schema
     let out = run(&["-s", "eres", "-v"], "eps-variables.p");
-    assert!(out.contains("\n% SZS status Theorem for eps-variables\n"), "{out}");
-    assert!(out.contains("goals 1, schemas of epsilon terms too large\n"), "{out}");
+    assert!(out.contains("\n% SZS status Unsatisfiable for eps-variables\n"), "{out}");
+    assert!(out.contains("goals 0, schemas of epsilon terms 1\n"), "{out}");
     // no schema without epsilon terms in the input
     assert!(!run(&["-s", "eres", "-v"], "drinker.p").contains("schemas of epsilon terms"));
 }

@@ -90,15 +90,21 @@ among the critical formulas.
 - **Models.** εpic reports no model of a problem with epsilon terms:
   the searches that build models give up. `GaveUp` says that no proof
   was found, never that there is none.
-- **Terms with many variables.** In such a problem the epsilon term of
-  a quantifier has one parameter per occurrence of each outer variable,
-  and their number grows very fast with the number of nested
-  quantifiers. The schema of a term with five variables has six: the
-  epsilon term of one of them would have millions of parameters, and
-  εpic does not build it. The problem then gets no schema at all
-  (`-v`: `schemas of epsilon terms too large`), and the searches read
-  it as they did before there were schemas: they may miss a refutation
-  that needs a critical formula as the one of `E(a)` above
-  (`examples/eps-variables.p`).
+- **Formulas with many nested quantifiers.** In such a problem the
+  epsilon term of a quantifier of the problem has one parameter per
+  occurrence of each outer variable, so that it is the term of the
+  calculus, and the number of parameters grows very fast with the
+  number of nested quantifiers. A formula with seven nested quantifiers,
+  or with six whose variables occur twice each, is not translated in
+  reasonable time or memory. The epsilon terms that εpic makes of its
+  own formulas (those of the quantifiers of a schema, those of the
+  variables of a derived clause) stand for arbitrary elements and do
+  not have this cost (`examples/eps-variables.p`,
+  `examples/eps-clause-variables.p`).
+- **Very many epsilon terms.** A problem where more than 2000 terms
+  would get a schema gets none (`-v`: `schemas of epsilon terms too
+  many`), and the searches read it as they did before there were
+  schemas: they may miss a refutation that needs a critical formula as
+  the one of `E(a)` above.
 - **Higher-order problems** (`thf`) get no schemas.
 - `--print-clauses` is refused for a problem with epsilon terms.
