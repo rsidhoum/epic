@@ -77,9 +77,6 @@ pub fn find(r: &mut Refutation, problem: &Problem, proof: &Proof) -> Result<Vec<
         return Err("the conjecture is translated otherwise (a bug)");
     }
     let tuples = candidates(st, r.inputs.as_slice(), proof, conjecture, &own);
-    if tuples.is_empty() {
-        return Err("no witness in the proof");
-    }
     // the clauses of the proof but the conjecture's, and each tuple's
     // negation under a guard
     let mut enc = Encoder::new();
@@ -109,6 +106,15 @@ pub fn find(r: &mut Refutation, problem: &Problem, proof: &Proof) -> Result<Vec<
         clauses.extend(guards.iter().zip(on).filter(|g| *g.1).map(|g| vec![*g.0]));
         check::refute(&clauses, CHECK_CONFLICTS, &|| config.expired()).is_some()
     };
+    // a proof without witnesses may still show that the axioms are
+    // contradictory, whichever search found it
+    if tuples.is_empty() {
+        return Err(if refuted(&[]) {
+            "the axioms alone are contradictory"
+        } else {
+            "no witness in the proof"
+        });
+    }
     let mut on = vec![true; tuples.len()];
     if !refuted(&on) {
         return Err("the witnesses do not refute");

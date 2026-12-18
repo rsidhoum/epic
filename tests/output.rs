@@ -53,8 +53,9 @@ fn answers() {
     let out = run(&["--answers", "--no-certify", "-s", "eres", "-v"], "question.p");
     assert_eq!(answer(&out), None, "{out}");
     assert!(out.contains("% no answer: the proof is not checked"), "{out}");
-    // nor when the axioms alone are contradictory: they imply every answer
-    for strategy in [&[][..], &["-s", "fifo"], &["-s", "cost"]] {
+    // nor when the axioms alone are contradictory: they imply every answer;
+    // whichever strategy proves it, also with a proof that has no witness
+    for strategy in [&[][..], &["-s", "fifo"], &["-s", "cost"], &["-s", "eres"], &["-s", "unit:neg"]] {
         let options = [&["--answers", "--no-proof", "-v"], strategy].concat();
         let out = run(&options, "question-contradictory.p");
         assert_eq!(answer(&out), None, "{strategy:?}:\n{out}");
