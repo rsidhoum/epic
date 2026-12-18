@@ -120,10 +120,12 @@ pub(super) struct Equality {
     pub(super) nlemmas: usize,
     /// New facts left out: heavier than the weight bound or larger than
     /// `MAX_SIZE`; needing more than `MAX_NEEDS` literals; made once the
-    /// facts were at their limit, `MAX_FACTS`.
-    heavy: usize,
-    needy: usize,
-    refused: usize,
+    /// facts were at their limit, `MAX_FACTS`. Clashes left unused: their
+    /// trace has more than `MAX_TRACE` premises.
+    pub(super) heavy: usize,
+    pub(super) needy: usize,
+    pub(super) refused: usize,
+    pub(super) untraced: usize,
 }
 
 /// The literals that `f` being `val` asserts.
@@ -193,19 +195,22 @@ impl Equality {
             heavy: 0,
             needy: 0,
             refused: 0,
+            untraced: 0,
         }
     }
 
     pub(super) fn statistics(&self) -> String {
         format!(
-            " facts {} rewritten {} clashes {} model lemmas {} heavy facts {} needy facts {} refused facts {}",
+            " facts {} rewritten {} clashes {} model lemmas {} heavy facts {} needy facts {} refused facts {} \
+             untraced clashes {}",
             self.facts.len(),
             self.rewriter.steps,
             self.nclashes,
             self.nlemmas,
             self.heavy,
             self.needy,
-            self.refused
+            self.refused,
+            self.untraced
         )
     }
 
@@ -214,9 +219,9 @@ impl Equality {
         self.facts.len() >= MAX_FACTS
     }
 
-    /// The new facts left out by a limit.
+    /// The new facts and the clashes left out by a limit.
     pub(super) fn left_out(&self) -> usize {
-        self.heavy + self.needy + self.refused
+        self.heavy + self.needy + self.refused + self.untraced
     }
 
     /// Is the literal a unit input formula?
@@ -708,11 +713,14 @@ impl InstGen<'_> {
         while n < limit && !config.expired() {
             let Some(Reverse((_, c))) = eq.clashes.pop() else { break };
             eq.facts[c as usize].queued = false;
-            if eq.facts[c as usize].missing == 0
-                && let Some(trace) = eq.trace(self.r.st, bot, c)
-            {
-                n += 1;
-                new |= self.resolve_clash(eq.pred, &trace);
+            if eq.facts[c as usize].missing == 0 {
+                match eq.trace(self.r.st, bot, c) {
+                    Some(trace) => {
+                        n += 1;
+                        new |= self.resolve_clash(eq.pred, &trace);
+                    }
+                    None => eq.untraced += 1,
+                }
             }
         }
         let more = eq.refuted || eq.waiting() || !eq.clashes.is_empty();

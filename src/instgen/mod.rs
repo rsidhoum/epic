@@ -622,11 +622,11 @@ impl<'a> InstGen<'a> {
             s.clear();
         }
         if let Some(old) = &self.eq {
-            // its facts depend on the selected literals
-            let (clashes, lemmas) = (old.nclashes, old.nlemmas);
+            // its facts depend on the selected literals; its counts go on
+            let counts = (old.nclashes, old.nlemmas, old.heavy, old.needy, old.refused, old.untraced);
             let kept = self.kept_forms();
             let mut eq = Equality::new(self.r.st, kept.into_iter(), self.opts.max_weight);
-            (eq.nclashes, eq.nlemmas) = (clashes, lemmas);
+            (eq.nclashes, eq.nlemmas, eq.heavy, eq.needy, eq.refused, eq.untraced) = counts;
             self.eq = Some(eq);
         }
         for si in 0..self.schemas.len() {
