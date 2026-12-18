@@ -136,17 +136,35 @@ limit dropped anything; `-v` counts the starts as `deepened`, and the
 other counters are those of the last start.
 
 With `-v`, a run in which every strategy stops without an answer says
-for each one why it stopped (`% stopped:`) and its statistics. In
-`eres`, `heavy`, `limited` and `pruned` count the clauses its limits
-dropped, and `large_inputs` the input clauses too large to start from.
-In instance generation, `heavy` counts the instances left out for a
-witness over the weight bound, and `heavy facts`, `needy facts` and
-`refused facts` the equality facts left out, the last once the facts
-are at their limit (300000).
+for each one why it stopped (`% stopped:`) and its statistics. A search
+that reached its bound on given clauses (`actN`) says so; else it says
+"some were left out" when one of the counters below is not zero. In
+`eres` and `unit`: `heavy` and `limited` count the clauses (facts in
+`unit`) that the weight bound and `lrs` dropped, `pruned` those that
+`keepN` deleted (`eres`), `large` the facts and rules too large
+(`unit`), `unsupported` the inferences that the set of support dropped
+(without a goal, every input), `unqueued` the clauses that no queue
+takes, `lemma_stops` the refutations dropped, and `large_inputs` the
+input clauses too large to start from. In instance generation, which
+says first if its equality facts are at their limit (300000): `heavy`
+counts the instances left out for a witness over the weight bound,
+`unqueued` the conflicts that no queue takes, `heavy facts`, `needy
+facts` and `refused facts` the equality facts left out (the last once
+at the limit), and `untraced clashes` the times a clash was left
+unused, its trace being too long.
 
 None of these limits bounds the memory: the terms of the store stay
-until the end. `--memory-limit MB` does, on the whole process: once its
-resident memory is over MB megabytes, the run ends with MemoryOut.
+until the end. `--memory-limit MB` is on the whole process. Each thread
+reads its resident memory after a step of its search, every 10 ms at
+most; once it is over MB megabytes, the run ends with MemoryOut, and
+`-v` prints the statistics of the strategy that read it. It is not read
+while the problem is read and clausified, inside a step, nor while a
+proof is made and checked, so the process can go a little over it. With
+`--processes`, each child has the limit and ends by itself; the parent
+kills a child still over it a second after it saw it so. The next
+strategies then run. If every strategy stops before the time limit and
+one of them ran out of memory, the run ends with MemoryOut; if the time
+runs out first, with Timeout.
 
 ## Hints
 

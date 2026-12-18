@@ -197,8 +197,9 @@ Strategies:
                         time, in turn as a schedule: a child that runs
                         out of memory does not end the others
       --memory-limit MB once the resident memory of the process is over
-                        MB megabytes, end with MemoryOut (-v: with the
-                        statistics of the strategy then running); with
+                        MB megabytes (read after the steps of the
+                        searches), end with MemoryOut (-v: with the
+                        statistics of the strategy that read it); with
                         --processes, each child has the limit, and one
                         still over it a little later is killed
 
