@@ -15,7 +15,7 @@
 
 use crate::clausify::Lit;
 use crate::store::{Store, SymId, SymKind, TermId, TermNode};
-use crate::under::LARGE;
+use crate::under::walk_above;
 use crate::unify::Unifier;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -168,7 +168,7 @@ impl Weigher {
     fn lit_walk(&mut self, st: &Store, u: &Unifier, l: Lit, b: u8) -> (u64, u32) {
         self.steps = 0;
         let r = self.lit(st, l, Some((u, b)));
-        if self.steps > LARGE {
+        if self.steps > walk_above() {
             return self.lit_shared(st, u, l, b);
         }
         r
@@ -214,7 +214,7 @@ impl Weigher {
             Some((u, b)) => {
                 // past `LARGE` steps, the walk is given up (`lit_walk`)
                 self.steps += 1;
-                if self.steps > LARGE {
+                if self.steps > walk_above() {
                     return (0, 0);
                 }
                 let (t, b) = u.deref(st, t, b);
@@ -323,6 +323,8 @@ impl Weigher {
 mod tests {
     use super::*;
     use crate::store::AtomId;
+    use crate::under::LARGE;
+    use crate::under::tests::WALK_ABOVE;
 
     /// `p(f(X, a), eps x. q(x, X))` and `~ q(a, Y)`.
     fn clause(st: &mut Store) -> Vec<Lit> {
@@ -453,6 +455,48 @@ mod tests {
         // p, ten epsilon symbols and Y, times ten; all but Y foreign
         assert_eq!(w.lit_walk(&st, &u, l, 0), ((2 * 30 + 10 * 5 * 30 + 3 * 10) * 10, 11));
         assert_eq!(w.far_under(&st, &u, l, 0), 11);
+    }
+
+    /// Walks given up after a few steps, as they are after `LARGE` steps
+    /// out of the tests, then walked again by `lit_shared`, give the
+    /// weight and the foreign symbols of the walk of the tree that is never
+    /// given up, on random literals under random unifiers.
+    #[test]
+    fn walks_given_up_weigh_as_trees() {
+        use crate::unify::tests::{next, pool};
+        let mut st = Store::new();
+        let pool = pool(&mut st, 0x853c49e6748fea9b, 2000);
+        let (p, q) = (st.sym("p", 2, true), st.sym("q", 1, true));
+        let goal_lit = (st.atom(q, vec![pool[3]]), true);
+        let goal = goal_symbols(&st, [&[goal_lit][..]]);
+        let ws = Weights { fw: 2, vw: 3, ew: 5, pm: 15, ml: 20, cm: 30, nwc: 10 };
+        let mut w = Weigher::new(ws, goal);
+        let mut seed = 0x2545f4914f6cdd1d;
+        let mut u = Unifier::new(4, 4);
+        let mut foreign = 0;
+        for case in 0..1000 {
+            u.reset(4, 4);
+            for _ in 0..1 + next(&mut seed, 4) {
+                let v = st.var(next(&mut seed, 4) as u32);
+                let t = pool[next(&mut seed, pool.len())];
+                let (bv, bt) = (next(&mut seed, 2) as u8, next(&mut seed, 2) as u8);
+                let m = u.mark();
+                if !u.unify(&st, v, bv, t, bt) {
+                    u.undo(m);
+                }
+            }
+            let args = vec![pool[next(&mut seed, pool.len())], pool[next(&mut seed, pool.len())]];
+            let l = (st.atom(p, args), case % 2 == 0);
+            let b = next(&mut seed, 2) as u8;
+            WALK_ABOVE.set(u32::MAX);
+            let tree = w.lit_walk(&st, &u, l, b);
+            WALK_ABOVE.set([0, 3, 30, 300][next(&mut seed, 4)]);
+            let given_up = w.lit_walk(&st, &u, l, b);
+            WALK_ABOVE.set(LARGE);
+            assert_eq!(tree, given_up, "{case}");
+            foreign += (tree.1 >= 2) as u32;
+        }
+        assert!(foreign >= 200, "{foreign} with foreign symbols");
     }
 
     #[test]

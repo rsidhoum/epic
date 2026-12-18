@@ -115,6 +115,20 @@ pub fn ground_hash(st: &Store, t: TermId, memo: &mut Vec<u64>) -> u64 {
     h
 }
 
+/// The steps after which a walk under a unifier (`canon_under`, and the
+/// weights of `crate::weights::Weigher`) is given up, to walk each shared
+/// subterm once instead.
+#[cfg(not(test))]
+pub(crate) fn walk_above() -> u32 {
+    LARGE
+}
+
+/// In the tests, `LARGE` unless a test sets another.
+#[cfg(test)]
+pub(crate) fn walk_above() -> u32 {
+    tests::WALK_ABOVE.get()
+}
+
 /// The weight of literal `a` of sign `s` (bank `b`) under the unifier (one
 /// for the predicate, and the weights of the arguments as the store weighs
 /// terms; anything above `limit` may be cut short), and a hash of it up to
@@ -146,7 +160,7 @@ pub fn canon_under(
     ) -> (u32, u64) {
         // past `LARGE` steps, the walk is given up
         *steps += 1;
-        if *steps > LARGE {
+        if *steps > walk_above() {
             return (0, 0);
         }
         let (t, b) = u.deref(st, t, b);
@@ -194,7 +208,7 @@ pub fn canon_under(
             break;
         }
     }
-    if steps > LARGE {
+    if steps > walk_above() {
         return canon_shared(st, u, a, s, b, limit, memo, vars);
     }
     (w, h)
@@ -307,6 +321,12 @@ pub fn resolve_atom(
 pub(crate) mod tests {
     use super::*;
     use crate::order::SATURATED;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The steps after which a walk under a unifier is given up.
+        pub(crate) static WALK_ABOVE: Cell<u32> = const { Cell::new(LARGE) };
+    }
 
     /// `n` random terms over f/2, g/1, h/3, a, b and the variables 0 to 3,
     /// each made of earlier ones: they share their subterms, and are often
@@ -420,6 +440,48 @@ pub(crate) mod tests {
             trees += (tree_size(&st, &[(x, s)]) < LARGE) as u32;
         }
         assert!(trees >= 500, "too few instances walked as trees: {trees}");
+    }
+
+    /// Walks given up after a few steps, as they are after `LARGE` steps
+    /// out of the tests, then walked again by `canon_shared`, give the
+    /// weight, the hash and the variables of the walk of the tree that is
+    /// never given up: on random literals under random unifiers and limits,
+    /// given up at the first step or later.
+    #[test]
+    fn walks_given_up_agree_with_trees() {
+        use crate::unify::tests::{next, pool};
+        let mut st = Store::new();
+        let pool = pool(&mut st, 0x853c49e6748fea9b, 2000);
+        let p = st.sym("p", 2, true);
+        let mut seed = 0x2545f4914f6cdd1d;
+        let (mut ghash, mut u) = (Vec::new(), Unifier::new(4, 4));
+        let (mut numbered, mut cut) = (0, 0);
+        for case in 0..1000 {
+            u.reset(4, 4);
+            for _ in 0..1 + next(&mut seed, 4) {
+                let v = st.var(next(&mut seed, 4) as u32);
+                let t = pool[next(&mut seed, pool.len())];
+                let (bv, bt) = (next(&mut seed, 2) as u8, next(&mut seed, 2) as u8);
+                let m = u.mark();
+                if !u.unify(&st, v, bv, t, bt) {
+                    u.undo(m);
+                }
+            }
+            let args = vec![pool[next(&mut seed, pool.len())], pool[next(&mut seed, pool.len())]];
+            let a = st.atom(p, args);
+            let (s, b) = (case % 2 == 0, next(&mut seed, 2) as u8);
+            let limit = [u32::MAX, 64, 16, 1000][case % 4];
+            let (mut tv, mut gv) = (Vec::new(), Vec::new());
+            WALK_ABOVE.set(u32::MAX);
+            let tree = canon_under(&st, &u, a, s, b, limit, &mut ghash, &mut tv);
+            WALK_ABOVE.set([0, 3, 30, 300][next(&mut seed, 4)]);
+            let given_up = canon_under(&st, &u, a, s, b, limit, &mut ghash, &mut gv);
+            WALK_ABOVE.set(LARGE);
+            assert_eq!((tree, &tv), (given_up, &gv), "{case}");
+            numbered += (tv.len() >= 2) as u32;
+            cut += (tree.0 > limit) as u32;
+        }
+        assert!(numbered >= 200 && cut >= 100, "{numbered} with variables, {cut} cut");
     }
 
     /// A literal whose instance is a tree of more than 2^40 symbols, but a
