@@ -15,7 +15,7 @@
 
 use crate::clausify::Lit;
 use crate::store::{Store, SymId, SymKind, TermId, TermNode};
-use crate::under::walk_above;
+use crate::under::{first_step, walk_above};
 use crate::unify::Unifier;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -163,10 +163,11 @@ impl Weigher {
     }
 
     /// `lit` under the unifier: walked as a tree, unless that takes more
-    /// than `LARGE` steps; then walked again by `lit_shared`, which gives
-    /// the same.
+    /// than `LARGE` steps (`EPS_WALK` with epsilon terms of the problem's
+    /// own, `under::first_step`); then walked again by `lit_shared`, which
+    /// gives the same.
     fn lit_walk(&mut self, st: &Store, u: &Unifier, l: Lit, b: u8) -> (u64, u32) {
-        self.steps = 0;
+        self.steps = first_step(st);
         let r = self.lit(st, l, Some((u, b)));
         if self.steps > walk_above() {
             return self.lit_shared(st, u, l, b);
@@ -458,9 +459,10 @@ mod tests {
     }
 
     /// Walks given up after a few steps, as they are after `LARGE` steps
-    /// out of the tests, then walked again by `lit_shared`, give the
-    /// weight and the foreign symbols of the walk of the tree that is never
-    /// given up, on random literals under random unifiers.
+    /// out of the tests (or `EPS_WALK` in a problem with epsilon terms of
+    /// its own), then walked again by `lit_shared`, give the weight and the
+    /// foreign symbols of the walk of the tree that is never given up, on
+    /// random literals under random unifiers.
     #[test]
     fn walks_given_up_weigh_as_trees() {
         use crate::unify::tests::{next, pool};
@@ -494,6 +496,10 @@ mod tests {
             let given_up = w.lit_walk(&st, &u, l, b);
             WALK_ABOVE.set(LARGE);
             assert_eq!(tree, given_up, "{case}");
+            st.per_occurrence = true;
+            let eps = w.lit_walk(&st, &u, l, b);
+            st.per_occurrence = false;
+            assert_eq!(tree, eps, "{case}");
             foreign += (tree.1 >= 2) as u32;
         }
         assert!(foreign >= 200, "{foreign} with foreign symbols");

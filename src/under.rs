@@ -210,12 +210,29 @@ pub(crate) fn walk_above() -> u32 {
     tests::WALK_ABOVE.get()
 }
 
+/// The steps after which a walk under a unifier is given up in a problem
+/// with epsilon terms of its own (`Store::per_occurrence`). There the
+/// instances of literals are often huge trees of a few distinct subterms,
+/// and a step of `unit` may weigh and hash tens of thousands of them: a
+/// tree walk of `LARGE` steps before each walk of the dag would cost far
+/// more than the walk of the dag.
+pub const EPS_WALK: u32 = 256;
+
+/// The step a walk under a unifier starts from: 0, or with epsilon terms
+/// of the problem's own `EPS_WALK` steps before `walk_above()`, so that it
+/// is given up after `EPS_WALK` steps. Both walks give the same, so this
+/// changes the speed only.
+pub(crate) fn first_step(st: &Store) -> u32 {
+    if st.per_occurrence { walk_above().saturating_sub(EPS_WALK) } else { 0 }
+}
+
 /// The weight of literal `a` of sign `s` (bank `b`) under the unifier (one
 /// for the predicate, and the weights of the arguments as the store weighs
 /// terms; anything above `limit` may be cut short), and a hash of it up to
 /// the names of its variables (numbered in order of occurrence): variants
 /// hash alike. The literal is walked as a tree; if that takes more than
-/// `LARGE` steps, it is walked again by `canon_shared`, which gives the
+/// `LARGE` steps (`EPS_WALK` with epsilon terms of the problem's own,
+/// `first_step`), it is walked again by `canon_shared`, which gives the
 /// same.
 #[allow(clippy::too_many_arguments)]
 pub fn canon_under(
@@ -278,7 +295,7 @@ pub fn canon_under(
         }
     }
     vars.clear();
-    let mut steps = 0;
+    let mut steps = first_step(st);
     let mut h = mix(7, (st.atoms[a as usize].pred as u64) << 1 | s as u64);
     let mut w = 1u32;
     for &t in st.atoms[a as usize].args.iter() {
@@ -527,7 +544,8 @@ pub(crate) mod tests {
     /// out of the tests, then walked again by `canon_shared`, give the
     /// weight, the hash and the variables of the walk of the tree that is
     /// never given up: on random literals under random unifiers and limits,
-    /// given up at the first step or later.
+    /// given up at the first step or later, or after `EPS_WALK` steps in a
+    /// problem with epsilon terms of its own.
     #[test]
     fn walks_given_up_agree_with_trees() {
         use crate::unify::tests::{next, pool};
@@ -536,7 +554,7 @@ pub(crate) mod tests {
         let p = st.sym("p", 2, true);
         let mut seed = 0x2545f4914f6cdd1d;
         let (mut ghash, mut u) = (Vec::new(), Unifier::new(4, 4));
-        let (mut numbered, mut cut) = (0, 0);
+        let (mut numbered, mut cut, mut long) = (0, 0, 0);
         for case in 0..1000 {
             u.reset(4, 4);
             for _ in 0..1 + next(&mut seed, 4) {
@@ -559,10 +577,22 @@ pub(crate) mod tests {
             let given_up = canon_under(&st, &u, a, s, b, limit, &mut ghash, &mut gv);
             WALK_ABOVE.set(LARGE);
             assert_eq!((tree, &tv), (given_up, &gv), "{case}");
+            st.per_occurrence = true;
+            let mut ev = Vec::new();
+            let eps = canon_under(&st, &u, a, s, b, limit, &mut ghash, &mut ev);
+            st.per_occurrence = false;
+            assert_eq!((tree, &tv), (eps, &ev), "{case}");
             numbered += (tv.len() >= 2) as u32;
             cut += (tree.0 > limit) as u32;
+            // an instance of more than `EPS_WALK` symbols: its walk is given up
+            let (mut names, mut memo) = (FxHashMap::default(), FxHashMap::default());
+            let x = resolve_atom(&mut st, &u, a, b, &mut names, &mut memo);
+            long += (limit == u32::MAX && tree_size(&st, &[(x, s)]) > EPS_WALK) as u32;
         }
-        assert!(numbered >= 200 && cut >= 100, "{numbered} with variables, {cut} cut");
+        assert!(
+            numbered >= 200 && cut >= 100 && long >= 50,
+            "{numbered} with variables, {cut} cut, {long} long"
+        );
     }
 
     /// A literal whose instance is a tree of more than 2^40 symbols, but a
