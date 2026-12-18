@@ -744,9 +744,13 @@ pub fn show_terms(st: &Store, terms: &[TermId]) -> (Vec<String>, Vec<String>) {
 /// Print clauses of the input formulas (`--print-clauses`) between the SZS
 /// output lines, each inferred from the formulas of its input with the
 /// status `esa`: read as Skolem functions, the epsilon symbols make the
-/// clauses as satisfiable as the formulas. The predicates `$defN` that
-/// name subformulas are renamed, as the epsilon symbols are. Comment lines
-/// say what the epsilon symbols stand for.
+/// clauses as satisfiable as the formulas. The clauses of the schema of
+/// an epsilon term of the problem (`crate::raw`) come from no formula:
+/// they are the choice axiom of the symbol of the term, and are printed
+/// as introduced. With them, and without equality, the clauses are
+/// unsatisfiable exactly when critical formulas refute the problem. The
+/// predicates `$defN` that name subformulas are renamed, as the epsilon
+/// symbols are. Comment lines say what the epsilon symbols stand for.
 pub fn print_clauses(st: &Store, problem: &Problem, clauses: &[(u32, InputClause)]) {
     let mut syms = symbol_names(st);
     let eps = fresh_prefix(&["eps", "epsilon", "sK_eps"], &syms);
@@ -774,12 +778,11 @@ pub fn print_clauses(st: &Store, problem: &Problem, clauses: &[(u32, InputClause
         let input = &problem.inputs[*i as usize];
         let role = if input.role == Role::Axiom { "plain" } else { "negated_conjecture" };
         let parents: Vec<&str> = input.sources.iter().map(|&s| problem.statements[s].name.as_str()).collect();
-        println!(
-            "cnf({cname}{},{role},({}),inference(clausify,[status(esa)],[{}])).",
-            k + 1,
-            lits.join(" | "),
-            parents.join(",")
-        );
+        let source = match input.critical {
+            Some(_) => "introduced(axiom_of_choice,[],[])".to_string(),
+            None => format!("inference(clausify,[status(esa)],[{}])", parents.join(",")),
+        };
+        println!("cnf({cname}{},{role},({}),{source}).", k + 1, lits.join(" | "));
     }
     for line in p.type_lines(u.types) {
         println!("{line}");

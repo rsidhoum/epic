@@ -605,8 +605,8 @@ epr.p                        Unsatisfiable        -v
 # proof prints them, then stop without a status (tests/output.rs)
 drinker.p                    <none>               --print-translation
 # --print-clauses: the clauses that eres starts from, then stop without a
-# status (tests/output.rs reads them back); not for a problem with
-# epsilon terms of its own
+# status (tests/output.rs reads them back); for a problem with epsilon
+# terms of its own, the clauses of their schemas too
 named-clauses.p              Theorem
 epr.p                        <none>               --print-clauses
 named-clauses.p              <none>               --print-clauses

@@ -166,8 +166,6 @@ fn schemas_of_epsilon_terms() {
         let out = run(&["--print-translation"], file);
         assert_eq!(out.lines().filter(|l| l.contains(",file(")).count(), leaves, "{out}");
         assert_eq!(out.lines().filter(|l| l.contains("inference(critical_instance,")).count(), 2, "{out}");
-        let out = run(&["--print-clauses"], file);
-        assert_eq!(out, "% --print-clauses: not for this problem (it has epsilon terms of its own)\n");
     }
     // no schema without epsilon terms in the input
     assert!(!run(&["-s", "eres", "-v"], "drinker.p").contains("schemas of epsilon terms"));
@@ -176,16 +174,27 @@ fn schemas_of_epsilon_terms() {
 /// --print-clauses prints the clauses that eres starts from, and stops;
 /// read back, they are refuted. Predicates that name subformulas are
 /// renamed (TPTP reserves `$`). A problem with epsilon terms of its own has
-/// no such clauses: it needs their critical formulas.
+/// the clauses of the schemas of these terms too, as choice axioms: read
+/// back, its epsilon terms are function terms, and the clauses are still
+/// refuted. Without schemas it has no such clauses.
 #[test]
 fn clauses() {
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    for (file, count) in [("epr.p", 6), ("named-clauses.p", 35)] {
+    let files = [
+        ("epr.p", 6, 0),
+        ("named-clauses.p", 35, 0),
+        ("eps-critical.p", 3, 1),
+        ("eps-parameter-nested.p", 6, 2),
+        ("eps-quantifier-body-iff.p", 9, 5),
+    ];
+    for (file, count, choice) in files {
         let out = run(&["--print-clauses"], file);
         let name = file.trim_end_matches(".p");
         assert!(out.starts_with(&format!("% SZS output start ListOfCNF for {name}\n")), "{out}");
         assert!(out.ends_with(&format!("% SZS output end ListOfCNF for {name}\n")), "{out}");
         assert_eq!(out.lines().filter(|l| l.starts_with("cnf(")).count(), count, "{out}");
+        let introduced = |l: &&str| l.ends_with(",introduced(axiom_of_choice,[],[])).");
+        assert_eq!(out.lines().filter(introduced).count(), choice, "{out}");
         assert!(!out.contains('$') && !out.contains("SZS status"), "{out}");
         let cnf = tmp.join(format!("clauses-{file}"));
         std::fs::write(&cnf, &out).unwrap();
@@ -198,8 +207,23 @@ fn clauses() {
         assert!(again.starts_with("% SZS status Unsatisfiable"), "{file}: {again}");
     }
     assert!(run(&["--print-clauses"], "named-clauses.p").contains(" | ~ def4(X0)),inference("));
-    let out = run(&["--print-clauses"], "eps-critical.p");
-    assert_eq!(out, "% --print-clauses: not for this problem (it has epsilon terms of its own)\n");
+    let out = run(&["--print-clauses"], "eps-parameter-nested.p");
+    assert!(out.contains("\n% eps1(X1) = @+[X0] : q(X0,X1)\n% eps2(X1) = @+[X0] : r(X0,X1)\n"), "{out}");
+    // too many epsilon terms for schemas: no schema at all, and no clauses
+    let many: String = (0..2001).map(|i| format!("fof(a{i}, axiom, p(@+[X] : q(X, c{i}))).\n")).collect();
+    let file = tmp.join("many-epsilon-terms.p");
+    std::fs::write(&file, many + "fof(g, conjecture, ? [X] : p(X)).\n").unwrap();
+    let epic = |options: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_epic")).args(options).arg(&file).output();
+        String::from_utf8_lossy(&out.expect("cannot run epic").stdout).into_owned()
+    };
+    let out = epic(&["-t", "20", "--no-proof", "-s", "eres", "-v"]);
+    assert!(out.contains("% SZS status Theorem for many-epsilon-terms\n"), "{out}");
+    assert!(out.contains("goals 1, schemas of epsilon terms too many\n"), "{out}");
+    assert_eq!(
+        epic(&["--print-clauses"]),
+        "% --print-clauses: not for this problem (its epsilon terms have no schemas)\n"
+    );
 }
 
 /// With several problems, each runs in a process of its own, in order,

@@ -163,18 +163,20 @@ fn prove(mut args: Args) -> ExitCode {
 
 /// Prints the clauses that eres starts from (`--print-clauses`), unless
 /// they leave out more than the equality axioms, which TPTP's equality
-/// makes true, or need the critical formulas of the input's own epsilon
-/// terms: they would then not be as satisfiable as the problem.
+/// makes true: they would then not be as satisfiable as the problem. For
+/// a problem with epsilon terms of its own they are the clauses of its
+/// formulas and of the schemas of these terms (`crate::raw`), which say
+/// what the terms are; without schemas the clauses would not say it.
 fn print_clauses(st: &mut Store, problem: &Problem) -> ExitCode {
     let refuse = |why: &str| {
         println!("% --print-clauses: not for this problem ({why})");
         ExitCode::from(1)
     };
-    if st.per_occurrence {
-        return refuse("it has epsilon terms of its own");
-    }
     if problem.sorts.is_some() {
         return refuse("it is higher-order");
+    }
+    if st.per_occurrence && problem.assumptions() == problem.inputs.len() {
+        return refuse("its epsilon terms have no schemas");
     }
     let Some(lifted) = problem.lift(st) else { return refuse("its formulas have no clausal form") };
     let using = problem.using(st, false, false, false, sine::Selection::default());
