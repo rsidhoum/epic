@@ -988,4 +988,197 @@ mod tests {
         // a tree made with `new()` keeps every list in it
         assert_eq!(DTree::new().large, u32::MAX);
     }
+
+    /// Queries that are chains far deeper than any test of a 2^40 term are
+    /// read without recursion: on a thread with a small stack, the readings
+    /// give the vectors that the flattenings give on a large one, and those
+    /// hold the stored lists that match with every variable occurrence
+    /// taken apart.
+    #[test]
+    fn deep_queries_are_read_on_a_small_stack() {
+        let mut st = Store::new();
+        let (f, g) = (st.sym("f", 2, false), st.sym("g", 1, false));
+        let (a0, b0) = (st.sym("a", 0, false), st.sym("b", 0, false));
+        let (a, b, x, y) = (st.app(a0, vec![]), st.app(b0, vec![]), st.var(0), st.var(1));
+        // g(g(..t..)) and f(f(..t.., b), b), k levels deep
+        let unary = |st: &mut Store, k: usize, t: TermId| (0..k).fold(t, |t, _| st.app(g, vec![t]));
+        let binary = |st: &mut Store, k: usize, t: TermId| (0..k).fold(t, |t, _| st.app(f, vec![t, b]));
+        let mut lists = Vec::new();
+        for k in [0, 1, 5, 1000, 9000] {
+            lists.push(vec![unary(&mut st, k, x), a]);
+            lists.push(vec![unary(&mut st, k, a), y]);
+            lists.push(vec![binary(&mut st, k, x), x]);
+            lists.push(vec![binary(&mut st, k, a), b]);
+        }
+        let fxy = st.app(f, vec![x, y]);
+        lists.push(vec![fxy, x]);
+        let mut queries = Vec::new();
+        for k in [3, 9000, 70_000, 150_000] {
+            let (u, v) = (unary(&mut st, k, a), unary(&mut st, k, x));
+            let (p, r) = (binary(&mut st, k, a), binary(&mut st, k, x));
+            queries.extend([vec![u, a], vec![v, y], vec![p, b], vec![r, x], vec![x, u], vec![y, p]]);
+        }
+        assert!(queries.iter().filter(|q| list_size(&st, q) > FLATTEN_AT_MOST).count() >= 12);
+        let (st, lists, queries) = (&st, &lists, &queries);
+        // the tree and the flattenings recurse as deep as the terms
+        let mut t = DTree::new();
+        let want = std::thread::scope(|s| {
+            let flattened = || {
+                for (i, l) in lists.iter().enumerate() {
+                    t.insert(st, l, i as u32);
+                }
+                let mut want = Vec::new();
+                for q in queries {
+                    let (mut gens, mut insts) = (Vec::new(), Vec::new());
+                    t.flatten(st, q);
+                    t.retrieve(&mut gens);
+                    t.retrieve_instances(st, &mut insts);
+                    for (i, l) in lists.iter().enumerate() {
+                        let fits =
+                            |p: &[TermId], q: &[TermId]| p.iter().zip(q).all(|(&p, &x)| linear(st, p, x));
+                        assert_eq!(gens.contains(&(i as u32)), fits(l, q));
+                        assert_eq!(insts.contains(&(i as u32)), fits(q, l));
+                    }
+                    want.push((gens, insts));
+                }
+                want
+            };
+            std::thread::Builder::new()
+                .stack_size(512 << 20)
+                .spawn_scoped(s, flattened)
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        let found: usize = want.iter().map(|(g, i)| g.len() + i.len()).sum();
+        assert!(found >= 80, "too few matches to test: {found}");
+        let got = std::thread::scope(|s| {
+            let read = || {
+                let mut got = Vec::new();
+                for q in queries {
+                    let (mut gens, mut insts) = (Vec::new(), Vec::new());
+                    t.retrieve_reading(st, q, &mut gens);
+                    t.instances_reading(st, q, &mut insts);
+                    if list_size(st, q) > FLATTEN_AT_MOST {
+                        let (mut g2, mut i2) = (Vec::new(), Vec::new());
+                        t.generalizations(st, q, &mut g2);
+                        t.instances(st, q, &mut i2);
+                        assert_eq!((&g2, &i2), (&gens, &insts));
+                    }
+                    got.push((gens, insts));
+                }
+                got
+            };
+            std::thread::Builder::new().stack_size(256 << 10).spawn_scoped(s, read).unwrap().join().unwrap()
+        });
+        assert_eq!(got, want);
+    }
+
+    /// On random lists of 0 to 3 terms with shared subterms, at every bound
+    /// from 0 to none: the readings give the vectors of the flattenings,
+    /// each item at most once, with every list that matches linearly; and a
+    /// tree `with_large(n)` gives those of `new()` without the lists beside
+    /// it, then the lists beside it whose roots fit, in the order of
+    /// insertion. A list is stored twice, under two items.
+    #[test]
+    fn side_lists_and_readings_agree_at_every_bound() {
+        let (mut beside, mut matches) = (0, 0);
+        for k in 1..=40u64 {
+            let mut st = Store::new();
+            let pool =
+                crate::under::tests::shared_terms(&mut st, k.wrapping_mul(0x9e3779b97f4a7c15), 200, 400);
+            let mut seed = k ^ 0xda942042e4dd58b5;
+            let mut next = move |m: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % m
+            };
+            let len = (k % 4) as usize;
+            // pool terms, and now and then a variable, also at the roots
+            let vars: Vec<TermId> = (0..4).map(|v| st.var(v)).collect();
+            let pick = |next: &mut dyn FnMut(u64) -> u64| -> Vec<TermId> {
+                let one = |next: &mut dyn FnMut(u64) -> u64| match next(6) {
+                    0 => vars[next(4) as usize],
+                    _ => pool[next(pool.len() as u64) as usize],
+                };
+                (0..len).map(|_| one(next)).collect()
+            };
+            let more = |st: &mut Store, l: &[TermId], next: &mut dyn FnMut(u64) -> u64| -> Vec<TermId> {
+                let one = |st: &mut Store, x: TermId, next: &mut dyn FnMut(u64) -> u64| match next(6) {
+                    0 => vars[next(4) as usize],
+                    _ => generalize(st, x, next),
+                };
+                l.iter().map(|&x| one(st, x, next)).collect()
+            };
+            let mut lists: Vec<Vec<TermId>> = Vec::new();
+            for _ in 0..120 {
+                let l = pick(&mut next);
+                let m = more(&mut st, &l, &mut next);
+                lists.extend([l, m]);
+            }
+            lists.push(lists[0].clone());
+            let mut queries = Vec::new();
+            for j in 0..150 {
+                let l = lists[next(lists.len() as u64) as usize].clone();
+                queries.push(match j % 3 {
+                    0 => l,
+                    1 => more(&mut st, &l, &mut next),
+                    _ => pick(&mut next),
+                });
+            }
+            let mut all = DTree::new();
+            let mut cut: Vec<(u32, DTree)> =
+                [0, 1, 3, 8, 20, 60, 150, u32::MAX].into_iter().map(|n| (n, DTree::with_large(n))).collect();
+            for (i, l) in lists.iter().enumerate() {
+                all.insert(&st, l, i as u32);
+                for (_, t) in &mut cut {
+                    t.insert(&st, l, i as u32);
+                }
+            }
+            let fits = |p: &[TermId], q: &[TermId]| p.iter().zip(q).all(|(&p, &x)| linear(&st, p, x));
+            for q in &queries {
+                for instances in [false, true] {
+                    let (mut flat, mut read) = (Vec::new(), Vec::new());
+                    all.flatten(&st, q);
+                    if instances {
+                        all.retrieve_instances(&st, &mut flat);
+                        all.instances_reading(&st, q, &mut read);
+                    } else {
+                        all.retrieve(&mut flat);
+                        all.retrieve_reading(&st, q, &mut read);
+                    }
+                    assert_eq!(flat, read);
+                    let mut once = flat.clone();
+                    once.sort();
+                    once.dedup();
+                    assert_eq!(once.len(), flat.len());
+                    for (i, l) in lists.iter().enumerate() {
+                        if if instances { fits(q, l) } else { fits(l, q) } {
+                            assert!(flat.contains(&(i as u32)));
+                            matches += 1;
+                        }
+                    }
+                    for (n, t) in &mut cut {
+                        let side = |i: u32| list_size(&st, &lists[i as usize]) > *n;
+                        let mut want: Vec<u32> = flat.iter().copied().filter(|&i| !side(i)).collect();
+                        let fit = |&i: &u32| side(i) && roots_fit(&st, &lists[i as usize], q, instances);
+                        want.extend((0..lists.len() as u32).filter(fit));
+                        beside += want.iter().filter(|&&i| side(i)).count();
+                        let mut got = Vec::new();
+                        if instances {
+                            t.instances(&st, q, &mut got);
+                        } else {
+                            t.generalizations(&st, q, &mut got);
+                        }
+                        assert_eq!(got, want, "bound {n}");
+                    }
+                }
+            }
+        }
+        assert!(
+            beside >= 1_000_000 && matches >= 500_000,
+            "too few to test: {beside} beside, {matches} matches"
+        );
+    }
 }
