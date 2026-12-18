@@ -1033,7 +1033,10 @@ impl Units {
         self.u.reset_banks(&[self.facts[g as usize].nvars as usize]);
         let (_, h) = canon_under(st, &self.u, a, v, 0, u32::MAX, &mut self.ghash, &mut self.hvars);
         self.seen.insert(h);
-        self.gens.entry((pred, v)).or_insert_with(PDTree::new).insert(st, &st.atoms[a as usize].args, g);
+        self.gens
+            .entry((pred, v))
+            .or_insert_with(|| PDTree::with_large(crate::under::index_large(st)))
+            .insert(st, &st.atoms[a as usize].args, g);
         if let Some([x, y]) = self.sides(st, a) {
             let swapped = [y, x];
             let fp = fingerprint::fingerprint(st, &swapped);

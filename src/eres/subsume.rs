@@ -53,14 +53,16 @@ impl Eres {
         if lits.len() == 1 {
             let (a, s) = lits[0];
             let info = &st.atoms[a as usize];
-            let tree = self.sub1.entry((info.pred, s)).or_insert_with(PDTree::new);
+            let tree = self
+                .sub1
+                .entry((info.pred, s))
+                .or_insert_with(|| PDTree::with_large(crate::under::index_large(st)));
             tree.insert(st, &info.args, id);
             if let Some([x, y]) = self.sides(st, a) {
-                self.sub1.entry((st.atoms[a as usize].pred, s)).or_insert_with(PDTree::new).insert(
-                    st,
-                    &[y, x],
-                    id,
-                );
+                self.sub1
+                    .entry((st.atoms[a as usize].pred, s))
+                    .or_insert_with(|| PDTree::with_large(crate::under::index_large(st)))
+                    .insert(st, &[y, x], id);
             }
         } else {
             let (mut x, mut y) = if lits.len() == 2 { (lits[0], lits[1]) } else { (by[0], by[1]) };
@@ -71,7 +73,10 @@ impl Eres {
             let mut args = Vec::new();
             pair_args(st, x.0, y.0, &mut args);
             let trees = if lits.len() == 2 { &mut self.sub2 } else { &mut self.subs };
-            trees.entry((kx.0, kx.1, ky.0, ky.1)).or_insert_with(PDTree::new).insert(st, &args, id);
+            trees
+                .entry((kx.0, kx.1, ky.0, ky.1))
+                .or_insert_with(|| PDTree::with_large(crate::under::index_large(st)))
+                .insert(st, &args, id);
         }
     }
 
