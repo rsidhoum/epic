@@ -715,7 +715,7 @@ impl<'a> InstGen<'a> {
         match answer {
             None => return Step::Done(Outcome::Timeout),
             Some(false) if self.r.well_sorted() => return Step::Done(Outcome::Proved),
-            Some(false) => return Step::Stopped,
+            Some(false) => return Step::Stopped("its refutation is not well sorted"),
             Some(true) => self.r.read_model(),
         }
         if self.select_literals() {
@@ -749,7 +749,18 @@ impl<'a> InstGen<'a> {
         } else {
             // no conflict left proves nothing: the weight bound and the
             // selection make this search incomplete
-            Step::Stopped
+            Step::Stopped(self.stopped())
+        }
+    }
+
+    /// Why a round that adds nothing stops the search, for -v.
+    fn stopped(&self) -> &'static str {
+        if self.eq.as_ref().is_some_and(Equality::full) {
+            "no new instance, fact or epsilon term, and the equality facts are at their limit"
+        } else if self.stats.heavy > 0 || self.eq.as_ref().is_some_and(|eq| eq.left_out() > 0) {
+            "no new instance, fact or epsilon term, but its limits left some out"
+        } else {
+            "no new instance, fact or epsilon term"
         }
     }
 
@@ -759,11 +770,15 @@ impl<'a> InstGen<'a> {
     /// SAT solver, where an atom outside it is false, then the one of the
     /// selected literals.
     fn check_model(&mut self) -> Step {
-        let Some(mut hu) = herbrand::universe(self.r.st, self.problem) else { return Step::Stopped };
+        let Some(mut hu) = herbrand::universe(self.r.st, self.problem) else {
+            return Step::Stopped("nothing new, and no model: the closed terms are too many");
+        };
         if hu.is_empty() {
             hu.push(self.r.bot);
         }
-        let Some(m) = herbrand::structure(&self.r, &hu) else { return Step::Stopped };
+        let Some(m) = herbrand::structure(&self.r, &hu) else {
+            return Step::Stopped("nothing new, and no model: a table is too large");
+        };
         let selected = self.selected_structure(&hu, &m);
         for m in std::iter::once(m).chain(selected) {
             self.stats.structures += 1;
@@ -772,7 +787,7 @@ impl<'a> InstGen<'a> {
                 return Step::Done(Outcome::Satisfiable);
             }
         }
-        Step::Stopped
+        Step::Stopped("nothing new, and no structure passes the check of a model")
     }
 
     /// The structure `m` where the predicates are those that the literals

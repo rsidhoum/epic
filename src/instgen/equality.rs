@@ -209,6 +209,16 @@ impl Equality {
         )
     }
 
+    /// Are the facts at their limit? No new one is then made.
+    pub(super) fn full(&self) -> bool {
+        self.facts.len() >= MAX_FACTS
+    }
+
+    /// The new facts left out by a limit.
+    pub(super) fn left_out(&self) -> usize {
+        self.heavy + self.needy + self.refused
+    }
+
     /// Is the literal a unit input formula?
     pub(super) fn is_unit(&self, l: Lit) -> bool {
         self.units.contains(&l)

@@ -1304,6 +1304,17 @@ impl Saturate for Eres {
     fn lambdas(&self) -> &[Lambda] {
         self.abstraction.as_ref().map_or(&[], |x| &x.lambdas)
     }
+
+    fn stopped(&self) -> &'static str {
+        let s = &self.stats;
+        if self.opts.act != 0 && s.given >= self.opts.act as usize {
+            "at its bound on the given clauses"
+        } else if s.large_inputs + s.heavy + s.limited + s.pruned + s.lemma_stops > 0 {
+            "no clause left to give, but its limits left some out"
+        } else {
+            "no clause left to give"
+        }
+    }
 }
 
 impl Eres {

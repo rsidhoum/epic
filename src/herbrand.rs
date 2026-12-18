@@ -127,10 +127,12 @@ impl<'a> Herbrand<'a> {
     /// answer, if its model passes the check.
     fn found(&mut self) -> Step {
         if model::applies(self.problem, self.r.st).is_err() {
-            return Step::Stopped;
+            return Step::Stopped("no refutation, and no model can be checked for this problem");
         }
         self.r.read_model();
-        let Some(m) = structure(&self.r, &self.hu) else { return Step::Stopped };
+        let Some(m) = structure(&self.r, &self.hu) else {
+            return Step::Stopped("no refutation, and no model: a table is too large");
+        };
         match model::check(self.r.st, self.problem, m) {
             Ok(checked) => {
                 self.model = Some(checked);
@@ -138,7 +140,7 @@ impl<'a> Herbrand<'a> {
             }
             Err(e) => {
                 eprintln!("% herbrand: {e}");
-                Step::Stopped
+                Step::Stopped("its model fails the check")
             }
         }
     }
@@ -191,7 +193,7 @@ impl<'a> Search<'a> for Herbrand<'a> {
             None => Step::Done(Outcome::Timeout),
             Some(false) => Step::Done(Outcome::Proved),
             // the budget is spent: no model, no refutation
-            Some(true) if full => Step::Stopped,
+            Some(true) if full => Step::Stopped("its budget of instances is spent"),
             Some(true) if self.next.0 < self.gamma.len() => Step::Continue,
             Some(true) => self.found(),
         }

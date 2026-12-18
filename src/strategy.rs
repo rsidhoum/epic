@@ -38,8 +38,9 @@ pub enum Outcome {
 pub enum Step {
     Continue,
     Done(Outcome),
-    /// This search can do nothing more, which proves nothing.
-    Stopped,
+    /// This search can do nothing more, which proves nothing: why, for
+    /// `--verbose`.
+    Stopped(&'static str),
 }
 
 /// A running search for a refutation.
@@ -410,6 +411,10 @@ pub trait Saturate {
     fn lambdas(&self) -> &[Lambda] {
         &[]
     }
+    /// Once it has come to `Saturated`: what is left, for `--verbose`.
+    fn stopped(&self) -> &'static str {
+        "nothing left to derive"
+    }
 }
 
 /// With deepening (`eres:deepen`, `unit:deepen`): from a procedure that
@@ -465,7 +470,10 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
         let (pairs, lemmas) = match self.procedure.saturate(self.r.st, self.r.config.until(SLICE)) {
             Status::Running => return Step::Continue,
             Status::Saturated if self.deepen() => return Step::Continue,
-            Status::Saturated => return Step::Stopped,
+            Status::Saturated if self.again.is_some() => {
+                return Step::Stopped("nothing left to derive, and no limit of deepening to raise");
+            }
+            Status::Saturated => return Step::Stopped(self.procedure.stopped()),
             Status::Refuted(pairs, lemmas) => (pairs, lemmas),
             Status::Check(pairs, conflicts) => {
                 self.define_lambdas();
@@ -493,7 +501,7 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
             None => Step::Done(Outcome::Timeout),
             Some(true) => {
                 eprintln!("% the critical formulas of a refutation are satisfiable (a bug)");
-                Step::Stopped
+                Step::Stopped("the critical formulas of a refutation are satisfiable (a bug)")
             }
         }
     }

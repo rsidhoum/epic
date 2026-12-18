@@ -336,7 +336,7 @@ impl<'a> Search<'a> for Fmb<'a> {
         let until = self.r.config.until(SLICE);
         if !self.grounded {
             if self.n > self.opts.max_size || self.bound.is_some_and(|b| self.n > b) {
-                return Step::Stopped;
+                return Step::Stopped("no model up to the largest size");
             }
             if self.next == (0, 0) {
                 // the size of the grounding, before anything is made: the
@@ -347,7 +347,7 @@ impl<'a> Search<'a> for Fmb<'a> {
                 let values =
                     self.funcs.iter().fold(0u64, |s, &(_, k)| s.saturating_add(n.saturating_pow(k + 1)));
                 if count.saturating_add(values) > self.opts.max_instances as u64 * 1000 {
-                    return Step::Stopped;
+                    return Step::Stopped("the grounding of the next size is too large");
                 }
                 self.stats.size = self.n;
             }
@@ -376,7 +376,7 @@ impl<'a> Search<'a> for Fmb<'a> {
                 }
                 Err(e) => {
                     eprintln!("% fmb: {e}");
-                    Step::Stopped
+                    Step::Stopped("its model fails the check")
                 }
             },
         }

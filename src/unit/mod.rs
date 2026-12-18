@@ -452,6 +452,17 @@ impl Saturate for Units {
         facts.filter(readable).map(|x| vec![(x.atom, x.val)]).collect()
     }
 
+    fn stopped(&self) -> &'static str {
+        let s = &self.stats;
+        if self.opts.act != 0 && s.given >= self.opts.act as usize {
+            "at its bound on the given facts"
+        } else if s.heavy + s.limited + s.unsupported + s.lemma_stops > 0 {
+            "no fact left to give, but its limits left some out"
+        } else {
+            "no fact left to give"
+        }
+    }
+
     fn deadline(&mut self, end: Option<Instant>) {
         if let Some(lrs) = &mut self.lrs {
             lrs.end = end;

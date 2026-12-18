@@ -132,7 +132,7 @@ impl<'r> Run<'r> {
             m.used += t0.elapsed().as_secs_f64() / share;
             match step {
                 Step::Continue if !self.over_memory(&self.args.strategies[m.number], &mut *m.search) => {}
-                Step::Continue | Step::Stopped => {
+                Step::Continue | Step::Stopped(_) => {
                     members.remove(i);
                 }
                 Step::Done(outcome) => {
@@ -204,7 +204,7 @@ impl<'r> Run<'r> {
             loop {
                 match search.step() {
                     Step::Continue if !self.over_memory(&strategy, &mut *search) => {}
-                    Step::Continue | Step::Stopped => {
+                    Step::Continue | Step::Stopped(_) => {
                         turns.stopped(number, false);
                         break;
                     }
