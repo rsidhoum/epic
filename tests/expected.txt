@@ -778,6 +778,12 @@ eps-equality-nested.p        Theorem              --strategies fifo
 eps-equality-nested.p        Theorem              --strategies cost
 eps-equality-nested.p        Theorem              --strategies eres
 eps-equality-nested.p        Theorem              --strategies unit
+# an equation between two epsilon terms in parentheses
+eps-equation.p               Theorem
+eps-equation.p               Theorem              --strategies fifo
+eps-equation.p               Theorem              --strategies cost
+eps-equation.p               Theorem              --strategies eres
+eps-equation.p               Theorem              --strategies unit
 # a block of alternating quantifiers in the body of an epsilon term: the
 # clauses of its schema are huge as trees; eres leaves them out (and no
 # longer writes out the literals of its resolvents to delete them)

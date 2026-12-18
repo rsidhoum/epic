@@ -287,9 +287,9 @@ impl<'a> Parser<'a> {
             let body = Box::new(self.unit()?);
             return Ok(if forall { PForm::Forall(vars, body) } else { PForm::Exists(vars, body) });
         }
-        if self.is("(") {
-            // a parenthesised formula, unless it turns out to be a
-            // parenthesised term starting an equation: not supported here
+        // a parenthesised formula; a parenthesised epsilon term is the left
+        // side of an equation
+        if self.is("(") && self.peek()? != Tok::Sym("@+") {
             self.bump()?;
             let f = self.formula()?;
             self.expect(")")?;
