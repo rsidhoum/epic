@@ -174,6 +174,15 @@ strategies then run. If every strategy stops before the time limit and
 one of them ran out of memory, the run ends with MemoryOut; if the time
 runs out first, with Timeout.
 
+The searches stop at 95% of the time limit, or at `--soft-time`, and a
+proof is made and checked until 95% of the limit. A refutation found
+just before then may not be checked in time: the run still ends with
+Theorem or Unsatisfiable, but `-v` says `checked no` instead of `checked
+yes(N)`, and the printed proof says that its refutation was not
+independently checked. Only the SAT solver of the search vouches for
+such a status. With `--no-proof` and without `-v`, nothing shows it; a
+`--soft-time` below the limit leaves the check its time.
+
 ## Hints
 
 `--hints FILE` reads formulas (FOF or CNF) that the search may aim at,
