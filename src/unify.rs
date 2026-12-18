@@ -3,6 +3,7 @@
 //! can be undone back to a mark, for backtracking.
 
 use crate::store::{Store, TermId, TermNode};
+use crate::under::LARGE;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Default)]
@@ -22,6 +23,9 @@ pub(crate) struct Unifier {
     /// and walking them as trees can take exponential time.
     unified: FxHashSet<(TermId, u8, TermId, u8)>,
     searched: FxHashSet<(TermId, u8)>,
+    /// The steps of the current `unify`, its occurs checks included: past
+    /// `LARGE`, every term is memoized (`memoizes`).
+    steps: u32,
     /// The last `unify` failed, and nothing was undone since: the pairs
     /// it put in `unified` may not be unified (debug builds only).
     #[cfg(debug_assertions)]
@@ -33,6 +37,18 @@ pub(crate) struct Unifier {
 
 /// Terms at least this large are memoized by the unifier.
 pub(crate) const MEMO_WEIGHT: u32 = 16;
+
+/// The steps of a unification after which every term is memoized.
+#[cfg(not(test))]
+fn memo_above() -> u32 {
+    LARGE
+}
+
+/// In the tests, `LARGE` unless a test sets another.
+#[cfg(test)]
+fn memo_above() -> u32 {
+    tests::MEMO_ABOVE.get()
+}
 
 impl Unifier {
     pub(crate) fn new(n0: usize, n1: usize) -> Self {
@@ -141,6 +157,7 @@ impl Unifier {
     }
 
     pub(crate) fn occurs_in(&mut self, st: &Store, v: u32, bv: u8, t: TermId, bt: u8) -> bool {
+        self.steps = self.steps.saturating_add(1);
         let (t, bt) = self.deref(st, t, bt);
         if st.is_ground(t) {
             return false;
@@ -171,6 +188,7 @@ impl Unifier {
     pub(crate) fn unify(&mut self, st: &Store, a: TermId, ba: u8, b: TermId, bb: u8) -> bool {
         #[cfg(debug_assertions)]
         assert!(!self.failed, "unify after a failed unify, with nothing undone");
+        self.steps = 0;
         let ok = self.unify_in(st, a, ba, b, bb);
         #[cfg(debug_assertions)]
         {
@@ -184,17 +202,24 @@ impl Unifier {
     /// that large as a tree. An epsilon term weighs one over its largest
     /// argument, so a nest of such terms over shared arguments weighs
     /// little but can be a huge tree. Without them, the terms memoized are
-    /// those that always were.
+    /// those that always were, until the unification has taken more than
+    /// `LARGE` steps: then every term is. Small terms bound to each other
+    /// make instances that are huge trees, as `X0 := h(X1, X1)`, ...,
+    /// `X39 := h(X40, X40)`. Memoizing more terms gives the same result and
+    /// the same bindings, as every pair met again was unified.
     fn memoizes(&self, st: &Store, t: TermId) -> bool {
         #[cfg(test)]
         if self.trees {
             return false;
         }
         let info = &st.terms[t as usize];
-        info.weight >= MEMO_WEIGHT || st.per_occurrence && info.size >= MEMO_WEIGHT
+        info.weight >= MEMO_WEIGHT
+            || st.per_occurrence && info.size >= MEMO_WEIGHT
+            || self.steps > memo_above()
     }
 
     fn unify_in(&mut self, st: &Store, a: TermId, ba: u8, b: TermId, bb: u8) -> bool {
+        self.steps = self.steps.saturating_add(1);
         let (a, ba) = self.deref(st, a, ba);
         let (b, bb) = self.deref(st, b, bb);
         if a == b && (ba == bb || st.is_ground(a)) {
@@ -305,6 +330,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::store::SymId;
     use crate::under::tests::shared_terms;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The steps of a unification after which every term is memoized.
+        pub(super) static MEMO_ABOVE: Cell<u32> = const { Cell::new(LARGE) };
+    }
 
     /// A random number below `m`.
     pub(crate) fn next(seed: &mut u64, m: usize) -> usize {
@@ -459,6 +490,101 @@ pub(crate) mod tests {
         assert!(u.unify(&st, z, 0, dx, 0));
         u.reset(3, 3);
         assert!(!u.unify(&st, x, 0, dx, 0));
+    }
+
+    /// Past a few steps every term is memoized, as past `LARGE` steps out
+    /// of the tests: on random shared terms under random bindings, with
+    /// and without epsilon terms of the input, the result, the trail and
+    /// the instances are those of the unifier that walks terms as trees.
+    #[test]
+    fn memo_past_large_steps_agrees_with_tree() {
+        let mut st = Store::new();
+        let pool = pool(&mut st, 0x6c8e9cf570932bd5, 20_000);
+        let mut seed = 0x2545f4914f6cdd1d;
+        let (mut unified, mut memoized) = (0, 0);
+        for per_occurrence in [false, true] {
+            st.per_occurrence = per_occurrence;
+            let mut us = [Unifier::new(4, 4), Unifier { trees: true, ..Unifier::new(4, 4) }];
+            for case in 0..1000 {
+                MEMO_ABOVE.set([0, 2, 20, 200][next(&mut seed, 4)]);
+                us.iter_mut().for_each(|u| u.reset(4, 4));
+                // bindings first, some within a bank, some to each other
+                for _ in 0..1 + next(&mut seed, 4) {
+                    let v = st.var(next(&mut seed, 4) as u32);
+                    let t = match next(&mut seed, 3) {
+                        0 => st.var(next(&mut seed, 4) as u32),
+                        _ => pool[next(&mut seed, pool.len())],
+                    };
+                    let (bv, bt) = (next(&mut seed, 2) as u8, next(&mut seed, 2) as u8);
+                    let m = us.each_ref().map(|u| u.mark());
+                    let r = [0, 1].map(|i| us[i].unify(&st, v, bv, t, bt));
+                    assert_eq!(r[0], r[1]);
+                    assert_eq!(us[0].trail, us[1].trail);
+                    if !r[0] {
+                        (0..2).for_each(|i| us[i].undo(m[i]));
+                    }
+                }
+                let s = pool[next(&mut seed, pool.len())];
+                let t = match case % 4 {
+                    0 => pool[next(&mut seed, pool.len())],
+                    1 => s,
+                    _ => instance(&mut st, s, &pool, &mut seed),
+                };
+                let (s, t) = if case % 8 < 4 { (s, t) } else { (t, s) };
+                let r = [0, 1].map(|i| us[i].unify(&st, s, 0, t, 1));
+                assert_eq!(r[0], r[1], "{} and {}", st.show_term(s), st.show_term(t));
+                assert_eq!(us[0].trail, us[1].trail);
+                memoized += us[0].unified.len();
+                if r[0] {
+                    unified += 1;
+                    let mut inst = [(0, 0); 2];
+                    for (i, u) in us.iter().enumerate() {
+                        let (mut names, mut memo) = (FxHashMap::default(), FxHashMap::default());
+                        let x = u.resolve_memo(&mut st, s, 0, &mut names, &mut memo);
+                        inst[i] = (x, u.resolve_memo(&mut st, t, 1, &mut names, &mut memo));
+                    }
+                    assert_eq!(inst[0], inst[1]);
+                }
+            }
+        }
+        MEMO_ABOVE.set(LARGE);
+        assert!(unified >= 500 && memoized >= 10_000, "too little tested: {unified} unified, {memoized}");
+    }
+
+    /// Small terms bound to each other, `X0 := h(X1, X1)`, ..., `X39 :=
+    /// h(X40, X40)`, make an instance of 2^40 leaves, without epsilon
+    /// terms: it is unified with another such instance, and searched by
+    /// the occurs check, at once.
+    #[test]
+    fn unifies_instances_of_small_terms_once() {
+        let mut st = Store::new();
+        let (h, a) = (st.sym("h", 2, false), st.sym("a", 0, false));
+        let a = st.app(a, vec![]);
+        // X0 .. X40 in bank 0, Y0 .. Y40 in bank 1, then W and V
+        let chain = |st: &mut Store, u: &mut Unifier, b: u8| {
+            for i in 0..40 {
+                let (x, y) = (st.var(i), st.var(i + 1));
+                let hyy = st.app(h, vec![y, y]);
+                assert!(u.unify(st, x, b, hyy, b));
+            }
+        };
+        let (x0, x40, w, v) = (st.var(0), st.var(40), st.var(41), st.var(42));
+        let mut u = Unifier::new(43, 43);
+        chain(&mut st, &mut u, 0);
+        chain(&mut st, &mut u, 1);
+        assert!(u.unify(&st, x40, 0, a, 0));
+        // Y40 := a, at the first leaf
+        let m = u.mark();
+        assert!(u.unify(&st, x0, 0, x0, 1));
+        assert_eq!(u.trail[m..], [(1, 40)]);
+        // W does not occur in the instance of X0, of bank 0: searched whole
+        assert!(u.unify(&st, w, 0, x0, 0));
+        // V := h(X0, V) of bank 1: found after the instance of X0
+        let hv = st.app(h, vec![x0, v]);
+        let m = u.mark();
+        assert!(!u.unify(&st, v, 1, hv, 1));
+        u.undo(m);
+        assert!(u.unify(&st, v, 1, hv, 0));
     }
 
     /// After a failure, `unify` must wait for an `undo` (or a reset).
