@@ -169,6 +169,24 @@ fn schemas_of_epsilon_terms() {
     }
     // no schema without epsilon terms in the input
     assert!(!run(&["-s", "eres", "-v"], "drinker.p").contains("schemas of epsilon terms"));
+    // Closed instances of a term do not count towards the most terms with
+    // a schema: 2001 of them, then eps-parameter.p, which needs the
+    // critical formula of an instance of the term under its quantifier.
+    let instances: String =
+        (0..2001).map(|i| format!("fof(a{i}, axiom, p(@+[Y] : r(Y, c{i}))).\n")).collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let rest = std::fs::read_to_string(root.join("eps-parameter.p")).unwrap();
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("eps-many-instances.p");
+    std::fs::write(&file, instances + &rest).unwrap();
+    for search in ["fifo", "eres"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_epic"))
+            .args(["-t", "20", "-v", "-s", search])
+            .arg(&file)
+            .output();
+        let out = String::from_utf8_lossy(&out.expect("cannot run epic").stdout).into_owned();
+        assert!(out.contains("\n% SZS status Unsatisfiable for eps-many-instances\n"), "{search}: {out}");
+        assert!(out.contains("goals 0, schemas of epsilon terms 1\n"), "{search}: {out}");
+    }
 }
 
 /// --print-clauses prints the clauses that eres starts from, and stops;

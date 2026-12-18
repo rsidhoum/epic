@@ -78,10 +78,11 @@
 //!
 //! The terms that get a schema are few in the problems met so far, the
 //! epsilon terms of the input and of their bodies up to instances. Should
-//! there be more than `MAX_TERMS`, the problem gets no schema at all and
-//! no type is marked as raw (`EpsType::raw`), so that the searches read
-//! it as they read a problem before there were schemas, and are not
-//! complete on it.
+//! there be more than `MAX_TERMS` (instances of another term do not
+//! count), or more than `MAX_MET` epsilon terms to read on the way, the
+//! problem gets no schema at all and no type is marked as raw
+//! (`EpsType::raw`), so that the searches read it as they read a problem
+//! before there were schemas, and are not complete on it.
 
 use crate::store::{FId, FNode, Store, TermId, TermNode};
 use crate::tptp::Statement;
@@ -104,9 +105,14 @@ pub struct Schema {
 /// quantifiers of the statements (`crate::translate`).
 const FIRST_VARIABLE: u32 = 1 << 28;
 
-/// The most terms that get a schema, before those that are instances of
-/// others are left out: each is compared with the others.
+/// The most terms that get a schema. A term that is an instance of
+/// another one gets none and does not count: a problem may have any
+/// number of closed instances of one term under a quantifier.
 const MAX_TERMS: usize = 2000;
+
+/// The most epsilon terms read while looking for those, instances
+/// included: a bound on the work.
+const MAX_MET: usize = 200_000;
 
 /// The schema of the term `p` (see the head of the module), whose
 /// variables are `1..=m`; those of the schema are numbered from `first`.
@@ -235,33 +241,35 @@ fn instance(st: &Store, p: TermId, t: TermId) -> bool {
 }
 
 /// The terms among `all` that get a schema (see the head of the module),
-/// each with its variables renamed `1..=m`; `all` are the epsilon terms of
-/// the statements, `raw` the raw types, to which those of the terms found
-/// are added. None if there are more than `most`.
+/// each with its variables renamed `1..=m`, in the order in which they
+/// are met; `all` are the epsilon terms of the statements, `raw` the raw
+/// types, to which those of the terms met are added. None if more than
+/// `most` terms would get one, or if more than `MAX_MET` terms are met.
 fn terms_with_schema(
     st: &mut Store,
     all: &[TermId],
     raw: &mut FxHashSet<u32>,
     most: usize,
 ) -> Option<Vec<TermId>> {
-    let mut found: Vec<TermId> = Vec::new();
+    // every term met, instances included: the bodies of all are read
+    let mut met: Vec<TermId> = Vec::new();
     let mut known = FxHashSet::default();
     loop {
         // a body may have made a type raw: look again at all the terms
-        let before = found.len();
+        let before = met.len();
         for &t in all {
             if raw.contains(&st.eps_type(t).expect("an epsilon term")) {
                 let p = renamed(st, t);
                 if known.insert(p) {
-                    found.push(p);
+                    met.push(p);
                 }
             }
         }
         let mut next = before;
-        while next < found.len() {
-            let p = found[next];
+        while next < met.len() {
+            let p = met[next];
             next += 1;
-            if found.len() > most {
+            if met.len() > MAX_MET {
                 return None;
             }
             let y = st.var(variables(st, p) + 1);
@@ -272,14 +280,50 @@ fn terms_with_schema(
                 raw.insert(st.eps_type(t).expect("an epsilon term"));
                 let q = renamed(st, t);
                 if known.insert(q) {
-                    found.push(q);
+                    met.push(q);
                 }
             }
         }
-        if found.len() == before {
-            return Some(found);
+        if met.len() == before {
+            break;
         }
     }
+    let general = most_general(st, &met, most)?;
+    Some(met.into_iter().filter(|t| general.contains(t)).collect())
+}
+
+/// The terms among `terms` (with their variables renamed `1..=m`, no two
+/// equal) that are instances of no other one; None if there are more than
+/// `most`.
+fn most_general(st: &Store, terms: &[TermId], most: usize) -> Option<FxHashSet<TermId>> {
+    // An instance of a term is larger as a tree, or as large with fewer
+    // variables: in this order it comes after the terms more general than
+    // it, and is compared with the terms kept so far, of its symbol only.
+    let key = |&t: &TermId| (st.terms[t as usize].size, u32::MAX - variables(st, t), t);
+    let mut order: Vec<TermId> = terms.to_vec();
+    order.sort_by_cached_key(key);
+    let head = |t: TermId| match &st.terms[t as usize].node {
+        TermNode::App(f, _) => *f,
+        TermNode::Var(_) => u32::MAX,
+    };
+    let mut kept: FxHashMap<u32, Vec<TermId>> = FxHashMap::default();
+    let mut count = 0;
+    for t in order {
+        let same = kept.entry(head(t)).or_default();
+        if same.iter().any(|&p| instance(st, p, t)) {
+            continue;
+        }
+        // (sizes saturate: a term may still come before a more general one)
+        let n = same.len();
+        same.retain(|&p| !instance(st, t, p));
+        count -= n - same.len();
+        same.push(t);
+        count += 1;
+        if count > most {
+            return None;
+        }
+    }
+    Some(kept.into_values().flatten().collect())
 }
 
 /// The schemas of the epsilon terms of `statements`, already translated
@@ -321,13 +365,9 @@ fn schemas_in(st: &mut Store, statements: &[Statement], most: usize) -> Result<O
     // type: that term and those quantifiers then get schemas in turn.
     loop {
         let Some(found) = terms_with_schema(st, &all, &mut raw, most) else { return Ok(None) };
-        let instance_of =
-            |st: &Store, t: TermId, terms: &[TermId]| terms.iter().any(|&p| p != t && instance(st, p, t));
-        let new: Vec<TermId> = found
-            .iter()
-            .copied()
-            .filter(|&t| !done.contains(&t) && !instance_of(st, t, &found) && !instance_of(st, t, &done))
-            .collect();
+        let instance_of = |st: &Store, t: TermId| done.iter().any(|&p| p != t && instance(st, p, t));
+        let new: Vec<TermId> =
+            found.iter().copied().filter(|&t| !done.contains(&t) && !instance_of(st, t)).collect();
         if new.is_empty() {
             raw.into_iter().for_each(|k| st.types[k as usize].raw = true);
             return Ok(Some(out));
@@ -520,6 +560,34 @@ mod tests {
         assert!(st.types.iter().any(|t| t.written) && st.types.iter().all(|t| !t.raw));
         assert_eq!(schemas_of(&mut st, &axioms, 2).unwrap().len(), 2);
         assert_eq!(st.types.iter().filter(|t| t.raw).count(), 2);
+    }
+
+    #[test]
+    fn instances_do_not_count() {
+        // closed instances of the term under the quantifier, met before it:
+        // only that term gets a schema
+        let axioms = statements(&["p(@+[X] : q(X, a))", "p(@+[X] : q(X, b))", "! [Z] : p(@+[X] : q(X, Z))"]);
+        let mut st = Store::new();
+        translate::translate(&mut st, &axioms, None).unwrap();
+        let schemas = schemas_of(&mut st, &axioms, 1).unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(st.types.iter().filter(|t| t.raw).count(), 1);
+        // the terms that are instances of no other, whatever their order
+        let mut st = Store::new();
+        let (g, h, f) = (st.sym("g", 2, false), st.sym("h", 1, false), st.sym("f", 1, false));
+        let (x, y) = (st.var(1), st.var(2));
+        // as trees, d(x) has more nodes than a size can count
+        let deep = |st: &mut Store, x: TermId| (0..33).fold(x, |d, _| st.app(g, vec![d, d]));
+        let fx = st.app(f, vec![x]);
+        let dfx = deep(&mut st, fx);
+        let dx = deep(&mut st, x);
+        let (hdfx, hdx) = (st.app(h, vec![dfx]), st.app(h, vec![dx]));
+        assert_eq!(st.terms[hdfx as usize].size, st.terms[hdx as usize].size);
+        let fy = st.app(f, vec![y]);
+        let hfy = st.app(h, vec![fy]);
+        let general = most_general(&st, &[hdfx, hdx, fx], 2).unwrap();
+        assert_eq!(general, [hdx, fx].into_iter().collect());
+        assert!(most_general(&st, &[hdfx, hdx, fx, hfy], 2).is_none());
     }
 
     #[test]

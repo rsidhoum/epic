@@ -119,5 +119,8 @@ cnf(c4,plain,(~ r(X0,X1) | r(eps0(X1),X1)),introduced(axiom_of_choice,[],[])).
   would get a schema gets none (`-v`: `schemas of epsilon terms too
   many`), and the searches read it as they did before there were
   schemas: they may miss a refutation that needs a critical formula as
-  the one of `E(a)` above.
+  the one of `E(a)` above. A term that is an instance of another one
+  does not count: any number of terms `E(c1)`, `E(c2)`, ... and `E(Z)`
+  under a quantifier make one schema. A problem with more than 200000
+  epsilon terms to read on the way gets none either.
 - **Higher-order problems** (`thf`) get no schemas.
