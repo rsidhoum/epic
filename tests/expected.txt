@@ -696,6 +696,8 @@ drinker.p                    Theorem              --proof-graph
 # a step lists the formulas it uses and no other (tests/output.rs)
 parents.p                    Theorem              --strategies eres
 vacuous.p                    Theorem              --strategies eres
+# the names of a proof are unique, even when those of the problem are not
+duplicate-names.p            Theorem
 # -v: the figures of the proof after the statistics (tests/output.rs)
 epr.p                        Unsatisfiable        -v
 # --print-translation: the formulas and their epsilon translation, as a

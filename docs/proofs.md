@@ -13,6 +13,11 @@ another prover.
 - **The formulas of the problem** that the refutation uses, with their
   role and the source `file('FILE',NAME)`. The conjectures are negated
   together, by `inference(negate_conjecture,[status(cth)],[...])`.
+  The names of a proof are unique. A formula of the problem keeps its
+  name, and the other records are numbered (`f1`, `f2`, ..., with a
+  prefix that no name of the problem has followed by digits). A formula
+  whose name an earlier one has is numbered as well, and its source still
+  names it (`examples/duplicate-names.p`).
 - **Choice axioms.** An epsilon symbol `epsK` that a step relies on comes
   from a tautology, `introduced(tautology,[],[])`:
   `! [X1..Xn] : ? [Y] : ((? [X0] : A) => A[X0 := Y])`. Its

@@ -10,7 +10,8 @@ formulas from the problem's formulas to `$false`:
 - structure: names are unique, parents come first, every formula is used
   on the way to the last one, which is `$false`;
 - a leaf `file(F, N)` must be the formula N of F (checked both ways by the
-  prover, as far as roles allow);
+  prover, as far as roles allow; when F has several formulas named N, it
+  must follow from them, or for a conjecture imply one of them);
 - a step of status `thm` must follow from its parents, and one of status
   `cth` must contradict them (checked by the prover);
 - `introduced(tautology)` must be valid (checked by the prover);
@@ -133,8 +134,9 @@ def unquote(s):
 
 
 def load_problem(path):
-    """name -> (lang, role, formula, file) of every formula of the problem,
-    following includes, and the text of every file read."""
+    """name -> [(lang, role, formula, file)] of the formulas of the problem,
+    following includes (a name may have several), and the text of every
+    file read."""
     forms, texts, seen = {}, [], set()
 
     def resolve(frm, inc):
@@ -169,7 +171,7 @@ def load_problem(path):
                 continue
             r = parse_record(s)
             if r and (select is None or r[1] in select):
-                forms.setdefault(r[1], (r[0], r[2], r[3], p))
+                forms.setdefault(r[1], []).append((r[0], r[2], r[3], p))
 
     load(path)
     return forms, texts
@@ -309,7 +311,14 @@ def check(proof_text, problem, prover, jobs, minimal, verbose, structure=False):
             if oname not in forms:
                 errors.append(f"{name}: no formula {oname} in the problem")
                 continue
-            olang, orole, oform, ofile = forms[oname]
+            # the formulas of that name with the role, file and language of
+            # the leaf; their first one in the messages when there is none
+            cands = [
+                c
+                for c in forms[oname]
+                if c[1] == role and os.path.basename(c[3]) == os.path.basename(fname) and c[0] == lang
+            ]
+            olang, orole, oform, ofile = (cands or forms[oname])[0]
             if orole != role:
                 errors.append(f"{name}: role {role}, but {orole} in the problem")
             if os.path.basename(fname) != os.path.basename(ofile):
@@ -317,9 +326,11 @@ def check(proof_text, problem, prover, jobs, minimal, verbose, structure=False):
             if olang != lang:
                 errors.append(f"{name}: {lang}, but {olang} in the problem")
             if role == "conjecture":
-                tasks.append((f"{name}: leaf implies the problem's conjecture", [(lang, form)], oform))
+                goal = " | ".join(f"({c[2]})" for c in cands) if len(cands) > 1 else oform
+                tasks.append((f"{name}: leaf implies the problem's conjecture", [(lang, form)], goal))
             else:
-                tasks.append((f"{name}: leaf follows from the problem's formula", [(olang, oform)], closed(lang, form)))
+                axioms = [(c[0], c[2]) for c in cands] or [(olang, oform)]
+                tasks.append((f"{name}: leaf follows from the problem's formula", axioms, closed(lang, form)))
             continue
         if kind == "introduced" and rule == "tautology":
             tasks.append((f"{name}: tautology", [], form))

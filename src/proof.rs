@@ -1375,16 +1375,19 @@ impl<'a> Printer<'a> {
 
     /// The names of the records in `order`: their own for the formulas of
     /// the problem, the others numbered with a prefix that none of those
-    /// uses.
+    /// uses. A formula of the problem whose name an earlier one has is
+    /// numbered as well (its source `file(..)` keeps its name): the names of
+    /// a derivation are unique.
     fn record_names(&self, stmts: &[Statement], order: &[usize]) -> Vec<String> {
         let taken: FxHashSet<&str> = stmts.iter().map(|s| s.name.as_str()).collect();
         let rname = fresh_prefix(&["f", "e", "epic"], &taken);
         let mut names: Vec<String> = vec![String::new(); self.recs.len()];
+        let mut used: FxHashSet<&str> = FxHashSet::default();
         let mut count = 0;
         for &r in order {
             names[r] = match &self.recs[r].name {
-                Some(s) => s.clone(),
-                None => {
+                Some(s) if used.insert(s.as_str()) => s.clone(),
+                _ => {
                     count += 1;
                     format!("{}{}", rname, count)
                 }

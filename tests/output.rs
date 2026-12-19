@@ -219,6 +219,31 @@ fn parents() {
     assert_eq!(a1.map(|r| r.parents.clone()), Some(vec!["a1".to_string()]), "{out}");
 }
 
+/// The names of a proof are unique, even when those of the problem are
+/// not: in duplicate-names.p, two formulas are named `a`. The first keeps
+/// its name, the second is numbered as the other records are, and the
+/// source of each says which formula of the file it is. The step that uses
+/// the second cites it by its new name.
+#[test]
+fn unique_names() {
+    let out = run(&["-s", "eres"], "duplicate-names.p");
+    let recs = records(&out);
+    let mut names: Vec<&str> = recs.iter().map(|r| r.name.as_str()).collect();
+    names.sort_unstable();
+    let count = names.len();
+    names.dedup();
+    assert_eq!(names.len(), count, "{out}");
+    let leaves: Vec<&Record> =
+        recs.iter().filter(|r| r.source.starts_with("file(") && r.role == "axiom").collect();
+    assert_eq!(leaves.len(), 2, "{out}");
+    assert!(leaves.iter().all(|r| r.source.ends_with(",a)")), "{out}");
+    assert_eq!(leaves[0].name, "a", "{out}");
+    let second = &leaves[1].name;
+    assert!(second.starts_with('f') && second[1..].bytes().all(|b| b.is_ascii_digit()), "{out}");
+    let rule = recs.iter().find(|r| r.formula == "(p(eps0) => q(eps0))").expect(&out);
+    assert_eq!(rule.parents, [second.clone()], "{out}");
+}
+
 /// With -v, the figures of the proof follow the statistics of the search.
 #[test]
 fn proof_line() {
