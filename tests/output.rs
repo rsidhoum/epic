@@ -2,7 +2,8 @@
 //! existential conjectures, the names of terms in a proof, the proof as a
 //! graph, the figures of the proof; and what it prints instead of
 //! searching: the translation, the clauses, the strategies with their
-//! times; what it prints for several problems; and its help.
+//! times; what it prints for several problems; and its help, and what it
+//! prints for a bad command line.
 
 use std::path::Path;
 use std::process::Command;
@@ -600,4 +601,21 @@ fn help() {
     }
     assert!(out.starts_with("usage: epic [options] FILE...\n"), "{out}");
     assert!(out.ends_with("Online: https://github.com/rsidhoum/epic/tree/main/docs\n"), "{out}");
+}
+
+/// A bad command line prints what is wrong and where the help is, on
+/// stderr, nothing on stdout, and ends with code 2.
+#[test]
+fn bad_command_line() {
+    let cases = [
+        (&[][..], "no file"),
+        (&["--bogus", "x.p"], "unknown option --bogus"),
+        (&["-t", "soon", "x.p"], "-t: bad value soon"),
+        (&["x.p", "-t"], "-t needs a value"),
+        (&["-s", "eres:bogus", "x.p"], "unknown strategy eres:bogus"),
+    ];
+    for (args, message) in cases {
+        let want = (Some(2), String::new(), format!("epic: {message}\ntry epic --help\n"));
+        assert_eq!(bare(args), want, "{args:?}");
+    }
 }

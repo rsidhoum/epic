@@ -176,4 +176,10 @@ These are the defaults of `fifo` and `cost`.
 An unknown option, a missing or bad value, an unknown strategy, no
 problem, a file of `--list` that cannot be read, or a file of
 `--schedule` that cannot be read or has a bad line: εpic prints what is
-wrong on stderr, and ends with exit code 2.
+wrong and where the help is, on stderr, and ends with exit code 2.
+
+```
+$ epic --bogus examples/drinker.p
+epic: unknown option --bogus
+try epic --help
+```

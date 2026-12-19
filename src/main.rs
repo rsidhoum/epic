@@ -76,7 +76,7 @@ fn main() -> ExitCode {
             .join()
             .unwrap_or(ExitCode::from(101)),
         Err(message) => {
-            eprintln!("epic: {message}\n\n{}", cli::HELP);
+            eprintln!("epic: {message}\ntry epic --help");
             ExitCode::from(2)
         }
     }
