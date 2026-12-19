@@ -29,7 +29,7 @@ target/release/epic [options] FILE...
 | `-s LIST` | the strategies to run side by side |
 | `--tptp-root DIR` | where `include` files are looked up (also `$TPTP`) |
 | `--no-proof` | do not print the proof |
-| `-h`, `--help` | list all the options |
+| `-h`, `--help` | the options that most runs need |
 
 ## Documentation
 

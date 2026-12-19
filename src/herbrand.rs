@@ -49,15 +49,6 @@ use crate::tptp;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Instant;
 
-pub const SETTINGS: &str = "\
-herbrand:iN at most N thousand critical formulas
-            (200)
-herbrand:sorts
-            infer sorts (a variable has the sort of
-            the places it fills); a quantifier takes
-            only the closed terms of its sort
-";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// The most critical formulas, in thousands.

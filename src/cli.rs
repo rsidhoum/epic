@@ -1,219 +1,37 @@
 //! The command line.
 
 use crate::strategy::Strategy;
-use crate::{eres, fmb, herbrand, instgen, schedule, unit};
+use crate::{instgen, schedule};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-const USAGE: &str = "\
+/// What `--help` prints: what most runs need, on one 80x24 screen with
+/// the command above it and the prompt below; docs/usage.md and
+/// docs/strategies.md have the rest. tests/output.rs checks its size, and
+/// `crate::documented` that the options, strategies and pages it names
+/// exist.
+pub const HELP: &str = "\
 usage: epic [options] FILE...
 
 FILE is a TPTP problem: FOF or CNF, which may have epsilon terms @+[X] : F,
-or THF without type variables. With several problems, each runs in a
-process of its own with the same options (the time limit is that of each
-problem), one after the other, and a last line counts their statuses.
+or THF without type variables. Several problems run one after the other.
 
-  -t, --time SECONDS    time limit (default 300; 0: none)
-      --list FILE       also run the problems of FILE, one path per line
-                        (lines that start with # are comments)
-      --soft-time SECONDS
-                        the searches stop then (default: at 95% of the
-                        time limit), so that the check and the printing
-                        of a proof found late end before the limit; the
-                        check itself stops at 95% of it
-      --tptp-root DIR   where include() files are looked up (also $TPTP)
-      --no-proof        do not print the proof or the model
-      --no-certify      do not check the proof
-      --proof-graph     after the proof, print it also as a graph in the
-                        DOT language: a node for each formula, an edge
-                        from each of its parents
-      --answers         print the values of the variables of an
-                        existential conjecture that a proof gives, checked
-                        by reverse unit propagation; also read a statement
-                        of role question as such a conjecture (else it is
-                        not supported)
-      --cax             say ContradictoryAxioms, not Theorem, when the
-                        checked proof does not use the conjecture: the
-                        axioms alone are contradictory (looked for first,
-                        for at most a second)
-  -v, --verbose         print statistics, and first the features of the
-                        problem and its class; if every strategy stops
-                        without an answer, why each one stopped
-      --trace           print every critical formula as it is added (stderr)
-      --print-tptp      print the problem, includes expanded, and stop
-      --print-translation
-                        print the epsilon translation of the problem, as
-                        a proof would (the formulas, the choice axioms,
-                        the translation of each), and stop
-      --print-clauses   print the clauses that eres starts from, with
-                        epsilon terms as Skolem terms, and stop
-      --print-strategies
-                        print the strategies that a run would use on the
-                        problem, one per line, their settings in a fixed
-                        order (as -s reads them), and stop
-      --shuffle SEED    put the formulas, and the operands of &, | and <=> in
-                        them, in an order drawn from SEED
-      --hints FILE      formulas (fof or cnf) that the search may aim at, never
-                        inputs: see the class hint of eres:q=
-      --save-hints FILE with a proof by eres or unit, write the clauses it
-                        derived (without epsilon terms) to FILE, as hints
-                        for a later run
-  -h, --help            print this
-  -V, --version         print the version
+  -t, --time SECONDS     time limit of each problem (default 300; 0: none)
+  -s, --strategies LIST  run these side by side, as eres,unit:neg:w48; the
+                         searches are fifo, cost, unit, eres, herbrand, fmb
+                         (default: the schedule for the class of the problem)
+      --list FILE        also run the problems of FILE, one path per line
+      --tptp-root DIR    where include() files are looked up (also $TPTP)
+      --no-proof         do not print the proof or the model
+  -v, --verbose          also print the class of the problem and statistics
+  -h, --help             print this help
+  -V, --version          print the version
 
-Strategies:
-  -s, --strategies LIST run these side by side; names separated by commas:
-                          fifo, cost  instance generation, literals expanded
-                                      in order, or cheapest first
-                          unit        unit-resulting epsilon resolution
-                          eres        epsilon resolution
-                          herbrand    function-free problems: every
-                                      critical formula over the
-                                      constants; a model if none
-                                      refutes
-                          fmb         finite models, size by size
-                        with settings, as unit:neg:w48 or eres:nosel:
-{settings}                          NAME:sine   keep only the axioms reached from
-                                      the conjecture through rare
-                                      symbols (SInE)
-                          NAME:sineN  the same; a symbol at most N/10
-                                      times as common as the rarest of
-                                      an axiom reaches it (sine15)
-                          NAME:sdN    the same, in at most N rounds
-                          NAME:sgN    the same; a symbol in at most N
-                                      axioms reaches all of them
-                          NAME:gtg    without a conjecture, take for the
-                                      goal the last formula and those
-                                      with a function symbol found in
-                                      no other formula
-                          NAME:gtgpN  the same, the last N formulas
-                          NAME:gtgsN  the same, those with a function
-                                      symbol in at most N formulas
-                          NAME:updr   leave out the definitions of
-                                      predicates used nowhere else
-                          NAME:simp   drop $true, $false and double negations,
-                                      merge nested & and |, outside the operands
-                                      of <=>, before the search
-                          NAME:ms     move quantifiers inward
-                                      (miniscoping) before the search
-                          NAME:defimp keep p => F or F => p of a
-                                      definition p <=> F where p is used
-                                      in one polarity only
-                          NAME:nodw   every symbol weighs 1 in the order
-                                      on terms, also one that an input
-                                      equation defines, which then is
-                                      not rewritten away
-                          NAME:kw=arity2
-                                      in the order on terms, a symbol
-                                      weighs 1 + its arity squared;
-                                      kw=rare: rare symbols weigh more,
-                                      1 + log2 of the most occurrences
-                                      of a symbol in the inputs - log2
-                                      of its own; kw=common: frequent
-                                      ones weigh more, 1 + log2 of its
-                                      own
-                          NAME:kwcN   constants weigh N in the order
-                                      (1 <= N <= 65536)
-                          NAME:kweN   epsilon symbols weigh N in the
-                                      order (1 <= N <= 65536)
-                          NAME:prec=BASE
-                                      the precedence of the order on
-                                      terms: arity (the default: by
-                                      arity, then in order of
-                                      occurrence), revarity, rare (the
-                                      rarer the greater, by
-                                      occurrences in the inputs),
-                                      common, occ (in order of
-                                      occurrence), revocc; then +CLASS
-                                      puts a class above the others,
-                                      -CLASS below, the first move
-                                      first: goal (the symbols of the
-                                      goal), eps (epsilon symbols),
-                                      const (constants), as in
-                                      prec=rare+goal-eps
-                          NAME:lpo    the lexicographic path order on
-                                      terms, with the precedence of
-                                      prec=, instead of the
-                                      Knuth-Bendix order: the weights
-                                      then play no part
-                          NAME:ord=auto
-                                      the weights and the precedence
-                                      that kw= and prec= do not set
-                                      are chosen from the class of
-                                      the problem (-v prints them), as
-                                      E's automatic orders: for unit
-                                      equality (class FU?P with a
-                                      unit goal or none) kw=rare and
-                                      prec=rare; for the other
-                                      first-order problems with
-                                      equality and functions
-                                      (F??[SP]F) kw=rare; else the
-                                      default
-                        in higher-order problems also:
-                          NAME:lam    try lambda terms of common shapes
-                          NAME:noext  no extensionality
-                          eres:pattern
-                                      make lambda terms that unify
-                        by default, those of the schedule for the class of
-                        the problem (`default` in a list stands for them):
-                          fifo,cost,eres,eres:nosel,unit:w32:r8,unit:neg,
-                          unit:r16,unit:v5
-                        for problems with equality (classes ???S* ???P*):
-                          fifo,cost,eres,eres:nosel,eres:head:depth:a7,
-                          unit:r16,cost:axioms,unit:neg:axioms
-                        and for higher-order problems (class H*):
-                          cost,fifo:lam,fifo:noext,eres,eres:lam:pattern,
-                          eres:lam:noext,unit:w32:r8,unit:neg
-                        `models` in a list stands for the searches for
-                        finite models: fmb,herbrand (with equality: fmb;
-                        none for higher-order problems)
-      --schedule FILE   rules of FILE before those above, one per line:
-                          CLASS-PATTERN: STRATEGY,STRATEGY,...
-                        the first rule whose pattern matches the class of
-                        the problem gives its strategies; in a pattern ?
-                        stands for any letter, * for any letters; lines
-                        that start with # or % are comments. The class
-                        (printed by -v) has seven letters: F first-order,
-                        H higher-order; axiom clauses U unit, H Horn, G
-                        general; goal clauses U, H, G, or N for none;
-                        equality N none, S some, P pure; E no function
-                        but constants after Skolemization, F functions;
-                        goal clauses G ground, N not; size by atoms S
-                        under 100, M under 1000, L more
-      --cores N         threads; strategy k runs on thread k mod N (default:
-                        one per strategy, at most the cores available)
-      --shares LIST     relative time of each strategy on a shared thread
-      NAME@SECONDS      in a list (as eres:sos@0.5): the strategy stops
-                        after that time. A list with times is a schedule:
-                        each thread runs one strategy at a time and takes
-                        the next one of the list when its own stops (one
-                        without a time runs until the end); --shares is
-                        then not used
-      --repeat          once every strategy of a schedule has stopped,
-                        run again those that used all their time, with
-                        twice the time of the round before
-      --time-scale F    multiply the time of every NAME@SECONDS by F; a
-                        schedule made for N threads takes as long on C
-                        threads with F = C/N
-      --processes       run each strategy in a child process of its own
-                        (epic with -s and -t), at most --cores at a
-                        time, in turn as a schedule: a child that runs
-                        out of memory does not end the others
-      --memory-limit MB once the resident memory of the process is over
-                        MB megabytes (read after the steps of the
-                        searches), end with MemoryOut (-v: with the
-                        statistics of the strategy that read it); with
-                        --processes, each child has the limit, and one
-                        still over it a little later is killed
-
-Instance generation:
-      --batch N         most instances added per round (2048), unless the
-                        strategy sets it (fifo:batchN)
-      --max-weight N    heaviest witness (400), unless the strategy sets
-                        it (fifo:wN)
-      --age-ratio N     cheapest conflicts taken per oldest one (1),
-                        unless the strategy sets it (fifo:rN)
+Every option, status and exit code: docs/usage.md
+Every strategy and setting: docs/strategies.md
+More: docs/search.md, sat.md, equality.md, proofs.md, epsilon-terms.md
+Online: https://github.com/rsidhoum/epic/tree/main/docs
 ";
 
 pub struct Args {
@@ -281,17 +99,6 @@ pub enum Command {
     Run(Box<Args>),
     Help,
     Version,
-}
-
-/// The usage text; each search describes its own settings.
-pub fn usage() -> String {
-    let settings: String =
-        [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS, herbrand::SETTINGS, fmb::SETTINGS]
-            .concat()
-            .lines()
-            .map(|line| format!("{:26}{line}\n", ""))
-            .collect();
-    USAGE.replace("{settings}", &settings)
 }
 
 /// Parse the arguments (without the program's name).

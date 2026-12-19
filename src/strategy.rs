@@ -769,34 +769,4 @@ pub(crate) mod tests {
             assert_eq!(Strategy::parse(bad), None, "{bad}");
         }
     }
-
-    /// Every setting that the usage text describes is in the test above.
-    #[test]
-    fn the_test_has_every_setting() {
-        let all = every_setting();
-        let text =
-            [instgen::SETTINGS, unit::SETTINGS, eres::SETTINGS, herbrand::SETTINGS, fmb::SETTINGS].concat();
-        for line in text.lines().filter(|l| !l.starts_with(' ')) {
-            let head = line.split([' ', ',']).next().unwrap();
-            let (base, setting) = head.split_once(':').unwrap();
-            let used = |s: &&String| {
-                let mut parts = s.split(':');
-                parts.next() == Some(base)
-                    && parts.any(|x| {
-                        let number = |name: &str| {
-                            x.strip_prefix(name)
-                                .is_some_and(|n| n.trim_start_matches('-').parse::<u32>().is_ok())
-                        };
-                        match setting.strip_suffix('N') {
-                            _ if setting.contains('=') => {
-                                x.starts_with(&setting[..=setting.find('=').unwrap()])
-                            }
-                            Some(name) => number(name),
-                            None => x == setting,
-                        }
-                    })
-            };
-            assert!(all.iter().any(|s| used(&s)), "{head} is not tested");
-        }
-    }
 }

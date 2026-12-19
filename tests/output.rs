@@ -2,7 +2,7 @@
 //! existential conjectures, the names of terms in a proof, the proof as a
 //! graph, the figures of the proof; and what it prints instead of
 //! searching: the translation, the clauses, the strategies with their
-//! times; and what it prints for several problems.
+//! times; what it prints for several problems; and its help.
 
 use std::path::Path;
 use std::process::Command;
@@ -575,4 +575,29 @@ fn batch_output(out: std::process::Output) {
     assert_eq!(out.matches("checked by reverse unit propagation").count(), 2, "{out}");
     let last = out.lines().last().unwrap_or("");
     assert!(last.starts_with("% problems: 2, Unsatisfiable 1, Theorem 1, "), "{out}");
+}
+
+/// epic with these arguments and no problem of examples/: its exit code,
+/// stdout and stderr.
+fn bare(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_epic")).args(args).output().expect("cannot run epic");
+    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+/// The help fits an 80x24 terminal with the command above it and the
+/// prompt below: at most 22 lines of at most 80 columns, in ASCII. It
+/// starts with the usage line and ends with the docs online.
+#[test]
+fn help() {
+    let (code, out, err) = bare(&["--help"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(bare(&["-h"]), (code, out.clone(), err));
+    assert!(out.is_ascii() && !out.contains('\t'), "{out}");
+    assert!(out.lines().count() <= 22, "{} lines:\n{out}", out.lines().count());
+    for line in out.lines() {
+        assert!(line.len() <= 80 && !line.ends_with(' '), "{line:?}");
+    }
+    assert!(out.starts_with("usage: epic [options] FILE...\n"), "{out}");
+    assert!(out.ends_with("Online: https://github.com/rsidhoum/epic/tree/main/docs\n"), "{out}");
 }

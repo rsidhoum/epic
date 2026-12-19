@@ -60,7 +60,7 @@ use store::Store;
 fn main() -> ExitCode {
     match cli::parse(std::env::args().skip(1)) {
         Ok(Command::Help) => {
-            print!("{}", cli::usage());
+            print!("{}", cli::HELP);
             ExitCode::SUCCESS
         }
         Ok(Command::Version) => {
@@ -76,7 +76,7 @@ fn main() -> ExitCode {
             .join()
             .unwrap_or(ExitCode::from(101)),
         Err(message) => {
-            eprintln!("epic: {message}\n\n{}", cli::usage());
+            eprintln!("epic: {message}\n\n{}", cli::HELP);
             ExitCode::from(2)
         }
     }

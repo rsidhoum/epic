@@ -8,8 +8,9 @@ it takes a value. -->
 epic [options] FILE...
 ```
 
-This page has every option, what εpic prints and its exit codes. The
-strategies that `-s` takes, the schedule and every setting are in
+`epic --help` prints the options that most runs need. This page has
+every option, what εpic prints and its exit codes. The strategies that
+`-s` takes, the schedule and every setting are in
 [strategies.md](strategies.md).
 
 ## Problems
@@ -167,7 +168,7 @@ These are the defaults of `fifo` and `cost`.
 
 | Option | |
 |---|---|
-| `-h`, `--help` | print the help |
+| `-h`, `--help` | print the options that most runs need, and where this page is |
 | `-V`, `--version` | print the version |
 
 ## A bad command line

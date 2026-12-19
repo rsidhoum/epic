@@ -205,38 +205,6 @@ struct Stats {
     pub proof_pairs: usize,
 }
 
-/// The settings of `unit`, for the usage text.
-pub const SETTINGS: &str = "\
-unit:wN     heaviest fact kept (64)
-unit:vN     most distinct variables in a fact
-unit:rN     lightest facts taken per oldest one (4)
-unit:q=PLAN queues of facts, as eres:q=, in place of
-            rN (default 4w/1age); @neg: only negative
-            facts; no class hint nor core
-unit:fwN    the weight w of the queues, as eres:fwN;
-            also unit:vwN ewN pmN mlN cmN nwcN
-unit:seedN  the seed of rnd and rq, as eres:seedN
-unit:rq     the queue of each pick is drawn, as
-            eres:rq
-unit:actN   stop (give up) when N facts have been
-            given, after the input facts
-unit:lrs    limited resource strategy, as eres:lrs,
-            for the unit-resulting steps; unit:lrsN
-            as eres:lrsN
-unit:deepen when the search runs out of facts after
-            wN, vN, actN or lrs dropped some, start
-            again from the input with those limits
-            doubled
-unit:neg    derive negative facts too
-unit:lvage  input facts and rules are as deep as their
-            level, as eres:lvage
-unit:sos    set of support, as eres:sos, for the
-            unit-resulting steps (not superposition);
-            for unit:neg, else the goal is unused
-unit:axioms equality by its axioms
-unit:pure   as eres:pure, on the facts and rules
-";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// The heaviest fact kept.

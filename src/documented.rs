@@ -6,8 +6,9 @@
 //! literal selections and of the built-in schedule are what the parsers
 //! and the schedule read, row by row; the first two also say which search
 //! reads each row. Every option of the command line is in docs/usage.md,
-//! and every option there is one. Every strategy that a page writes
-//! parses, and every page that a page names or links exists.
+//! and every option there, or in the help, is one. Every strategy that a
+//! page or the help writes parses, and every page that they name or link
+//! exists.
 //!
 //! What the parsers read is found by trying them on the words that the
 //! sources quote: each of them matches the name of a setting, of a value
@@ -411,7 +412,8 @@ fn needs_value(option: &str) -> bool {
 
 /// Every option that the command line reads, a word that src/cli.rs
 /// quotes, is in docs/usage.md, with a placeholder (`--time SECONDS`)
-/// exactly when it needs a value; every option there is one.
+/// exactly when it needs a value; every option there, and every option
+/// that the help names, is one.
 #[test]
 fn the_docs_have_every_option() {
     let source = quoted(&read("src/cli.rs"));
@@ -430,9 +432,13 @@ fn the_docs_have_every_option() {
     for o in docs.keys() {
         assert!(is_option(o), "docs/usage.md: {o} is no option");
     }
+    let help = cli::HELP.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+    for w in help.filter(|w| w.len() > 1 && w.starts_with('-')) {
+        assert!(is_option(w), "the help names {w}, which is no option");
+    }
 }
 
-/// Every strategy that a page writes in code parses, as
+/// Every strategy that a page or the help writes in code parses, as
 /// `eres:nosel` or the list `eres,unit:neg:w48`, where `default` and
 /// `models` name lists. Templates, with a capital (`eres:wN`) or ending
 /// with `:` or `=` (`eres:q=`), are left out.
@@ -456,6 +462,9 @@ fn the_strategies_written_parse() {
             );
         }
     }
+    let help = cli::HELP.split_whitespace().map(|w| w.trim_end_matches([';', '.', ')']));
+    written.extend(help.map(|w| ("the help".to_string(), w.to_string())));
+    let mut by_help = 0;
     for (path, word) in written {
         let template = word.contains(|c: char| c.is_ascii_uppercase()) || word.ends_with([':', '=']);
         if !strategy(&word) || template {
@@ -465,7 +474,9 @@ fn the_strategies_written_parse() {
             let ok = matches!(name, "default" | "models") || Strategy::parse(name).is_some();
             assert!(ok, "{path}: {name} is no strategy");
         }
+        by_help += (path == "the help") as usize;
     }
+    assert!(by_help > 0, "the help writes no strategy");
 }
 
 /// The anchor of a heading on GitHub: in lower case, without what is
@@ -477,9 +488,9 @@ fn anchor(heading: &str) -> String {
 }
 
 /// Every link of a page to a file of the repository leads to it, and to
-/// one of its headings after `#`; every page that a page names
-/// (`strategies.md`, `docs/usage.md`) exists; the README links every page
-/// of docs/.
+/// one of its headings after `#`; every page that a page or the help
+/// names (`strategies.md`, `docs/usage.md`) exists; the README links
+/// every page of docs/, and the help names each of them.
 #[test]
 fn the_pages_named_exist() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -491,7 +502,7 @@ fn the_pages_named_exist() {
         })
     };
     let docs: Vec<&str> = pages.iter().filter_map(|p| p.0.strip_prefix("docs/")).collect();
-    let texts = pages.iter().map(|(p, t)| (p.as_str(), t.as_str()));
+    let texts = pages.iter().map(|(p, t)| (p.as_str(), t.as_str())).chain([("the help", cli::HELP)]);
     for (path, text) in texts {
         let dir = Path::new(path).parent().unwrap_or(Path::new(""));
         for (i, _) in text.match_indices("](") {
@@ -524,5 +535,6 @@ fn the_pages_named_exist() {
     let readme = read("README.md");
     for page in &docs {
         assert!(readme.contains(&format!("](docs/{page})")), "README.md does not link docs/{page}");
+        assert!(cli::HELP.contains(page), "the help does not name docs/{page}");
     }
 }

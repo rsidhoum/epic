@@ -64,18 +64,6 @@ use crate::subsorts::{self, Subsorts};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Instant;
 
-pub const SETTINGS: &str = "\
-fmb:mN      largest domain tried (16)
-fmb:iN      at most N thousand ground clauses per
-            size (4000)
-fmb:sorts   infer sorts; a sort where no function
-            of arity > 0 takes its values and no
-            positive equation has a variable side
-            has at most as many elements as it has
-            constants; symmetries are broken in each
-            sort
-";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// The largest domain tried.
