@@ -15,9 +15,14 @@
 //! - Each critical instance `A(t) => A(epsK(..))` used follows from the
 //!   choice axiom of `epsK` (`thm`).
 //! - Each equality lemma used, a ground clause, is valid in logic with
-//!   equality: a leaf of the theory of equality (as are the axioms of
-//!   equality of the problem, when equality is a predicate), or a step
-//!   from the definitions of the terms it names.
+//!   equality: a leaf of the theory of equality, or a step from the
+//!   definitions of the terms it names.
+//! - A translation (but that of a conjecture) or a critical instance that
+//!   is valid in itself is printed as such a lemma, without the parents it
+//!   does not need, or as a leaf `introduced(tautology,[],[])` if it is
+//!   valid in propositional logic. So are the instances of the axioms of
+//!   equality that εpic adds when equality is a predicate, and their
+//!   critical instances: the axioms are not in the proof.
 //! - `$false` follows propositionally from those formulas (`thm`; the
 //!   refutation is checked by reverse unit propagation).
 //!
@@ -44,6 +49,17 @@ use crate::translate::Input;
 /// 70 characters; from 2 to 32 the proofs of LCL403+2 and LCL017-1 change
 /// by 5% at most, and 16 gives the smallest).
 const DEF_COST: u64 = 16;
+
+/// The most branches into which `Printer::valid` splits the denial of a
+/// formula, and the most literals in them: the formulas it is meant for,
+/// instances of the axioms of equality and their critical formulas, are
+/// small.
+const MAX_BRANCHES: usize = 64;
+const MAX_LITERALS: usize = 1024;
+/// The most times that `Printer::valid` splits a subformula of one
+/// formula: an equivalence is split twice, so nested equivalences would
+/// otherwise take a time exponential in their depth.
+const MAX_SPLITS: usize = 4096;
 
 /// What a printed formula mentions: named terms and epsilon symbols.
 #[derive(Default, Clone)]
@@ -87,8 +103,8 @@ struct Translation {
     written: bool,
 }
 
-/// A congruence closure on the terms of a clause as a proof prints them
-/// (`Printer::valid_printed`).
+/// A congruence closure on the terms of literals as a proof prints them
+/// (`Printer::contradictory`).
 #[derive(Default)]
 struct Printed {
     index: FxHashMap<TermId, usize>,
@@ -173,6 +189,8 @@ struct Printer<'a> {
     leaves: FxHashMap<usize, usize>,
     /// The translations of the leaves of a higher-order problem.
     first_order: FxHashMap<usize, usize>,
+    /// Print the formulas valid in themselves as leaves (`valid`).
+    valid_leaves: bool,
 }
 
 /// Is the formula ground and quantifier-free? Then it is its own
@@ -830,19 +848,19 @@ impl<'a> Printer<'a> {
         tr.types.iter().all(|k| inp.choice.contains(k)).then_some(tr)
     }
 
-    /// Is the clause `lits` valid in logic with equality, as printed: each
-    /// named term a constant, but those of `defined`, which are their
-    /// terms?
-    fn valid_printed(&mut self, lits: &[Lit], defined: &FxHashSet<usize>) -> bool {
+    /// Are the literals `lits` (atoms with the values they have) contradictory
+    /// in logic with equality, as printed: each named term a constant, but
+    /// those of `defined`, which are their terms (all of them without
+    /// `defined`)?
+    fn contradictory(&mut self, lits: &[Lit], defined: Option<&FxHashSet<usize>>) -> bool {
         let st = self.st;
         let mut cc = Printed::default();
-        // the clause, denied
         let mut atoms = Vec::new();
-        for &(a, sign) in lits {
+        for &(a, holds) in lits {
             let info = &st.atoms[a as usize];
             let args: Vec<usize> = info.args.iter().map(|&t| self.cc_node(&mut cc, t, defined)).collect();
             let eq = args.len() == 2 && st.syms[info.pred as usize].name == "=";
-            atoms.push((info.pred, eq, args, !sign));
+            atoms.push((info.pred, eq, args, holds));
         }
         for (_, eq, args, holds) in &atoms {
             if *eq && *holds {
@@ -867,13 +885,13 @@ impl<'a> Printer<'a> {
         false
     }
 
-    /// The node of the term `t` in `cc` (`valid_printed`).
-    fn cc_node(&mut self, cc: &mut Printed, t: TermId, defined: &FxHashSet<usize>) -> usize {
+    /// The node of the term `t` in `cc` (`contradictory`).
+    fn cc_node(&mut self, cc: &mut Printed, t: TermId, defined: Option<&FxHashSet<usize>>) -> usize {
         if let Some(&i) = cc.index.get(&t) {
             return i;
         }
         let st = self.st;
-        let constant = self.def_of(t).is_some_and(|d| !defined.contains(&d));
+        let constant = defined.is_some_and(|ds| self.def_of(t).is_some_and(|d| !ds.contains(&d)));
         let mut app = None;
         if let TermNode::App(f, args) = &st.terms[t as usize].node
             && !args.is_empty()
@@ -890,25 +908,147 @@ impl<'a> Printer<'a> {
         i
     }
 
-    /// The definitions that the equality lemma `lits`, which names the
-    /// terms of `u`, needs to be valid: none if it holds by congruence on
-    /// the names, else as few as do, each needed.
-    fn lemma_defs(&mut self, lits: &[Lit], u: &Uses) -> Vec<usize> {
-        let all = self.closure(&u.defs);
-        if all.is_empty() || self.valid_printed(lits, &FxHashSet::default()) {
+    /// The definitions, among the named terms `all` and those their
+    /// definitions name, that make each of `branches` contradictory: none if
+    /// the names as constants do, else as few as do, each needed; all of
+    /// them if they do not.
+    fn needed_defs(&mut self, all: &[usize], branches: &[Vec<Lit>]) -> Vec<usize> {
+        let all = self.closure(all);
+        let none = FxHashSet::default();
+        if all.is_empty() || branches.iter().all(|b| self.contradictory(b, Some(&none))) {
             return Vec::new();
         }
         let mut keep: FxHashSet<usize> = all.iter().copied().collect();
-        if !self.valid_printed(lits, &keep) {
+        if !branches.iter().all(|b| self.contradictory(b, Some(&keep))) {
             return all;
         }
         for &d in &all {
             keep.remove(&d);
-            if !self.valid_printed(lits, &keep) {
+            if !branches.iter().all(|b| self.contradictory(b, Some(&keep))) {
                 keep.insert(d);
             }
         }
         keep.into_iter().collect()
+    }
+
+    /// Add to each branch, a conjunction of literals, that `f` has the value
+    /// `holds`, splitting the branches at disjunctions and dropping those
+    /// that become contradictory in propositional logic. False if that makes
+    /// more than `MAX_BRANCHES` branches or `MAX_LITERALS` literals, or
+    /// takes more than `splits` splits.
+    fn split(&self, f: FId, holds: bool, branches: &mut Vec<Vec<Lit>>, splits: &mut usize) -> bool {
+        if branches.is_empty() {
+            return true;
+        }
+        if *splits == 0 {
+            return false;
+        }
+        *splits -= 1;
+        let st = self.st;
+        match &st.forms[f as usize] {
+            FNode::True | FNode::False => {
+                if matches!(st.forms[f as usize], FNode::True) != holds {
+                    branches.clear();
+                }
+                true
+            }
+            FNode::Atom(a) => {
+                branches.retain_mut(|b| {
+                    if b.contains(&(*a, !holds)) {
+                        return false;
+                    }
+                    b.push((*a, holds));
+                    true
+                });
+                branches.iter().map(Vec::len).sum::<usize>() <= MAX_LITERALS
+            }
+            FNode::Not(x) => self.split(*x, !holds, branches, splits),
+            FNode::And(xs) | FNode::Or(xs) => {
+                if matches!(st.forms[f as usize], FNode::And(_)) == holds {
+                    xs.iter().all(|&x| self.split(x, holds, branches, splits))
+                } else {
+                    self.either(xs.iter().map(|&x| vec![(x, holds)]).collect(), branches, splits)
+                }
+            }
+            &FNode::Imp(a, b) => {
+                if holds {
+                    self.either(vec![vec![(a, false)], vec![(b, true)]], branches, splits)
+                } else {
+                    self.split(a, true, branches, splits) && self.split(b, false, branches, splits)
+                }
+            }
+            &FNode::Iff(a, b) => {
+                let alts = vec![vec![(a, true), (b, holds)], vec![(a, false), (b, !holds)]];
+                self.either(alts, branches, splits)
+            }
+        }
+    }
+
+    /// `split` into the alternatives `alts`, each formulas with their values.
+    fn either(&self, alts: Vec<Vec<(FId, bool)>>, branches: &mut Vec<Vec<Lit>>, splits: &mut usize) -> bool {
+        let mut out = Vec::new();
+        for alt in alts {
+            let mut bs = branches.clone();
+            if !alt.into_iter().all(|(g, holds)| self.split(g, holds, &mut bs, splits)) {
+                return false;
+            }
+            out.extend(bs);
+            if out.len() > MAX_BRANCHES {
+                return false;
+            }
+        }
+        *branches = out;
+        true
+    }
+
+    /// The record of the formula `f`, if it is valid in itself as far as
+    /// `split` and congruence closure see: it needs no parent. A tautology,
+    /// or else valid in logic with equality: a leaf of its theory if it holds
+    /// by congruence on the names, or an equality lemma from the definitions
+    /// of the names whose terms it needs.
+    fn valid(&mut self, f: FId) -> Option<usize> {
+        if !self.valid_leaves {
+            return None;
+        }
+        let mut branches = vec![Vec::new()];
+        let mut splits = MAX_SPLITS;
+        if !self.split(f, false, &mut branches, &mut splits)
+            || !branches.iter().all(|b| self.contradictory(b, None))
+        {
+            return None;
+        }
+        let mut u = Uses::default();
+        let formula = self.form(f, None, &mut u);
+        if branches.is_empty() {
+            return Some(self.add(Rec {
+                lang: "fof",
+                name: None,
+                role: "plain",
+                formula,
+                source: Source::Fixed("introduced(tautology,[],[])".into()),
+                parents: Vec::new(),
+                uses: u,
+            }));
+        }
+        let defs = self.needed_defs(&u.defs, &branches);
+        Some(self.lemma(formula, u, defs))
+    }
+
+    /// The record of an equality lemma, printed `formula`, which needs the
+    /// definitions `defs`: a leaf of the theory of equality if none.
+    fn lemma(&mut self, formula: String, u: Uses, defs: Vec<usize>) -> usize {
+        if !defs.is_empty() {
+            return self.step("equality_lemma", formula, u, Vec::new(), defs);
+        }
+        self.add(Rec {
+            lang: "fof",
+            name: None,
+            role: "plain",
+            formula,
+            source: Source::Fixed(tptp::THEORY_EQUALITY.into()),
+            parents: Vec::new(),
+            uses: u,
+        })
     }
 
     /// A step from `parents` (choice axioms among them) and the definitions
@@ -1007,6 +1147,8 @@ pub fn print_translation(st: &mut Store, problem: &Problem) {
         checked: None,
     };
     let mut p = Printer::new(st, problem, &all);
+    // each formula with its translation, valid or not
+    p.valid_leaves = false;
     let mut negated = Vec::new();
     let premises = p.premises(problem, &all, &mut negated);
     // a last record, not printed, so that the order has every premise
@@ -1333,6 +1475,7 @@ impl<'a> Printer<'a> {
             choice: FxHashMap::default(),
             leaves: FxHashMap::default(),
             first_order: FxHashMap::default(),
+            valid_leaves: true,
         };
         p.plan_names(&printed_formulas(st, &problem.inputs, proof));
         p
@@ -1352,6 +1495,7 @@ impl<'a> Printer<'a> {
             choice: FxHashMap::default(),
             leaves: FxHashMap::default(),
             first_order: FxHashMap::default(),
+            valid_leaves: true,
         }
     }
 
@@ -1426,6 +1570,16 @@ impl<'a> Printer<'a> {
         let mut premises = Vec::new();
         for &i in &proof.inputs {
             let inp = &inputs[i];
+            // a translation valid in itself needs neither its formula nor a
+            // choice axiom: the instances of the axioms of equality that εpic
+            // adds, for example
+            if inp.role != Role::Conjecture
+                && !ground_qf(&stmts[inp.sources[0]].form)
+                && let Some(r) = p.valid(inp.form)
+            {
+                premises.push(r);
+                continue;
+            }
             let src = if inp.role == Role::Conjecture {
                 // the conjectures, negated together
                 let conj: Vec<usize> = inp.sources.iter().map(|&s| p.leaf(stmts, s)).collect();
@@ -1483,6 +1637,10 @@ impl<'a> Printer<'a> {
             premises.push(r);
         }
         for &(e, _, f) in &proof.core {
+            if let Some(r) = p.valid(f) {
+                premises.push(r);
+                continue;
+            }
             let k = p.st.eps_type(e).expect("critical instance of a non-epsilon term");
             let axiom = p.choice_axiom(k);
             let mut u = Uses::default();
@@ -1496,21 +1654,9 @@ impl<'a> Printer<'a> {
             let mut u = Uses::default();
             let formula = p.form(*f, None, &mut u);
             // valid in itself, unless it needs the terms behind its names
-            let defs = p.lemma_defs(lits, &u);
-            let r = if defs.is_empty() {
-                p.add(Rec {
-                    lang: "fof",
-                    name: None,
-                    role: "plain",
-                    formula,
-                    source: Source::Fixed(tptp::THEORY_EQUALITY.into()),
-                    parents: Vec::new(),
-                    uses: u,
-                })
-            } else {
-                p.step("equality_lemma", formula, u, Vec::new(), defs)
-            };
-            premises.push(r);
+            let denied: Vec<Lit> = lits.iter().map(|&(a, sign)| (a, !sign)).collect();
+            let defs = p.needed_defs(&u.defs, &[denied]);
+            premises.push(p.lemma(formula, u, defs));
         }
         premises
     }

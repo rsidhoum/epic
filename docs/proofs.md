@@ -39,14 +39,15 @@ another prover.
 - **Critical formulas** (`critical_instance`, `thm`):
   `A(t) => A(epsK(..))`, from the choice axiom of `epsK`.
 - **Equality.** The ground clauses valid in logic with equality by
-  congruence that the refutation uses (equality lemmas), and the axioms
-  of equality that it uses when the search reads equality as a predicate
-  with its axioms (in a problem with epsilon terms of its own, or with
-  the setting `axioms`), are leaves of the theory of equality:
-  `introduced(theory,[theory(equality)],[])`, an internal source
-  `introduced(<intro_type>,<useful_info>,<parents>)` of the TPTP syntax
-  of the type `theory`. A lemma that needs the terms behind its names is
-  a step, `equality_lemma` (`thm`), from their definitions.
+  congruence that the refutation uses (equality lemmas) are leaves of the
+  theory of equality: `introduced(theory,[theory(equality)],[])`, an
+  internal source `introduced(<intro_type>,<useful_info>,<parents>)` of
+  the TPTP syntax of the type `theory`. A lemma that needs the terms
+  behind its names is a step, `equality_lemma` (`thm`), from their
+  definitions. When the search reads equality as a predicate with its
+  axioms (in a problem with epsilon terms of its own, or with the setting
+  `axioms`), the instances of the axioms that it uses, and their critical
+  formulas, are such lemmas (see below): the axioms are not in the proof.
 - **The refutation.** `$false` by `propositional_refutation` (`thm`)
   from the translations, the critical formulas and the lemmas: a set that
   the SAT solver refuted, and that εpic refutes again with the RUP
@@ -74,9 +75,21 @@ parent of a `thm` step can be left out.
   of the variable as well (`Z` in `! [X] : ? [Y] : ! [Z] : ..`,
   `examples/nested-force.p`). And the translation needs the definitions
   of the names in the choice axioms, since the formula of the problem
-  names no term. An equality lemma needs no definition if it holds by congruence
-  on the names, else a set of them of which none can be left out
-  (`examples/parents.p`, the formulas of the proof of SEU140+2).
+  names no term. An equality lemma needs no definition if it holds by
+  congruence on the names, else a set of them of which none can be left
+  out (`examples/parents.p`, the formulas of the proof of SEU140+2).
+- A translation (but that of the conjectures) or a critical formula that
+  is valid in itself needs no parent: it is a leaf,
+  `introduced(tautology,[],[])` if it is valid in propositional logic,
+  else an equality lemma. εpic sees it by splitting its denial into at
+  most 64 branches of literals, each contradictory by congruence closure,
+  and gives up after 4096 splits: an equivalence splits into two cases,
+  each of which splits both of its sides, so nested equivalences would
+  take a time exponential in their depth
+  (`examples/nested-equivalences.p`). `--print-translation` still lists
+  each formula of the problem with its translation.
+  With `-s cost:axioms`, the critical formulas of the axioms of equality
+  in the proof of `examples/equality-congruence.p` are such leaves.
 - A translation lists the choice axioms of its quantifiers of existential
   force, but not those whose variable does not occur
   (`examples/vacuous.p`).
@@ -87,7 +100,9 @@ parent of a `thm` step can be left out.
 So a symbol may occur in a step that does not descend from the record
 that introduces it: an epsilon symbol in the translation of a formula
 whose quantifiers it instantiates, or a name in a critical formula where
-it is the witness. The step holds whatever the symbol stands for. The
-records are printed in an order where a symbol is introduced before any
-formula that has it, and a name that no step reads has no definition in
-the proof.
+it is the witness. The step holds whatever the symbol stands for. An
+epsilon symbol has no choice axiom in the proof when no step needs one:
+when it only instantiates quantifiers, or only occurs in valid leaves.
+The records are printed in an order where a symbol is introduced before
+any formula that has it, and a name that no step reads has no definition
+in the proof.

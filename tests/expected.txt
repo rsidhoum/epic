@@ -697,6 +697,7 @@ drinker.p                    Theorem              --proof-graph
 parents.p                    Theorem              --strategies eres
 vacuous.p                    Theorem              --strategies eres
 nested-force.p               Theorem              --strategies eres
+nested-equivalences.p        Theorem
 # the names of a proof are unique, even when those of the problem are not
 duplicate-names.p            Theorem
 # -v: the figures of the proof after the statistics (tests/output.rs)

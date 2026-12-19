@@ -249,6 +249,45 @@ fn nested_force() {
     }
 }
 
+/// A formula valid in itself needs no parent. With the axioms of equality
+/// (`cost:axioms` on equality-congruence.p), their instances and the
+/// critical formulas of their quantifiers hold by congruence: they are
+/// leaves of the theory of equality, and the axioms are not in the proof.
+/// The one critical formula left is that of the axiom of the problem. In
+/// eps-equality.p, a critical formula holds by congruence once a name is
+/// its term: it is an equality lemma from the definition of the name.
+#[test]
+fn valid_steps() {
+    let out = run(&["-s", "cost:axioms"], "equality-congruence.p");
+    assert!(!out.contains("epic_equality_"), "{out}");
+    let recs = records(&out);
+    let theory = recs.iter().filter(|r| r.source == "introduced(theory,[theory(equality)],[])").count();
+    assert!(theory > 2, "{out}");
+    let critical: Vec<&Record> =
+        recs.iter().filter(|r| r.source.starts_with("inference(critical_instance,")).collect();
+    assert!(critical.iter().all(|r| r.formula.contains("f(f(")), "{out}");
+    let out = run(&[], "eps-equality.p");
+    let recs = records(&out);
+    let lemmas: Vec<&Record> =
+        recs.iter().filter(|r| r.source.starts_with("inference(equality_lemma,")).collect();
+    assert!(!lemmas.is_empty(), "{out}");
+    let definition = |p: &String| recs.iter().any(|d| d.name == *p && d.role == "definition");
+    assert!(lemmas.iter().all(|r| r.parents.iter().all(definition)), "{out}");
+}
+
+/// Whether a formula is valid in itself is decided in a bounded number
+/// of splits. An equivalence splits into two cases, each of which splits
+/// both of its sides: the critical formulas of the chains of 28 and 26
+/// equivalences of nested-equivalences.p would take about 40 s. The proof
+/// prints at once.
+#[test]
+fn nested_equivalences() {
+    let start = std::time::Instant::now();
+    let out = run(&["-s", "fifo"], "nested-equivalences.p");
+    assert!(out.contains("\n% SZS output end Proof for nested-equivalences\n"), "{out}");
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
 /// The names of a proof are unique, even when those of the problem are
 /// not: in duplicate-names.p, two formulas are named `a`. The first keeps
 /// its name, the second is numbered as the other records are, and the
@@ -292,10 +331,13 @@ fn proof_line() {
 /// --print-translation prints the formulas of the problem and their
 /// translation, as a proof would, and stops: no status, no `$false`.
 /// Each formula is translated, but a ground one without quantifiers,
-/// which is its own translation (the four ground clauses of epr.p).
+/// which is its own translation (the four ground clauses of epr.p), even
+/// one whose translation is valid in itself, which a proof prints as a
+/// leaf (the five axioms of equality of equality-congruence.p).
 #[test]
 fn translation() {
-    for (file, formulas, translated) in [("drinker.p", 1, 1), ("epr.p", 6, 2)] {
+    let cases = [("drinker.p", 1, 1), ("epr.p", 6, 2), ("equality-congruence.p", 3, 7)];
+    for (file, formulas, translated) in cases {
         let out = run(&["--print-translation"], file);
         let name = file.trim_end_matches(".p");
         assert!(out.starts_with(&format!("% SZS output start ListOfFOF for {name}\n")), "{out}");
