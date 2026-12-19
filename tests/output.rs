@@ -133,6 +133,88 @@ fn graph() {
     assert!(!run(&[], "drinker.p").contains("digraph"));
 }
 
+/// An annotated formula of a proof.
+struct Record {
+    name: String,
+    role: String,
+    formula: String,
+    source: String,
+    /// Those of an inference.
+    parents: Vec<String>,
+}
+
+/// The annotated formulas of the proof in an output, one per line.
+fn records(out: &str) -> Vec<Record> {
+    let start = out.find("% SZS output start Proof").expect("no proof");
+    let end = out.find("% SZS output end Proof").expect("no end of the proof");
+    let mut recs = Vec::new();
+    for l in out[start..end].lines() {
+        let Some(r) = l.strip_prefix("fof(").and_then(|r| r.strip_suffix(").")) else { continue };
+        let mut fields = r.splitn(3, ',');
+        let (name, role, rest) = (fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap());
+        let at = [",inference(", ",introduced(", ",file("].iter().find_map(|s| rest.rfind(s)).expect(l);
+        let (formula, source) = (&rest[..at], &rest[at + 1..]);
+        let parents = match source.strip_prefix("inference(") {
+            Some(s) => {
+                let list = &s[s.rfind('[').unwrap() + 1..s.rfind(']').unwrap()];
+                list.split(',').filter(|p| !p.is_empty()).map(String::from).collect()
+            }
+            None => Vec::new(),
+        };
+        recs.push(Record {
+            name: name.into(),
+            role: role.into(),
+            formula: formula.into(),
+            source: source.into(),
+            parents,
+        });
+    }
+    recs
+}
+
+/// A step of a proof lists the formulas it uses and no other, as CASC
+/// asks. A name is a constant like any other: a step lists its definition
+/// only where it reads the term behind the name. In parents.p (the
+/// formulas that the proof of SEU140+2 uses), `t0` names the epsilon term
+/// of a variable of the conjecture and `t1` an intersection. The
+/// translation of the conjecture needs `t0`, which the choice axiom of the
+/// variable writes out; two critical formulas need `t1`, where the body of
+/// their type has an intersection; the others have the names where their
+/// bodies have variables, and the equality lemma holds by congruence on
+/// the names. A quantifier whose variable does not occur needs no choice
+/// axiom (vacuous.p).
+#[test]
+fn parents() {
+    let out = run(&["-s", "eres"], "parents.p");
+    let recs = records(&out);
+    let def = |rhs: &str| {
+        let d = recs.iter().find(|r| r.role == "definition" && r.formula.starts_with(rhs));
+        d.unwrap_or_else(|| panic!("no definition {rhs}:\n{out}")).name.clone()
+    };
+    let rule = |r: &Record| r.source.split(['(', ',']).nth(1).unwrap_or("").to_string();
+    let users = |d: &str| -> Vec<String> {
+        recs.iter().filter(|r| r.parents.iter().any(|p| p == d)).map(rule).collect()
+    };
+    let (t0, t1) = (def("t0 = eps"), def("t1 = intersection("));
+    assert_eq!(users(&t0), ["epsilon_translation"], "{out}");
+    assert_eq!(users(&t1), ["critical_instance", "critical_instance"], "{out}");
+    let definitions = recs.iter().filter(|r| r.role == "definition").count();
+    let listed: usize =
+        recs.iter().map(|r| r.parents.iter().filter(|p| **p == t0 || **p == t1).count()).sum();
+    assert_eq!((definitions, listed), (2, 3), "{out}");
+    // the critical formula at the witness t1 needs only its choice axiom
+    let at_t1 = recs.iter().find(|r| r.formula.starts_with("(~ (subset(t1,empty) => (t1 = empty)) => "));
+    assert_eq!(at_t1.map(|r| r.parents.len()), Some(1), "{out}");
+    let lemma = recs.iter().find(|r| r.formula.starts_with("(subset(t1,empty) | "));
+    assert_eq!(lemma.map(|r| r.source.as_str()), Some("introduced(theory(equality),[])"), "{out}");
+    let out = run(&["-s", "eres"], "vacuous.p");
+    let recs = records(&out);
+    let a1 = recs
+        .iter()
+        .find(|r| r.source.starts_with("inference(epsilon_translation,") && r.formula.contains("p & "));
+    assert_eq!(a1.map(|r| r.parents.clone()), Some(vec!["a1".to_string()]), "{out}");
+}
+
 /// With -v, the figures of the proof follow the statistics of the search.
 #[test]
 fn proof_line() {

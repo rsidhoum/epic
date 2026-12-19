@@ -1,0 +1,79 @@
+# Proofs
+
+εpic prints a proof as a TSTP derivation from the formulas of the
+problem to `$false`, between the lines
+`% SZS output start Proof for NAME` and `% SZS output end Proof for NAME`.
+Each annotated formula takes one line and comes after the formulas it
+cites. `--no-proof` leaves the proof out, `--proof-graph` prints it also
+as a DOT graph, and `tools/check-proof.py` checks it step by step with
+another prover.
+
+## The records
+
+- **The formulas of the problem** that the refutation uses, with their
+  role and the source `file('FILE',NAME)`. The conjectures are negated
+  together, by `inference(negate_conjecture,[status(cth)],[...])`.
+- **Choice axioms.** An epsilon symbol `epsK` that a step relies on comes
+  from a tautology, `introduced(tautology,[],[])`:
+  `! [X1..Xn] : ? [Y] : ((? [X0] : A) => A[X0 := Y])`. Its
+  Skolemization (`inference(skolemize,[status(esa),new_symbols(skolem,[epsK]),skolemize(Y,epsK(X1..Xn))],[..])`)
+  is the choice axiom of the symbol:
+  `! [X1..Xn] : ((? [X0] : A) => A[X0 := epsK(X1..Xn)])`.
+- **Names.** A large term is named by a definition `tN = term`, or
+  `! [X..] : tN(X..) = term` for a term with variables, of role
+  `definition` and source
+  `introduced(definition,[new_symbols(definition,[tN])],[])`. Epsilon
+  terms nest, and written out they can be exponentially larger than the
+  graphs that εpic keeps.
+- **Translations** (`epsilon_translation`, `thm`). Each formula of the
+  problem that the refutation uses, without its quantifiers: a quantifier
+  of universal force is instantiated, at its epsilon term; a quantifier
+  of existential force is replaced by its epsilon term, from the choice
+  axiom of the term. A ground formula without quantifiers is its own
+  translation.
+- **Critical formulas** (`critical_instance`, `thm`):
+  `A(t) => A(epsK(..))`, from the choice axiom of `epsK`.
+- **Equality lemmas.** Ground clauses valid in logic with equality, by
+  congruence: `introduced(theory(equality),[])`, or, when the lemma needs
+  the terms behind its names, `equality_lemma` (`thm`) from their
+  definitions.
+- **The refutation.** `$false` by `propositional_refutation` (`thm`)
+  from the translations, the critical formulas and the lemmas: a set that
+  the SAT solver refuted, and that εpic refutes again with the RUP
+  checker before it prints the proof. The solver's own refutation is not
+  printed.
+
+## Parents
+
+A step lists as parents the formulas that it uses and no others (a rule
+of CASC since CASC-J13). `tools/check-proof.py --minimal` checks it: no
+parent of a `thm` step can be left out.
+
+- A name is a constant like any other. A step that only mentions it holds
+  whatever the name stands for, and does not list its definition. A step
+  lists the definition when it reads the term behind the name: when an
+  instance of a parent has the term written out where the step has the
+  name, or the other way round. A critical formula needs the definition
+  of a name where the body of the choice axiom has a term (`t1` in
+  `intersection(X1,X0)`), not where it has a variable (`t1` as the
+  witness). A translation needs it where the formula of the problem has a
+  term, or where it has a variable of existential force, whose epsilon
+  term the choice axiom writes out; and it needs the definitions of the
+  names in the choice axioms, since the formula of the problem names no
+  term. An equality lemma needs no definition if it holds by congruence
+  on the names, else a set of them of which none can be left out
+  (`examples/parents.p`, the formulas of the proof of SEU140+2).
+- A translation lists the choice axioms of its quantifiers of existential
+  force, but not those whose variable does not occur
+  (`examples/vacuous.p`).
+- The refutation lists the set that the solver refuted, reduced for at
+  most a second until none of its members can be left out. A refutation
+  that takes longer to reduce may keep some that it does not need.
+
+So a symbol may occur in a step that does not descend from the record
+that introduces it: an epsilon symbol in the translation of a formula
+whose quantifiers it instantiates, or a name in a critical formula where
+it is the witness. The step holds whatever the symbol stands for. The
+records are printed in an order where a symbol is introduced before any
+formula that has it, and a name that no step reads has no definition in
+the proof.

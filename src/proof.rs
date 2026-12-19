@@ -18,15 +18,24 @@
 //!   equality (after the definitions of the terms it names).
 //! - `$false` follows propositionally from those formulas (`thm`; the
 //!   refutation is checked by reverse unit propagation).
+//!
+//! A step lists as parents only the formulas that it uses. A name is a
+//! constant like any other: the step that only mentions it holds whatever
+//! the name stands for, and does not list its definition. The step lists
+//! the definition when it reads the term behind the name: when an instance
+//! of a parent has the term written out where the step has its name, or
+//! the other way round, or when an equality lemma holds by congruence only
+//! with the term. A name that no step reads has no definition in the
+//! proof.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::clausify::InputClause;
+use crate::clausify::{InputClause, Lit};
 use crate::model::Structure;
 use crate::problem::Problem;
 use crate::refutation::Proof;
 use crate::store::{FId, FNode, Store, SymId, SymKind, TermId, TermNode};
-use crate::tptp::{self, PForm, PTerm, Role, Statement};
+use crate::tptp::{self, PForm, PTerm, Role, Statement, free_vars};
 use crate::translate::Input;
 
 /// The cost of a definition record beyond its two sides, in symbols (about
@@ -47,6 +56,85 @@ struct Def {
     rhs: String,
     uses: Uses,
     rec: Option<usize>,
+}
+
+/// The walk of the body of an epsilon type beside one side of a critical
+/// formula of the type (`Printer::instance_form`).
+#[derive(Default)]
+struct Match {
+    /// The named terms whose definitions the side needs.
+    need: FxHashSet<usize>,
+    /// On the side of the epsilon term, that term: the choice axiom writes
+    /// it `epsK(X1,..,Xn)` in place of `X0`. On the side of the witness,
+    /// `X0` is the variable of the existential quantifier.
+    eps: Option<TermId>,
+    terms: FxHashSet<(TermId, TermId)>,
+    forms: FxHashSet<(FId, FId)>,
+}
+
+/// The walk of a formula of the problem beside its translation
+/// (`Printer::source_form`).
+#[derive(Default)]
+struct Translation {
+    /// The named terms whose definitions the translation needs.
+    need: FxHashSet<usize>,
+    /// The epsilon types of the quantifiers of existential force whose
+    /// variables occur.
+    types: FxHashSet<u32>,
+    /// Has the formula epsilon terms of its own?
+    written: bool,
+}
+
+/// A congruence closure on the terms of a clause as a proof prints them
+/// (`Printer::valid_printed`).
+#[derive(Default)]
+struct Printed {
+    index: FxHashMap<TermId, usize>,
+    /// The applications: node, symbol, arguments.
+    apps: Vec<(usize, SymId, Vec<usize>)>,
+    parent: Vec<usize>,
+}
+
+impl Printed {
+    fn find(&mut self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            self.parent[i] = self.parent[self.parent[i]];
+            i = self.parent[i];
+        }
+        i
+    }
+
+    fn union(&mut self, i: usize, j: usize) {
+        let (a, b) = (self.find(i), self.find(j));
+        self.parent[a] = b;
+    }
+
+    /// Congruence to a fixpoint.
+    fn close(&mut self) {
+        let apps = std::mem::take(&mut self.apps);
+        loop {
+            let mut sigs: FxHashMap<(SymId, Vec<usize>), usize> = FxHashMap::default();
+            let mut changed = false;
+            for (i, f, args) in &apps {
+                let sig = (*f, args.iter().map(|&a| self.find(a)).collect());
+                let first = *sigs.entry(sig).or_insert(*i);
+                if self.find(*i) != self.find(first) {
+                    self.union(*i, first);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.apps = apps;
+    }
+}
+
+/// Has a quantifier existential force, at this polarity (1 asserted, -1
+/// denied, 0 both)? As `crate::translate` decides it.
+fn existential(exists: bool, pol: i8) -> bool {
+    pol == 0 || exists == (pol > 0)
 }
 
 enum Source {
@@ -458,8 +546,8 @@ impl<'a> Printer<'a> {
         r
     }
 
-    /// The definition records of the named terms `ds` and those they use.
-    fn def_recs(&mut self, ds: &[usize]) -> Vec<usize> {
+    /// The named terms `ds` and those that their definitions name, sorted.
+    fn closure(&self, ds: &[usize]) -> Vec<usize> {
         let mut seen = FxHashSet::default();
         let mut todo: Vec<usize> = ds.to_vec();
         let mut all = Vec::new();
@@ -470,47 +558,368 @@ impl<'a> Printer<'a> {
             }
         }
         all.sort_unstable();
-        all.into_iter()
-            .map(|d| {
-                if let Some(r) = self.defs[d].rec {
-                    return r;
-                }
-                let name = format!("{}{}", self.tdef, d);
-                let def = &self.defs[d];
-                let vars: Vec<String> = def.vars.iter().map(|v| format!("X{}", v)).collect();
-                let formula = if vars.is_empty() {
-                    format!("{} = {}", name, def.rhs)
-                } else {
-                    format!("! [{}] : {}({}) = {}", vars.join(","), name, vars.join(","), def.rhs)
-                };
-                let uses = def.uses.clone();
-                let r = self.add(Rec {
-                    lang: "fof",
-                    name: None,
-                    role: "definition",
-                    formula,
-                    source: Source::Fixed(format!(
-                        "introduced(definition,[new_symbols(definition,[{}])],[])",
-                        name
-                    )),
-                    parents: Vec::new(),
-                    uses,
-                });
-                self.defs[d].rec = Some(r);
-                r
-            })
-            .collect()
+        all
     }
 
-    /// A step from `parents` (choice axioms among them) to `formula`, with
-    /// the definitions of the terms they name.
-    fn step(&mut self, rule: &'static str, formula: String, u: Uses, mut parents: Vec<usize>) -> usize {
-        let mut named = u.defs.clone();
-        for &p in &parents {
-            named.extend_from_slice(&self.recs[p].uses.defs);
+    /// The definition record of the named term `d`.
+    fn def_rec(&mut self, d: usize) -> usize {
+        if let Some(r) = self.defs[d].rec {
+            return r;
         }
-        let defs = self.def_recs(&named);
-        parents.extend(defs);
+        let name = format!("{}{}", self.tdef, d);
+        let def = &self.defs[d];
+        let vars: Vec<String> = def.vars.iter().map(|v| format!("X{}", v)).collect();
+        let formula = if vars.is_empty() {
+            format!("{} = {}", name, def.rhs)
+        } else {
+            format!("! [{}] : {}({}) = {}", vars.join(","), name, vars.join(","), def.rhs)
+        };
+        let uses = def.uses.clone();
+        let r = self.add(Rec {
+            lang: "fof",
+            name: None,
+            role: "definition",
+            formula,
+            source: Source::Fixed(format!("introduced(definition,[new_symbols(definition,[{}])],[])", name)),
+            parents: Vec::new(),
+            uses,
+        });
+        self.defs[d].rec = Some(r);
+        r
+    }
+
+    /// The named terms that the walk meets in a term, but not those inside
+    /// their definitions.
+    fn names_in(&mut self, t: TermId, seen: &mut FxHashSet<TermId>, out: &mut Vec<usize>) {
+        if !seen.insert(t) {
+            return;
+        }
+        if let Some(d) = self.def_of(t) {
+            out.push(d);
+            return;
+        }
+        let st = self.st;
+        for &a in st.args(t) {
+            self.names_in(a, seen, out);
+        }
+    }
+
+    /// Walk the body `p` of an epsilon type beside `c`, one side of a
+    /// critical formula of the type, for the definitions that the side
+    /// needs: an instance of the choice axiom of the type is `c` once the
+    /// names met on the way are replaced by their terms, where one of the
+    /// two writes a term out and the other writes a name. A variable of
+    /// the body takes whatever `c` has at its place, named or not; a ground
+    /// part of the body is printed as in `c`. False if `c` is not an
+    /// instance of `p`.
+    fn instance_form(&mut self, p: FId, c: FId, m: &mut Match) -> bool {
+        let st = self.st;
+        if st.form_is_ground(p) {
+            return p == c;
+        }
+        if !m.forms.insert((p, c)) {
+            return true;
+        }
+        match (&st.forms[p as usize], &st.forms[c as usize]) {
+            (FNode::Atom(a), FNode::Atom(b)) => {
+                let (a, b) = (&st.atoms[*a as usize], &st.atoms[*b as usize]);
+                a.pred == b.pred
+                    && a.args.len() == b.args.len()
+                    && a.args.iter().zip(b.args.iter()).all(|(&x, &y)| self.instance_term(x, y, m))
+            }
+            (FNode::Not(a), FNode::Not(b)) => self.instance_form(*a, *b, m),
+            (FNode::And(xs), FNode::And(ys)) | (FNode::Or(xs), FNode::Or(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(&x, &y)| self.instance_form(x, y, m))
+            }
+            (FNode::Imp(a, b), FNode::Imp(x, y)) | (FNode::Iff(a, b), FNode::Iff(x, y)) => {
+                self.instance_form(*a, *x, m) && self.instance_form(*b, *y, m)
+            }
+            _ => false,
+        }
+    }
+
+    /// `instance_form` on a term.
+    fn instance_term(&mut self, p: TermId, c: TermId, m: &mut Match) -> bool {
+        let st = self.st;
+        if st.is_ground(p) {
+            return p == c;
+        }
+        if !m.terms.insert((p, c)) {
+            return true;
+        }
+        match &st.terms[p as usize].node {
+            TermNode::Var(0) if m.eps.is_some() => {
+                if m.eps != Some(c) {
+                    return false;
+                }
+                m.need.extend(self.def_of(c));
+                true
+            }
+            TermNode::Var(_) => true,
+            TermNode::App(f, pargs) => {
+                let TermNode::App(g, cargs) = &st.terms[c as usize].node else { return false };
+                if f != g || pargs.len() != cargs.len() {
+                    return false;
+                }
+                m.need.extend(self.def_of(p));
+                m.need.extend(self.def_of(c));
+                pargs.iter().zip(cargs.iter()).all(|(&x, &y)| self.instance_term(x, y, m))
+            }
+        }
+    }
+
+    /// The definitions that the critical formula `f` of the epsilon term
+    /// `e`, of type `k`, needs beside the choice axiom of `k`: those of the
+    /// walks of its two sides (`instance_form`); `all` if a walk fails.
+    fn critical_defs(&mut self, k: u32, e: TermId, f: FId, all: &[usize]) -> Vec<usize> {
+        let st = self.st;
+        let body = st.types[k as usize].body;
+        let &FNode::Imp(at, ae) = &st.forms[f as usize] else { return self.closure(all) };
+        let mut witness = Match::default();
+        let mut epsilon = Match { eps: Some(e), ..Match::default() };
+        if self.instance_form(body, at, &mut witness) && self.instance_form(body, ae, &mut epsilon) {
+            witness.need.into_iter().chain(epsilon.need).collect()
+        } else {
+            self.closure(all)
+        }
+    }
+
+    /// Walk the formula `f` of the problem, at polarity `pol` (as
+    /// `crate::translate` has it), beside its translation `c`, for the
+    /// definitions that the translation needs. The formula names no term:
+    /// where it has a term written out, the translation needs the
+    /// definition of the name it has there. Where it has a variable of
+    /// universal force, the translation may have any term; where it has a
+    /// variable of existential force, the epsilon term of the variable,
+    /// which the choice axiom of its type writes out. `scope` has the
+    /// variables bound around `f`, each with its force. False if `c` is not
+    /// the translation of `f`.
+    fn source_form<'f>(
+        &mut self,
+        f: &'f PForm,
+        c: FId,
+        pol: i8,
+        scope: &mut Vec<(&'f str, bool)>,
+        tr: &mut Translation,
+    ) -> bool {
+        let st = self.st;
+        let node = &st.forms[c as usize];
+        match f {
+            PForm::True => matches!(node, FNode::True),
+            PForm::False => matches!(node, FNode::False),
+            PForm::Atom(..) | PForm::Eq(..) => {
+                let (pred, args): (&str, Vec<&PTerm>) = match f {
+                    PForm::Atom(p, args) => (p, args.iter().collect()),
+                    PForm::Eq(a, b) => ("=", vec![a, b]),
+                    _ => unreachable!(),
+                };
+                let FNode::Atom(a) = node else { return false };
+                let atom = &st.atoms[*a as usize];
+                st.syms[atom.pred as usize].name == pred
+                    && atom.args.len() == args.len()
+                    && args.iter().zip(atom.args.iter()).all(|(t, &x)| self.source_term(t, x, scope, tr))
+            }
+            PForm::Not(a) => match node {
+                FNode::Not(x) => self.source_form(a, *x, -pol, scope, tr),
+                _ => false,
+            },
+            PForm::And(xs) | PForm::Or(xs) => {
+                let and = matches!(f, PForm::And(_));
+                // as the store makes them: no operand is the unit, one is itself
+                match (xs.len(), node) {
+                    (0, FNode::True) => and,
+                    (0, FNode::False) => !and,
+                    (1, _) => self.source_form(&xs[0], c, pol, scope, tr),
+                    (n, FNode::And(ys)) | (n, FNode::Or(ys)) if and == matches!(node, FNode::And(_)) => {
+                        n == ys.len()
+                            && xs.iter().zip(ys.iter()).all(|(x, &y)| self.source_form(x, y, pol, scope, tr))
+                    }
+                    _ => false,
+                }
+            }
+            PForm::Imp(a, b) => match node {
+                FNode::Imp(x, y) => {
+                    self.source_form(a, *x, -pol, scope, tr) && self.source_form(b, *y, pol, scope, tr)
+                }
+                _ => false,
+            },
+            PForm::Iff(a, b) => match node {
+                FNode::Iff(x, y) => {
+                    self.source_form(a, *x, 0, scope, tr) && self.source_form(b, *y, 0, scope, tr)
+                }
+                _ => false,
+            },
+            PForm::Forall(vars, body) | PForm::Exists(vars, body) => {
+                let force = existential(matches!(f, PForm::Exists(..)), pol);
+                let n = scope.len();
+                scope.extend(vars.iter().map(|v| (v.as_str(), force)));
+                let aligned = self.source_form(body, c, pol, scope, tr);
+                scope.truncate(n);
+                aligned
+            }
+        }
+    }
+
+    /// `source_form` on a term.
+    fn source_term(&mut self, t: &PTerm, c: TermId, scope: &[(&str, bool)], tr: &mut Translation) -> bool {
+        let st = self.st;
+        match t {
+            PTerm::Var(v) => {
+                let Some(&(_, force)) = scope.iter().rev().find(|(n, _)| n == v) else { return false };
+                if force {
+                    let Some(k) = st.eps_type(c) else { return false };
+                    tr.types.insert(k);
+                    tr.need.extend(self.def_of(c));
+                }
+                true
+            }
+            PTerm::App(f, args) => {
+                let TermNode::App(g, cargs) = &st.terms[c as usize].node else { return false };
+                if st.syms[*g as usize].name != *f || cargs.len() != args.len() {
+                    return false;
+                }
+                tr.need.extend(self.def_of(c));
+                args.iter().zip(cargs.iter()).all(|(a, &x)| self.source_term(a, x, scope, tr))
+            }
+            PTerm::Eps(..) => {
+                // an epsilon term of the problem: every name in it
+                tr.written = true;
+                let mut names = Vec::new();
+                self.names_in(c, &mut FxHashSet::default(), &mut names);
+                tr.need.extend(self.closure(&names));
+                true
+            }
+        }
+    }
+
+    /// What the translation of the input `inp` needs (`source_form`), from
+    /// its statements: the statement of an axiom, or the conjectures that
+    /// it denies together. `None` if the walk fails.
+    fn translation_needs(&mut self, stmts: &[Statement], inp: &Input) -> Option<Translation> {
+        let st = self.st;
+        let mut tr = Translation::default();
+        let (pol, parts): (i8, Vec<FId>) = if inp.role == Role::Conjecture {
+            let FNode::Not(x) = &st.forms[inp.form as usize] else { return None };
+            match &st.forms[*x as usize] {
+                _ if inp.sources.len() == 1 => (-1, vec![*x]),
+                FNode::And(ys) if ys.len() == inp.sources.len() => (-1, ys.to_vec()),
+                _ => return None,
+            }
+        } else {
+            (1, vec![inp.form])
+        };
+        for (&s, c) in inp.sources.iter().zip(parts) {
+            let form = &stmts[s].form;
+            // free variables are universally closed
+            let mut free = Vec::new();
+            free_vars(form, &mut Vec::new(), &mut free);
+            let mut scope: Vec<(&str, bool)> =
+                free.iter().map(|v| (v.as_str(), existential(false, pol))).collect();
+            if !self.source_form(form, c, pol, &mut scope, &mut tr) {
+                return None;
+            }
+        }
+        tr.types.iter().all(|k| inp.choice.contains(k)).then_some(tr)
+    }
+
+    /// Is the clause `lits` valid in logic with equality, as printed: each
+    /// named term a constant, but those of `defined`, which are their
+    /// terms?
+    fn valid_printed(&mut self, lits: &[Lit], defined: &FxHashSet<usize>) -> bool {
+        let st = self.st;
+        let mut cc = Printed::default();
+        // the clause, denied
+        let mut atoms = Vec::new();
+        for &(a, sign) in lits {
+            let info = &st.atoms[a as usize];
+            let args: Vec<usize> = info.args.iter().map(|&t| self.cc_node(&mut cc, t, defined)).collect();
+            let eq = args.len() == 2 && st.syms[info.pred as usize].name == "=";
+            atoms.push((info.pred, eq, args, !sign));
+        }
+        for (_, eq, args, holds) in &atoms {
+            if *eq && *holds {
+                cc.union(args[0], args[1]);
+            }
+        }
+        cc.close();
+        let mut seen: FxHashSet<(SymId, Vec<usize>, bool)> = FxHashSet::default();
+        for (pred, eq, args, holds) in atoms {
+            let args: Vec<usize> = args.into_iter().map(|a| cc.find(a)).collect();
+            if eq {
+                if !holds && args[0] == args[1] {
+                    return true;
+                }
+            } else {
+                if seen.contains(&(pred, args.clone(), !holds)) {
+                    return true;
+                }
+                seen.insert((pred, args, holds));
+            }
+        }
+        false
+    }
+
+    /// The node of the term `t` in `cc` (`valid_printed`).
+    fn cc_node(&mut self, cc: &mut Printed, t: TermId, defined: &FxHashSet<usize>) -> usize {
+        if let Some(&i) = cc.index.get(&t) {
+            return i;
+        }
+        let st = self.st;
+        let constant = self.def_of(t).is_some_and(|d| !defined.contains(&d));
+        let mut app = None;
+        if let TermNode::App(f, args) = &st.terms[t as usize].node
+            && !args.is_empty()
+            && !constant
+        {
+            app = Some((*f, args.iter().map(|&a| self.cc_node(cc, a, defined)).collect()));
+        }
+        let i = cc.parent.len();
+        cc.parent.push(i);
+        cc.index.insert(t, i);
+        if let Some((f, args)) = app {
+            cc.apps.push((i, f, args));
+        }
+        i
+    }
+
+    /// The definitions that the equality lemma `lits`, which names the
+    /// terms of `u`, needs to be valid: none if it holds by congruence on
+    /// the names, else as few as do, each needed.
+    fn lemma_defs(&mut self, lits: &[Lit], u: &Uses) -> Vec<usize> {
+        let all = self.closure(&u.defs);
+        if all.is_empty() || self.valid_printed(lits, &FxHashSet::default()) {
+            return Vec::new();
+        }
+        let mut keep: FxHashSet<usize> = all.iter().copied().collect();
+        if !self.valid_printed(lits, &keep) {
+            return all;
+        }
+        for &d in &all {
+            keep.remove(&d);
+            if !self.valid_printed(lits, &keep) {
+                keep.insert(d);
+            }
+        }
+        keep.into_iter().collect()
+    }
+
+    /// A step from `parents` (choice axioms among them) and the definitions
+    /// of the named terms `defs` to `formula`.
+    fn step(
+        &mut self,
+        rule: &'static str,
+        formula: String,
+        u: Uses,
+        mut parents: Vec<usize>,
+        defs: Vec<usize>,
+    ) -> usize {
+        let mut defs = defs;
+        defs.sort_unstable();
+        defs.dedup();
+        for d in defs {
+            let r = self.def_rec(d);
+            parents.push(r);
+        }
         self.add(Rec {
             lang: "fof",
             name: None,
@@ -1026,11 +1435,31 @@ impl<'a> Printer<'a> {
                 premises.push(src);
                 continue;
             }
+            // the choice axioms of the quantifiers of existential force whose
+            // variables occur, and the definitions that the walk asks for;
+            // all of them if it fails
+            let needs = p.translation_needs(stmts, inp);
+            let types: Vec<u32> = match &needs {
+                Some(tr) if !tr.written => {
+                    inp.choice.iter().copied().filter(|k| tr.types.contains(k)).collect()
+                }
+                _ => inp.choice.clone(),
+            };
             let mut parents = vec![src];
-            for &k in &inp.choice {
-                parents.push(p.choice_axiom(k));
+            let mut named = Vec::new();
+            for &k in &types {
+                let r = p.choice_axiom(k);
+                parents.push(r);
+                named.extend_from_slice(&p.recs[r].uses.defs);
             }
-            let r = p.step("epsilon_translation", formula, u, parents);
+            // the formula names no term: its instance and the choice axiom
+            // meet once every name of the axiom is its term
+            let mut defs = p.closure(&named);
+            match needs {
+                Some(tr) => defs.extend(tr.need),
+                None => defs.extend(p.closure(&u.defs)),
+            }
+            let r = p.step("epsilon_translation", formula, u, parents, defs);
             premises.push(r);
         }
         for &(e, _, f) in &proof.core {
@@ -1038,14 +1467,17 @@ impl<'a> Printer<'a> {
             let axiom = p.choice_axiom(k);
             let mut u = Uses::default();
             let formula = p.form(f, None, &mut u);
-            let r = p.step("critical_instance", formula, u, vec![axiom]);
+            let all = [&u.defs[..], &p.recs[axiom].uses.defs[..]].concat();
+            let defs = p.critical_defs(k, e, f, &all);
+            let r = p.step("critical_instance", formula, u, vec![axiom], defs);
             premises.push(r);
         }
-        for &(_, f) in &proof.lemmas {
+        for (lits, f) in &proof.lemmas {
             let mut u = Uses::default();
-            let formula = p.form(f, None, &mut u);
-            // valid in itself, unless it names terms
-            let r = if u.defs.is_empty() {
+            let formula = p.form(*f, None, &mut u);
+            // valid in itself, unless it needs the terms behind its names
+            let defs = p.lemma_defs(lits, &u);
+            let r = if defs.is_empty() {
                 p.add(Rec {
                     lang: "fof",
                     name: None,
@@ -1056,7 +1488,7 @@ impl<'a> Printer<'a> {
                     uses: u,
                 })
             } else {
-                p.step("equality_lemma", formula, u, Vec::new())
+                p.step("equality_lemma", formula, u, Vec::new(), defs)
             };
             premises.push(r);
         }
