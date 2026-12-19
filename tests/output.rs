@@ -219,6 +219,36 @@ fn parents() {
     assert_eq!(a1.map(|r| r.parents.clone()), Some(vec!["a1".to_string()]), "{out}");
 }
 
+/// A variable of universal force inside a quantifier of existential force
+/// (`Z` in nested-force.p) does not take any term: the choice axiom of the
+/// quantifier writes out its epsilon term. So the translation lists the
+/// definition of every name it has.
+#[test]
+fn nested_force() {
+    let out = run(&["-s", "eres"], "nested-force.p");
+    let recs = records(&out);
+    let tr = recs
+        .iter()
+        .find(|r| {
+            r.source.starts_with("inference(epsilon_translation,")
+                && r.parents.first().is_some_and(|p| p == "a")
+        })
+        .unwrap_or_else(|| panic!("no translation of a:\n{out}"));
+    let mut names: Vec<&str> = tr
+        .formula
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() > 1 && w.starts_with('t') && w[1..].bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    assert!(!names.is_empty(), "{out}");
+    for n in names {
+        let d = recs.iter().find(|r| r.role == "definition" && r.formula.starts_with(&format!("{n} = ")));
+        let d = d.unwrap_or_else(|| panic!("no definition of {n}:\n{out}"));
+        assert!(tr.parents.contains(&d.name), "{n}:\n{out}");
+    }
+}
+
 /// The names of a proof are unique, even when those of the problem are
 /// not: in duplicate-names.p, two formulas are named `a`. The first keeps
 /// its name, the second is numbered as the other records are, and the

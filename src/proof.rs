@@ -691,11 +691,14 @@ impl<'a> Printer<'a> {
     /// definitions that the translation needs. The formula names no term:
     /// where it has a term written out, the translation needs the
     /// definition of the name it has there. Where it has a variable of
-    /// universal force, the translation may have any term; where it has a
-    /// variable of existential force, the epsilon term of the variable,
-    /// which the choice axiom of its type writes out. `scope` has the
-    /// variables bound around `f`, each with its force. False if `c` is not
-    /// the translation of `f`.
+    /// existential force, the translation has the epsilon term of the
+    /// variable, which the choice axiom of its type writes out. Where it
+    /// has a variable of universal force, the translation may have any
+    /// term, unless a quantifier of existential force binds the variable
+    /// in its scope: the choice axiom of that quantifier writes out the
+    /// epsilon term of the variable too. `scope` has the variables bound
+    /// around `f`, outer ones first, each with its force. False if `c` is
+    /// not the translation of `f`.
     fn source_form<'f>(
         &mut self,
         f: &'f PForm,
@@ -767,10 +770,13 @@ impl<'a> Printer<'a> {
         let st = self.st;
         match t {
             PTerm::Var(v) => {
-                let Some(&(_, force)) = scope.iter().rev().find(|(n, _)| n == v) else { return false };
-                if force {
+                let Some(i) = scope.iter().rposition(|(n, _)| n == v) else { return false };
+                if scope[i].1 {
                     let Some(k) = st.eps_type(c) else { return false };
                     tr.types.insert(k);
+                    tr.need.extend(self.def_of(c));
+                } else if scope[..i].iter().any(|&(_, force)| force) {
+                    // inside a quantifier of existential force
                     tr.need.extend(self.def_of(c));
                 }
                 true

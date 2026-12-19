@@ -68,9 +68,13 @@ parent of a `thm` step can be left out.
   `intersection(X1,X0)`), not where it has a variable (`t1` as the
   witness). A translation needs it where the formula of the problem has a
   term, or where it has a variable of existential force, whose epsilon
-  term the choice axiom writes out; and it needs the definitions of the
-  names in the choice axioms, since the formula of the problem names no
-  term. An equality lemma needs no definition if it holds by congruence
+  term the choice axiom writes out. A variable of universal force can
+  take any term, unless a quantifier of existential force binds it in its
+  scope: the choice axiom of that quantifier writes out the epsilon term
+  of the variable as well (`Z` in `! [X] : ? [Y] : ! [Z] : ..`,
+  `examples/nested-force.p`). And the translation needs the definitions
+  of the names in the choice axioms, since the formula of the problem
+  names no term. An equality lemma needs no definition if it holds by congruence
   on the names, else a set of them of which none can be left out
   (`examples/parents.p`, the formulas of the proof of SEU140+2).
 - A translation lists the choice axioms of its quantifiers of existential
