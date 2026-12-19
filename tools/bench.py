@@ -69,7 +69,7 @@ def problems(a):
         eq = {"any": "(EQU|NEQ)", "yes": "EQU", "no": "NEQ"}[a.equality]
         spc_re = rf"TH0_{KINDS[a.status]}_{eq}"
     else:
-        form = r"\d[-+]\d"  # CNF (-) and FOF (+)
+        form = r"\d[-+_]\d"  # CNF (-), FOF (+), a few FOF named with _; the SPC decides
         # SEQ, PEQ: some equality, only equality
         eq = {"any": "(NEQ|SEQ|PEQ)", "yes": "(SEQ|PEQ)", "no": "NEQ"}[a.equality]
         spc_re = rf"(FOF|CNF)_{KINDS[a.status]}_(RFO|EPR)_{eq}"
