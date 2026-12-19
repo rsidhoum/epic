@@ -1314,8 +1314,10 @@ pub fn show_terms(st: &Store, terms: &[TermId]) -> (Vec<String>, Vec<String>) {
 /// status `esa`: read as Skolem functions, the epsilon symbols make the
 /// clauses as satisfiable as the formulas. The clauses of the schema of
 /// an epsilon term of the problem (`crate::raw`) come from no formula:
-/// they are the choice axiom of the symbol of the term, and are printed
-/// as introduced. With them, and without equality, the clauses are
+/// they are the choice axiom of the symbol of the term, an axiom of the
+/// choice operator `@+` that the problem uses, and are printed as such:
+/// `introduced(theory,[theory(choice)],[])`, an internal source of a type
+/// of the TPTP syntax. With them, and without equality, the clauses are
 /// unsatisfiable exactly when critical formulas refute the problem. The
 /// predicates `$defN` that name subformulas are renamed, as the epsilon
 /// symbols are. Comment lines say what the epsilon symbols stand for.
@@ -1347,7 +1349,7 @@ pub fn print_clauses(st: &Store, problem: &Problem, clauses: &[(u32, InputClause
         let role = if input.role == Role::Axiom { "plain" } else { "negated_conjecture" };
         let parents: Vec<&str> = input.sources.iter().map(|&s| problem.statements[s].name.as_str()).collect();
         let source = match input.critical {
-            Some(_) => "introduced(axiom_of_choice,[],[])".to_string(),
+            Some(_) => "introduced(theory,[theory(choice)],[])".to_string(),
             None => format!("inference(clausify,[status(esa)],[{}])", parents.join(",")),
         };
         println!("cnf({cname}{},{role},({}),{source}).", k + 1, lits.join(" | "));

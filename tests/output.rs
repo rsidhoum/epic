@@ -472,7 +472,7 @@ fn clauses() {
         assert!(out.starts_with(&format!("% SZS output start ListOfCNF for {name}\n")), "{out}");
         assert!(out.ends_with(&format!("% SZS output end ListOfCNF for {name}\n")), "{out}");
         assert_eq!(out.lines().filter(|l| l.starts_with("cnf(")).count(), count, "{out}");
-        let introduced = |l: &&str| l.ends_with(",introduced(axiom_of_choice,[],[])).");
+        let introduced = |l: &&str| l.ends_with(",introduced(theory,[theory(choice)],[])).");
         assert_eq!(out.lines().filter(introduced).count(), choice, "{out}");
         assert!(!out.contains('$') && !out.contains("SZS status"), "{out}");
         let cnf = tmp.join(format!("clauses-{file}"));

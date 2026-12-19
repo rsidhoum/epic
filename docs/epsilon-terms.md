@@ -85,14 +85,16 @@ among the critical formulas.
 `--print-clauses` prints that first-order problem in clausal form: the
 clauses of the formulas, then those of the schemas, with a function
 symbol for each kind of epsilon term and a comment line that says what
-it stands for. Another prover can read it: without equality, these
-clauses are unsatisfiable exactly when the problem has a proof.
+it stands for. A schema is an axiom of the choice operator `@+`, which
+the problem uses: its source is `introduced(theory,[theory(choice)],[])`.
+Another prover can read the clauses: without equality, they are
+unsatisfiable exactly when the problem has a proof.
 
 ```
 cnf(c1,plain,(r(c,a)),inference(clausify,[status(esa)],[a1])).
 cnf(c2,plain,(~ s(eps0(X0))),inference(clausify,[status(esa)],[a2])).
 cnf(c3,plain,(~ r(X0,X1) | s(X0)),inference(clausify,[status(esa)],[a3])).
-cnf(c4,plain,(~ r(X0,X1) | r(eps0(X1),X1)),introduced(axiom_of_choice,[],[])).
+cnf(c4,plain,(~ r(X0,X1) | r(eps0(X1),X1)),introduced(theory,[theory(choice)],[])).
 % eps0(X1) = @+[X0] : r(X0,X1)
 ```
 
