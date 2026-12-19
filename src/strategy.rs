@@ -537,11 +537,12 @@ impl<'a, S: Saturate> Search<'a> for Saturation<'a, S> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// Strategies with every setting of every search.
-    fn every_setting() -> Vec<String> {
+    /// Strategies with every setting of every search; `crate::documented`
+    /// checks that they use every setting of docs/strategies.md.
+    pub(crate) fn every_setting() -> Vec<String> {
         let mut all: Vec<String> = [
             "fifo",
             "cost",
@@ -585,6 +586,8 @@ mod tests {
             "eres:gtg",
             "eres:gtgp2",
             "eres:gtgs3:gtgp1",
+            "eres:gtgp",
+            "unit:gtgs",
             "eres:updr",
             "unit:sine:gtg:updr",
             "fifo:dism:soft:subs",
@@ -595,6 +598,7 @@ mod tests {
             "fifo:q=4depth.w/1age",
             "cost:q=1age/2w@goal",
             "fifo:learn500:lf3:batch256",
+            "cost:learn500:lf3:batch256:soft:subs",
             "fifo:w100:r3",
             "cost:r0:w2000:q=1age/2w@goal",
             "fifo:gt=new",
@@ -672,6 +676,7 @@ mod tests {
             "eres:split",
             "eres:nosel:split:nm4:prep",
             "eres:tgt",
+            "eres:ins",
             "eres:ins10",
             "eres:tgt:ins3",
             "herbrand",

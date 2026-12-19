@@ -12,6 +12,8 @@ mod check;
 mod clausify;
 mod cli;
 mod cnf;
+#[cfg(test)]
+mod documented;
 mod eres;
 mod euf;
 mod features;

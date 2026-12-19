@@ -11,7 +11,8 @@ the RUP checker. A setting that drops clauses only makes a strategy give
 up sooner; it never makes it claim anything else.
 
 Settings follow the name of the search, separated by colons:
-`epic -s eres:wait:q=1age/4w FILE`. `epic --help` lists them all.
+`epic -s eres:wait:q=1age/4w FILE`. [strategies.md](strategies.md) lists
+them all.
 
 ## Input clauses
 
@@ -94,7 +95,8 @@ the parameters.
 A clause *descends from the goal* when it is a clause of the negated
 conjecture, or one of its premises descends from it. The class `goal`,
 the criterion `far` and the weights `cmN` and `nwcN` use this mark. Of a
-problem without conjecture, the setting `gtg` (see `--help`) guesses
+problem without conjecture, the setting `gtg`
+([strategies.md](strategies.md#axiom-selection-and-the-goal)) guesses
 which formulas are the goal.
 
 With a *set of support* (`sos`), an inference needs a premise that
@@ -107,14 +109,15 @@ once. The set of support is not complete.
 
 ## Levels of the axiom selection
 
-The axiom selection (`sine`, see `--help`) reaches the formulas in
-rounds: the goal is at level 0, the formulas that share a rare symbol
-with it at level 1, and so on. Every clause has the level of its input,
-even when the selection leaves nothing out; an input that no round
-reaches is one level beyond the last, and a derived clause has the least
-level of its premises. The criterion `level` and the classes `lvK` use
-it: `eres:q=1age/2w@lv0/2w@-lv0` gives the clauses of the goal level and
-the others in turn. With `lvage`, an input clause is as deep as its
+The axiom selection (`sine`,
+[strategies.md](strategies.md#axiom-selection-and-the-goal)) reaches the
+formulas in rounds: the goal is at level 0, the formulas that share a
+rare symbol with it at level 1, and so on. Every clause has the level of
+its input, even when the selection leaves nothing out; an input that no
+round reaches is one level beyond the last, and a derived clause has the
+least level of its premises. The criterion `level` and the classes `lvK`
+use it: `eres:q=1age/2w@lv0/2w@-lv0` gives the clauses of the goal level
+and the others in turn. With `lvage`, an input clause is as deep as its
 level, so that a queue by `depth` takes first what is near the goal.
 
 ## Limits
@@ -283,8 +286,9 @@ subsumer, and the same full test decides. Only the time differs:
   matched literal filters far better than the features, and `idx=fv` is
   about three times slower.
 
-The simplifications `fsr`, `cond`, `bs`, `bsr` and `orphans` (see
-`--help`) are settings; they keep their own indexes with `idx=fv`.
+The simplifications `fsr`, `cond`, `bs`, `bsr` and `orphans`
+([strategies.md](strategies.md#simplification)) are settings; they keep
+their own indexes with `idx=fv`.
 
 `-v` counts the work: `sub_tests` (full tests; `sub_recent` those of the
 last subsumers), `sub_short` (subsumers found by the exact trees),

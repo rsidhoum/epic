@@ -19,7 +19,8 @@ and none changes what a proof is. They need native equality: they do
 nothing on a problem without equality, nor with `axioms`.
 
 Settings follow the name of the search, separated by colons:
-`epic -s eres:ac:irw FILE`. `epic --help` lists them all.
+`epic -s eres:ac:irw FILE`. [strategies.md](strategies.md) lists them
+all.
 
 | Setting | |
 |---|---|

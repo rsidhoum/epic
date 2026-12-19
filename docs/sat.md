@@ -10,9 +10,9 @@ what a proof is: whatever they find reaches the proof as critical
 formulas, checked as any other.
 
 Settings follow the name of the search, separated by colons:
-`epic -s eres:avatar FILE`. `epic --help` lists them all. The last
-section is about the converse, a setting of `fifo` and `cost`: `eres`
-in the SAT problem of their search.
+`epic -s eres:avatar FILE`. [strategies.md](strategies.md) lists them
+all. The last section is about the converse, a setting of `fifo` and
+`cost`: `eres` in the SAT problem of their search.
 
 | Setting | |
 |---|---|
