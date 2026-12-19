@@ -33,10 +33,15 @@ another prover.
   translation.
 - **Critical formulas** (`critical_instance`, `thm`):
   `A(t) => A(epsK(..))`, from the choice axiom of `epsK`.
-- **Equality lemmas.** Ground clauses valid in logic with equality, by
-  congruence: `introduced(theory(equality),[])`, or, when the lemma needs
-  the terms behind its names, `equality_lemma` (`thm`) from their
-  definitions.
+- **Equality.** The ground clauses valid in logic with equality by
+  congruence that the refutation uses (equality lemmas), and the axioms
+  of equality that it uses when the search reads equality as a predicate
+  with its axioms (in a problem with epsilon terms of its own, or with
+  the setting `axioms`), are leaves of the theory of equality:
+  `introduced(theory,[theory(equality)],[])`, an internal source
+  `introduced(<intro_type>,<useful_info>,<parents>)` of the TPTP syntax
+  of the type `theory`. A lemma that needs the terms behind its names is
+  a step, `equality_lemma` (`thm`), from their definitions.
 - **The refutation.** `$false` by `propositional_refutation` (`thm`)
   from the translations, the critical formulas and the lemmas: a set that
   the SAT solver refuted, and that εpic refutes again with the RUP

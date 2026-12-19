@@ -5,8 +5,14 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 /// The `file` of the equality axioms that εpic adds: a proof cites them as
-/// `introduced(theory(equality),[])`.
+/// `THEORY_EQUALITY`.
 pub const EQUALITY_AXIOMS: &str = "equality axioms";
+
+/// The source of a formula valid in logic with equality, an axiom of
+/// equality or an equality lemma, as a leaf of a proof: an internal source
+/// of the theory of equality, `introduced(<intro_type>,<useful_info>,
+/// <parents>)` in the TPTP syntax.
+pub const THEORY_EQUALITY: &str = "introduced(theory,[theory(equality)],[])";
 
 /// Does any statement use equality?
 pub fn uses_equality(statements: &[Statement]) -> bool {

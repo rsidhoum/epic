@@ -6,7 +6,7 @@ mod parser;
 mod printer;
 mod thf;
 
-pub use equality::{EQUALITY_AXIOMS, definition_weights, equality_axioms, uses_equality};
+pub use equality::{EQUALITY_AXIOMS, THEORY_EQUALITY, definition_weights, equality_axioms, uses_equality};
 pub use parser::Loader;
 #[cfg(test)]
 pub use parser::formula;

@@ -114,7 +114,8 @@ fn names() {
 }
 
 /// With --proof-graph, the proof is also printed as a DOT graph, after
-/// it: the last record, `$false`, has an edge from each of its parents.
+/// it: the last record, `$false`, has an edge from each of its parents,
+/// and a leaf of the theory of equality is labelled with the theory.
 #[test]
 fn graph() {
     let out = run(&["--proof-graph"], "drinker.p");
@@ -131,6 +132,9 @@ fn graph() {
     }
     // not without the option
     assert!(!run(&[], "drinker.p").contains("digraph"));
+    // a leaf of the theory of equality says so
+    let out = run(&["--proof-graph", "-s", "eres:axioms"], "equality.p");
+    assert!(out.contains("\\ntheory(equality)\"];"), "{out}");
 }
 
 /// An annotated formula of a proof.
@@ -206,7 +210,7 @@ fn parents() {
     let at_t1 = recs.iter().find(|r| r.formula.starts_with("(~ (subset(t1,empty) => (t1 = empty)) => "));
     assert_eq!(at_t1.map(|r| r.parents.len()), Some(1), "{out}");
     let lemma = recs.iter().find(|r| r.formula.starts_with("(subset(t1,empty) | "));
-    assert_eq!(lemma.map(|r| r.source.as_str()), Some("introduced(theory(equality),[])"), "{out}");
+    assert_eq!(lemma.map(|r| r.source.as_str()), Some("introduced(theory,[theory(equality)],[])"), "{out}");
     let out = run(&["-s", "eres"], "vacuous.p");
     let recs = records(&out);
     let a1 = recs

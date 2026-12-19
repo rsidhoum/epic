@@ -147,8 +147,42 @@ fn check_model(out: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An internal source as the TPTP syntax has it:
+/// `introduced(<intro_type>,<useful_info>,<parents>)`, of one of the types
+/// `definition`, `tautology`, `assumption` and `theory`, and two lists.
+fn internal_source(source: &str) -> Result<(), String> {
+    let inner = source.strip_prefix("introduced(").and_then(|s| s.strip_suffix(')'));
+    let inner = inner.ok_or_else(|| format!("not an internal source: {source}"))?;
+    let mut args = Vec::new();
+    let (mut depth, mut from) = (0, 0);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(&inner[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(&inner[from..]);
+    let list = |s: &str| s.starts_with('[') && s.ends_with(']');
+    match args[..] {
+        [kind, info, parents]
+            if ["definition", "tautology", "assumption", "theory"].contains(&kind)
+                && list(info)
+                && list(parents) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!("not an internal source of the TPTP syntax: {source}")),
+    }
+}
+
 /// The shape of a TSTP derivation: annotated formulas with unique names,
 /// each with a source, whose parents come before them, ending in `$false`.
+/// An internal source has the shape that the TPTP syntax gives it.
 /// (`tools/check-proof.py` checks the steps themselves, with a prover.)
 fn check_derivation(out: &str) -> Result<(), String> {
     let mut inside = false;
@@ -182,7 +216,9 @@ fn check_derivation(out: &str) -> Result<(), String> {
                     return Err(format!("{}: parent {} does not come before it", name, p));
                 }
             }
-        } else if !l.contains("introduced(") && !l.contains("file(") {
+        } else if let Some(at) = l.rfind(",introduced(") {
+            internal_source(&l[at + 1..l.len() - 2]).map_err(|e| format!("{}: {}", name, e))?;
+        } else if !l.contains("file(") {
             return Err(format!("{}: no source", name));
         }
         if !names.insert(name.clone()) {

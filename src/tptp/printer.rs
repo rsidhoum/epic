@@ -2,7 +2,7 @@
 
 use crate::hol::{DEFINITIONS, EXTENSIONALITY, TEMPLATES};
 
-use super::{EQUALITY_AXIOMS, PForm, PTerm, Role, Statement, free_vars};
+use super::{EQUALITY_AXIOMS, PForm, PTerm, Role, Statement, THEORY_EQUALITY, free_vars};
 
 fn show_pterm(t: &PTerm, out: &mut String) {
     match t {
@@ -123,7 +123,7 @@ pub fn leaf(s: &Statement) -> (&'static str, String, String) {
         });
     let body = if is_clause { format!("({})", clause) } else { show_formula(form) };
     if &*s.file == EQUALITY_AXIOMS {
-        return ("fof", body, "introduced(theory(equality),[])".into());
+        return ("fof", body, THEORY_EQUALITY.into());
     }
     if [DEFINITIONS, EXTENSIONALITY, TEMPLATES].contains(&&*s.file) {
         return ("fof", body, "introduced(definition,[],[])".into());

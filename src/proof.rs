@@ -15,7 +15,9 @@
 //! - Each critical instance `A(t) => A(epsK(..))` used follows from the
 //!   choice axiom of `epsK` (`thm`).
 //! - Each equality lemma used, a ground clause, is valid in logic with
-//!   equality (after the definitions of the terms it names).
+//!   equality: a leaf of the theory of equality (as are the axioms of
+//!   equality of the problem, when equality is a predicate), or a step
+//!   from the definitions of the terms it names.
 //! - `$false` follows propositionally from those formulas (`thm`; the
 //!   refutation is checked by reverse unit propagation).
 //!
@@ -1044,20 +1046,29 @@ fn print_graph(recs: &[Rec], order: &[usize], names: &[String]) {
 }
 
 /// What a source `introduced(what,..)` introduces: `tautology`,
-/// `definition`, `theory(equality)`.
+/// `definition`, or for a leaf of a theory the theory, `theory(equality)`.
 fn introduced(source: &str) -> &str {
     let rest = source.strip_prefix("introduced(").unwrap_or(source);
+    let (what, info) = first_arg(rest);
+    match info.strip_prefix('[') {
+        Some(info) if what == "theory" && !info.starts_with(']') => first_arg(info).0,
+        _ => what,
+    }
+}
+
+/// The first of the arguments `s` (`a,b)` or `a]`), and those after it.
+fn first_arg(s: &str) -> (&str, &str) {
     let mut depth = 0;
-    for (i, c) in rest.char_indices() {
+    for (i, c) in s.char_indices() {
         match c {
-            '(' => depth += 1,
-            ')' if depth == 0 => return &rest[..i],
-            ')' => depth -= 1,
-            ',' if depth == 0 => return &rest[..i],
+            '(' | '[' => depth += 1,
+            ')' | ']' if depth == 0 => return (&s[..i], ""),
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => return (&s[..i], &s[i + 1..]),
             _ => {}
         }
     }
-    rest
+    (s, "")
 }
 
 /// The names of the symbols of the store, but the epsilon symbols.
@@ -1483,7 +1494,7 @@ impl<'a> Printer<'a> {
                     name: None,
                     role: "plain",
                     formula,
-                    source: Source::Fixed("introduced(theory(equality),[])".into()),
+                    source: Source::Fixed(tptp::THEORY_EQUALITY.into()),
                     parents: Vec::new(),
                     uses: u,
                 })
