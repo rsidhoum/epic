@@ -56,9 +56,9 @@ another prover.
 
 ## Parents
 
-A step lists as parents the formulas that it uses and no others (a rule
-of CASC since CASC-J13). `tools/check-proof.py --minimal` checks it: no
-parent of a `thm` step can be left out.
+A step lists as parents the formulas that it uses and no others.
+`tools/check-proof.py --minimal` checks it: no parent of a `thm` step
+can be left out.
 
 - A name is a constant like any other. A step that only mentions it holds
   whatever the name stands for, and does not list its definition. A step
