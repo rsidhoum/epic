@@ -33,6 +33,7 @@
 //! has to find it again as the term of the calculus that it is, and the
 //! terms of nested quantifiers, which repeat each other at each occurrence
 //! of a variable, then cost what they cost in any other problem.
+//!
 //! # Names
 //!
 //! `closed_name` makes the epsilon term `eps x. x = t` of a closed term `t`

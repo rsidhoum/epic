@@ -295,6 +295,7 @@ last subsumers), `sub_short` (subsumers found by the exact trees),
 `sub_cands` (clauses that the indexes returned), `sub_steps` (literal
 matches), `sub_hard` (full tests whose search took more than 1000
 matches) and `us_subsume` (microseconds in all of it).
+
 ## Names for closed terms
 
 Two settings of `eres` do not order the clauses: they shorten the terms
